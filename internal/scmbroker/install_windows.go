@@ -32,8 +32,8 @@ func InstallService(executable string) error {
 	if err != nil {
 		return fmt.Errorf("validate protected broker executable: %w", err)
 	}
-	defer windows.CloseHandle(imageFile)
-	publisherSHA256, err := verifyAuthenticodePublisherHandle(executable, imageFile)
+	defer imageFile.Close()
+	publisherSHA256, err := verifyAuthenticodePublisherHandle(executable, imageFile.handle)
 	if err != nil {
 		return fmt.Errorf("verify broker service executable: %w", err)
 	}
