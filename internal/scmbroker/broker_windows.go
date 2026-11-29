@@ -425,11 +425,15 @@ func openBrokerClientExecutableRole(imagePath string) (windows.Handle, error) {
 	if !strings.EqualFold(filepath.Clean(actual), filepath.Clean(expected)) {
 		return 0, errors.New("pipe client is not the installed WeDecent agent management executable")
 	}
-	for _, item := range []struct {
-		path string
-		dir  bool
-	}{{programFiles, true}, {filepath.Join(programFiles, "WeDecent"), true}} {
-		name, err := windows.UTF16PtrFromString(item.path)
+	volumeRoot := filepath.VolumeName(programFiles) + string(filepath.Separator)
+	var heldDirectories []windows.Handle
+	defer func() {
+		for _, directory := range heldDirectories {
+			_ = windows.CloseHandle(directory)
+		}
+	}()
+	for _, ancestor := range []string{volumeRoot, programFiles, filepath.Join(programFiles, "WeDecent")} {
+		name, err := windows.UTF16PtrFromString(ancestor)
 		if err != nil {
 			return 0, err
 		}
@@ -439,23 +443,19 @@ func openBrokerClientExecutableRole(imagePath string) (windows.Handle, error) {
 			return 0, fmt.Errorf("open protected client image ancestor: %w", err)
 		}
 		var info windows.ByHandleFileInformation
-		infoErr := windows.GetFileInformationByHandle(handle, &info)
-		if infoErr != nil {
+		if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
 			_ = windows.CloseHandle(handle)
-			return 0, fmt.Errorf("inspect protected client image ancestor: %w", infoErr)
+			return 0, fmt.Errorf("inspect protected client image ancestor: %w", err)
 		}
 		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 			_ = windows.CloseHandle(handle)
 			return 0, errors.New("client image ancestor is a reparse point or not a directory")
 		}
-		aclErr := verifyProtectedExecutablePathACL(handle)
-		closeErr := windows.CloseHandle(handle)
-		if aclErr != nil {
-			return 0, fmt.Errorf("client image ancestor ACL: %w", aclErr)
+		if err := verifyProtectedExecutablePathACL(handle); err != nil {
+			_ = windows.CloseHandle(handle)
+			return 0, fmt.Errorf("client image ancestor ACL: %w", err)
 		}
-		if closeErr != nil {
-			return 0, fmt.Errorf("close protected client image ancestor: %w", closeErr)
-		}
+		heldDirectories = append(heldDirectories, handle)
 	}
 	name, err := windows.UTF16PtrFromString(expected)
 	if err != nil {
