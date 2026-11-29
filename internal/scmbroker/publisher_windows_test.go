@@ -89,6 +89,7 @@ func TestProtectedExecutablePathSDDLRejectsWritableAndUntrustedACLs(t *testing.T
 		wantErr bool
 	}{
 		{name: "protected read-only user ACE", sddl: trustedOwner + "(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"},
+		{name: "inherit-only creator owner", sddl: trustedOwner + "(A;OICI;FA;;;SY)(A;CIIO;GA;;;CO)"},
 		{name: "users write", sddl: trustedOwner + "(A;OICI;FA;;;SY)(A;OICI;0x120116;;;BU)", wantErr: true},
 		{name: "unreviewed principal", sddl: trustedOwner + "(A;OICI;FA;;;SY)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)", wantErr: true},
 		{name: "untrusted owner", sddl: "O:BUG:SYD:P(A;OICI;FA;;;SY)", wantErr: true},
