@@ -33,6 +33,7 @@ const (
 	tokenUser               = 1
 	tokenGroups             = 2
 	tokenStatistics         = 10
+	tokenRestrictedSids     = 11
 	tokenSessionID          = 12
 	seGroupLogonID          = 0xC0000000
 )
@@ -324,6 +325,36 @@ type tokenStatisticsInfo struct {
 type sidAndAttributes struct {
 	SID        uintptr
 	Attributes uint32
+}
+
+func tokenHasRestrictedSID(token windows.Token, expectedSID string) (bool, error) {
+	groups, err := tokenInformation(token, tokenRestrictedSids)
+	if err != nil {
+		return false, fmt.Errorf("read restricted service SID list: %w", err)
+	}
+	if len(groups) < 4 {
+		return false, errors.New("restricted service SID list is truncated")
+	}
+	count := *(*uint32)(unsafe.Pointer(&groups[0]))
+	var header struct {
+		Count uint32
+		First sidAndAttributes
+	}
+	offset := unsafe.Offsetof(header.First)
+	entrySize := unsafe.Sizeof(sidAndAttributes{})
+	if uintptr(len(groups)) < offset || uint64(count)*uint64(entrySize) > uint64(len(groups))-uint64(offset) {
+		return false, errors.New("restricted service SID count exceeds returned buffer")
+	}
+	for i := uint32(0); i < count; i++ {
+		entry := (*sidAndAttributes)(unsafe.Pointer(&groups[offset+uintptr(i)*entrySize]))
+		if entry.SID == 0 {
+			continue
+		}
+		if strings.EqualFold((*windows.SID)(unsafe.Pointer(entry.SID)).String(), expectedSID) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func tokenInformation(token windows.Token, class uint32) ([]byte, error) {
@@ -656,6 +687,13 @@ func verifyBrokerServiceSID(serviceSID string) error {
 	restricted, _, callErr := procIsTokenRestricted.Call(uintptr(token))
 	if restricted == 0 {
 		return fmt.Errorf("SCM broker token is not restricted by the service SID policy: %w", callErr)
+	}
+	present, err := tokenHasRestrictedSID(token, serviceSID)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return errors.New("SCM broker restricted SID list does not contain its dedicated service SID")
 	}
 	return nil
 }
