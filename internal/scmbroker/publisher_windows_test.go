@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func TestDecodePublisherPolicyAcceptsCanonicalPin(t *testing.T) {
+func TestDecodePublisherPolicyAcceptsCanonicalSHA256(t *testing.T) {
 	const pin = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
 	got, err := decodePublisherPolicy([]byte(`{"schema":1,"publisher_sha256":"` + pin + `"}`))
 	if err != nil {
@@ -22,13 +22,15 @@ func TestDecodePublisherPolicyAcceptsCanonicalPin(t *testing.T) {
 }
 
 func TestDecodePublisherPolicyRejectsUnsafeShapes(t *testing.T) {
+	const pin = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
 	cases := []string{
-		`{"schema":1,"publisher_thumbprint":"0123456789abcdef0123456789abcdef01234567"}`,
-		`{"schema":1,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF","extra":true}`,
-		`{"schema":1,"schema":1,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"}`,
-		`{"schema":2,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"}`,
-		`{"schema":1,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF0123456Z"}`,
-		`{"schema":1,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"} {}`,
+		`{"schema":1,"publisher_sha256":"` + strings.ToLower(pin) + `"}`,
+		`{"schema":1,"publisher_sha256":"` + pin + `","extra":true}`,
+		`{"schema":1,"schema":1,"publisher_sha256":"` + pin + `"}`,
+		`{"schema":1,"Schema":2,"publisher_sha256":"` + pin + `"}`,
+		`{"schema":2,"publisher_sha256":"` + pin + `"}`,
+		`{"schema":1,"publisher_sha256":"0123456789ABCDEF"}`,
+		`{"schema":1,"publisher_sha256":"` + pin + `"} {}`,
 	}
 	for _, input := range cases {
 		t.Run(input, func(t *testing.T) {
@@ -56,20 +58,18 @@ func TestProcessImagePathRejectsInvalidHandle(t *testing.T) {
 }
 
 func TestPublisherPolicyFailsClosedWhenNotProvisioned(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("ProgramData", root)
+	t.Setenv("ProgramData", filepath.Join(t.TempDir(), "spoofed"))
 	if _, err := loadPublisherPolicy(); err == nil {
 		t.Fatal("missing publisher policy was accepted")
 	}
 }
 
 func TestPublisherPolicyRequiresUppercaseSHA256Fingerprint(t *testing.T) {
-	pin := strings.Repeat("A", 64)
-	if !publisherThumbprintPattern.MatchString(pin) {
+	if !publisherSHA256Pattern.MatchString(strings.Repeat("A", 64)) {
 		t.Fatal("canonical SHA-256 fingerprint was rejected")
 	}
-	if publisherThumbprintPattern.MatchString(strings.Repeat("a", 64)) {
-		t.Fatal("lowercase thumbprint was accepted")
+	if publisherSHA256Pattern.MatchString(strings.Repeat("a", 64)) {
+		t.Fatal("lowercase fingerprint was accepted")
 	}
 }
 
