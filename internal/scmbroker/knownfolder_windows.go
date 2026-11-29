@@ -4,6 +4,7 @@ package scmbroker
 
 import (
 	"fmt"
+	"path/filepath"
 	"syscall"
 	"unsafe"
 
@@ -39,10 +40,10 @@ func knownFolderPath(folder *knownFolderGUID) (string, error) {
 	}
 	defer procCoTaskMemFreeKnownFolder.Call(uintptr(unsafe.Pointer(path)))
 	value := windows.UTF16PtrToString(path)
-	if value == "" || !windows.IsAbs(value) {
+	if value == "" || !filepath.IsAbs(value) {
 		return "", fmt.Errorf("Windows known folder returned an invalid absolute path: %w", callErr)
 	}
-	return windows.Clean(value), nil
+	return filepath.Clean(value), nil
 }
 
 func programFilesPath() (string, error) {
