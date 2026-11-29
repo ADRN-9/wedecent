@@ -68,7 +68,7 @@ func TestEnableServiceSIDConfiguresAndVerifiesSCMService(t *testing.T) {
 	name := fmt.Sprintf("WeDecentSIDTest_%d", os.Getpid())
 	if err := Install(InstallOptions{
 		Name:       name,
-		Account:    "NT AUTHORITY\\LocalService",
+		Account:    "NT SERVICE\\" + name,
 		Executable: executable,
 	}); err != nil {
 		t.Fatalf("install temporary SCM service: %v", err)
