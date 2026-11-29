@@ -49,7 +49,7 @@ func InstallService(executable string) error {
 		Name:        brokerServiceName,
 		DisplayName: "WeDecent SCM Broker",
 		Description: "Privileged, fail-closed WeDecent service broker",
-		Account:     "NT AUTHORITY\\LocalService",
+		Account:     "NT SERVICE\\WeDecentSCMBroker",
 		Executable:  executable,
 		Automatic:   true,
 	}); err != nil {
