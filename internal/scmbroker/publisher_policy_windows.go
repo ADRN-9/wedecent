@@ -204,6 +204,9 @@ func validateProtectedExecutablePathSDDL(actual string) error {
 			continue
 		}
 		trustee := strings.ToUpper(match[6])
+		if trustee == "CO" && strings.Contains(strings.ToUpper(match[2]), "IO") {
+			continue
+		}
 		mask := strings.ToUpper(match[3])
 		write := mask == "GA" || mask == "FA" || mask == "GW" || mask == "FW" ||
 			mask == "WD" || mask == "WO" || mask == "DC" || mask == "WP" ||
