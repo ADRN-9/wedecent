@@ -51,7 +51,7 @@ var (
 	procOpenThreadToken             = advapi32.NewProc("OpenThreadToken")
 	procGetTokenInformation         = advapi32.NewProc("GetTokenInformation")
 	procOpenProcessToken            = advapi32.NewProc("OpenProcessToken")
-	procIsTokenRestricted            = advapi32.NewProc("IsTokenRestricted")
+	procIsTokenRestricted           = advapi32.NewProc("IsTokenRestricted")
 	procEqualSid                    = advapi32.NewProc("EqualSid")
 	procCheckTokenMembership        = advapi32.NewProc("CheckTokenMembership")
 	procGetSidSubAuthorityCount     = advapi32.NewProc("GetSidSubAuthorityCount")
