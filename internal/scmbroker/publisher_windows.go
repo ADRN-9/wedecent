@@ -104,30 +104,29 @@ func verifyAuthenticodePublisher(path string) (string, error) {
 	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) {
 		return "", errors.New("broker publisher verification requires an absolute executable path")
 	}
-	clean := filepath.Clean(path)
-	filePath, err := windows.UTF16PtrFromString(clean)
+	filePath, err := windows.UTF16PtrFromString(filepath.Clean(path))
 	if err != nil {
 		return "", fmt.Errorf("encode executable path: %w", err)
 	}
-	action := winTrustGUID{
-		Data1: 0x00AAC56B,
-		Data2: 0xCD44,
-		Data3: 0x11D0,
-		Data4: [8]byte{0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE},
-	}
 	file, err := windows.CreateFile(
-		filePath,
-		windows.GENERIC_READ,
-		windows.FILE_SHARE_READ,
-		nil,
-		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
-		0,
+		filePath, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil,
+		windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0,
 	)
 	if err != nil {
 		return "", fmt.Errorf("open broker executable without replacement sharing: %w", err)
 	}
 	defer windows.CloseHandle(file)
+	return verifyAuthenticodePublisherHandle(path, file)
+}
+
+func verifyAuthenticodePublisherHandle(path string, file windows.Handle) (string, error) {
+	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) || file == 0 || file == windows.InvalidHandle {
+		return "", errors.New("broker publisher verification requires an absolute path and valid open file handle")
+	}
+	filePath, err := windows.UTF16PtrFromString(filepath.Clean(path))
+	if err != nil {
+		return "", fmt.Errorf("encode executable path: %w", err)
+	}
 	var fileInfoByHandle windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(file, &fileInfoByHandle); err != nil {
 		return "", fmt.Errorf("inspect broker executable handle: %w", err)
