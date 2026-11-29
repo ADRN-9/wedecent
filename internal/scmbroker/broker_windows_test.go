@@ -11,6 +11,15 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func TestBrokerUsesDedicatedVirtualServiceAccount(t *testing.T) {
+	if brokerServiceAccount != `NT SERVICE\WeDecentSCMBroker` {
+		t.Fatalf("broker service account = %q", brokerServiceAccount)
+	}
+	if strings.EqualFold(brokerServiceAccount, "NT AUTHORITY\\LocalService") {
+		t.Fatal("broker must not share the LocalService identity")
+	}
+}
+
 func TestBrokerServiceSIDIsStableAndFixed(t *testing.T) {
 	got, err := brokerServiceSID("WeDecentSCMBroker")
 	if err != nil {
