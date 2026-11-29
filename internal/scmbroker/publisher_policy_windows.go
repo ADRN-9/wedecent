@@ -167,6 +167,10 @@ func verifyProtectedExecutablePathACL(handle windows.Handle) error {
 	if err != nil {
 		return err
 	}
+	return validateProtectedExecutablePathSDDL(actual)
+}
+
+func validateProtectedExecutablePathSDDL(actual string) error {
 	ownerText := ""
 	if strings.HasPrefix(actual, "O:") {
 		ownerText = strings.TrimPrefix(actual, "O:")
@@ -183,23 +187,36 @@ func verifyProtectedExecutablePathACL(handle windows.Handle) error {
 	if !trustedOwners[strings.ToUpper(ownerText)] {
 		return fmt.Errorf("executable path owner is not trusted: %s", ownerText)
 	}
-	for _, match := range sddlACEPattern.FindAllStringSubmatch(actual, -1) {
+	daclIndex := strings.Index(actual, "D:")
+	if daclIndex < 0 {
+		return errors.New("executable path has no DACL")
+	}
+	aces := sddlACEPattern.FindAllStringSubmatch(actual[daclIndex:], -1)
+	if len(aces) == 0 {
+		return errors.New("executable path has an empty or unparseable DACL")
+	}
+	trustedPrincipals := map[string]bool{
+		"SY": true, "BA": true,
+		"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464": true,
+		"BU": true, "AU": true, "WD": true,
+	}
+	for _, match := range aces {
 		if match[1] != "A" {
 			continue
 		}
 		trustee := strings.ToUpper(match[6])
-		if trustee != "BU" && trustee != "AU" && trustee != "WD" {
-			continue
+		if !trustedPrincipals[trustee] {
+			return fmt.Errorf("executable path has an unreviewed allow principal %s", trustee)
 		}
 		mask := strings.ToUpper(match[3])
 		write := mask == "GA" || mask == "FA" || mask == "GW" || mask == "FW" ||
 			mask == "WD" || mask == "WO" || mask == "DC" || mask == "WP" ||
 			mask == "AD" || mask == "WE" || mask == "WA"
 		if numeric, err := strconv.ParseUint(mask, 0, 32); err == nil {
-			const writeBits = uint64(0x40000000 | 0x10000000 | 0x00010000 | 0x00040000 | 0x00080000 | 0x00000002 | 0x00000004 | 0x00000010 | 0x00000100)
+			const writeBits = uint64(0x40000000 | 0x10000000 | 0x00010000 | 0x00040000 | 0x00080000 | 0x00000002 | 0x00000004 | 0x00000010 | 0x00000040 | 0x00000100)
 			write = numeric&writeBits != 0
 		}
-		if write {
+		if write && (trustee == "BU" || trustee == "AU" || trustee == "WD") {
 			return fmt.Errorf("executable path grants write-capable access to untrusted principal %s", trustee)
 		}
 	}
