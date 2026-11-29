@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -132,7 +133,7 @@ func rejectDuplicateKeys(data []byte) error {
 					return err
 				}
 				key, ok := k.(string)
-				if !ok || seen[key] {
+				if !ok || seen[key] || strings.ToLower(key) != key {
 					return ErrInvalidMessage
 				}
 				seen[key] = true
