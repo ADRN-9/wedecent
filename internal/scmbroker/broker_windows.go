@@ -247,7 +247,7 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			result, _, callErr = procGetNamedPipeClientProcessID.Call(
 				uintptr(pipe), uintptr(unsafe.Pointer(&confirmedPID)),
 			)
-			if result == 0 || confirmedPID != pid {
+			if result == 0 || !sameClientPID(confirmedPID, pid) {
 				return false, errors.New("named-pipe client process identity changed during authentication")
 			}
 			clientIdentity, err := readTokenIdentity(clientToken)
@@ -258,7 +258,7 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			if err != nil {
 				return false, fmt.Errorf("read client process token identity: %w", err)
 			}
-			if clientIdentity != processIdentity {
+			if !sameTokenIdentity(clientIdentity, processIdentity) {
 				return false, errors.New("pipe token user, logon session, or Windows session does not match client process token")
 			}
 			if err := validateAdministratorHighIntegrityToken(processToken); err != nil {
@@ -292,11 +292,19 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 	)
 }
 
+func sameClientPID(actual, expected uint32) bool {
+	return actual != 0 && actual == expected
+}
+
 type tokenIdentity struct {
 	UserSID         string
 	AuthenticationID uint64
 	SessionID       uint32
 	LogonSID        string
+}
+
+func sameTokenIdentity(a, b tokenIdentity) bool {
+	return a == b
 }
 
 type tokenStatisticsInfo struct {
