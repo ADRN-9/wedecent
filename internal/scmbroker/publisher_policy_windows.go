@@ -28,63 +28,20 @@ const (
 
 var (
 	advapiPublisherPolicy        = syscall.NewLazyDLL("advapi32.dll")
-	procGetSecurityInfo           = advapiPublisherPolicy.NewProc("GetSecurityInfo")
+	procGetSecurityInfo          = advapiPublisherPolicy.NewProc("GetSecurityInfo")
 	procConvertSDToStringSD      = advapiPublisherPolicy.NewProc("ConvertSecurityDescriptorToStringSecurityDescriptorW")
 	kernelPublisherPolicy        = syscall.NewLazyDLL("kernel32.dll")
 	procLocalFreePublisherPolicy = kernelPublisherPolicy.NewProc("LocalFree")
 )
 
 type publisherPolicy struct {
-	Schema              uint32 `json:"schema"`
+	Schema          uint32 `json:"schema"`
 	PublisherSHA256 string `json:"publisher_sha256"`
 }
 
-var publisherThumbprintPattern = regexp.MustCompile(`^[A-F0-9]{64}//go:build windows
+var publisherSHA256Pattern = regexp.MustCompile(`^[A-F0-9]{64}$`)
+var sddlACEPattern = regexp.MustCompile(`\((A|D);([^;]*);([^;]*);([^;]*);([^;]*);([^)]+)\)`)
 
-package scmbroker
-
-import (
-	"bytes"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"os"
-	"path/filepath"
-	"regexp"
-	"strconv"
-	"strings"
-	"syscall"
-	"unsafe"
-
-	"golang.org/x/sys/windows"
-)
-
-const (
-	seFileObject             = 1
-	ownerSecurityInformation = 0x1
-	daclSecurityInformation  = 0x4
-	sddlRevision1            = 1
-)
-
-var (
-	advapiPublisherPolicy        = syscall.NewLazyDLL("advapi32.dll")
-	procGetSecurityInfo           = advapiPublisherPolicy.NewProc("GetSecurityInfo")
-	procConvertSDToStringSD      = advapiPublisherPolicy.NewProc("ConvertSecurityDescriptorToStringSecurityDescriptorW")
-	kernelPublisherPolicy        = syscall.NewLazyDLL("kernel32.dll")
-	procLocalFreePublisherPolicy = kernelPublisherPolicy.NewProc("LocalFree")
-)
-
-type publisherPolicy struct {
-	Schema              uint32 `json:"schema"`
-	PublisherSHA256 string `json:"publisher_sha256"`
-}
-
-var publisherThumbprintPattern = regexp.MustCompile()
-
-// loadPublisherPolicy reads the single production publisher pin from a
-// machine-protected location. The installer must provision this file and its
-// ACLs from an independently authenticated release-publisher certificate.
 func loadPublisherPolicy() (publisherPolicy, error) {
 	var zero publisherPolicy
 	programData, err := programDataPath()
@@ -135,12 +92,15 @@ func loadPublisherPolicy() (publisherPolicy, error) {
 			_ = windows.CloseHandle(handle)
 			return zero, err
 		}
-		if !item.dir {
-			policyFile = handle
+		if item.dir {
+			if err := windows.CloseHandle(handle); err != nil {
+				return zero, fmt.Errorf("close publisher policy directory handle: %w", err)
+			}
 		} else {
-			_ = windows.CloseHandle(handle)
+			policyFile = handle
 		}
 	}
+
 	file := os.NewFile(uintptr(policyFile), path)
 	if file == nil {
 		return zero, errors.New("wrap protected publisher policy handle")
@@ -172,15 +132,13 @@ func decodePublisherPolicy(data []byte) (publisherPolicy, error) {
 	if decoder.Decode(new(any)) != io.EOF {
 		return zero, errors.New("publisher policy contains trailing data")
 	}
-	if policy.Schema != 1 || !publisherThumbprintPattern.MatchString(policy.PublisherSHA256) {
+	if policy.Schema != 1 || !publisherSHA256Pattern.MatchString(policy.PublisherSHA256) {
 		return zero, errors.New("publisher policy schema or signer SHA-256 fingerprint is invalid")
 	}
 	return policy, nil
 }
 
-var sddlACEPattern = regexp.MustCompile(`\\((A|D);([^;]*);([^;]*);([^;]*);([^;]*);([^)]+)\\)`)
-
-func verifyProtectedExecutablePathACL(handle windows.Handle) error {
+func securityDescriptorStringForHandle(handle windows.Handle) (string, error) {
 	var owner, dacl, descriptor uintptr
 	result, _, _ := procGetSecurityInfo.Call(
 		uintptr(handle), seFileObject, ownerSecurityInformation|daclSecurityInformation,
@@ -188,7 +146,7 @@ func verifyProtectedExecutablePathACL(handle windows.Handle) error {
 		uintptr(unsafe.Pointer(&descriptor)),
 	)
 	if result != 0 {
-		return fmt.Errorf("read executable path handle owner/DACL: %w", syscall.Errno(result))
+		return "", fmt.Errorf("read filesystem handle owner/DACL: %w", syscall.Errno(result))
 	}
 	defer procLocalFreePublisherPolicy.Call(descriptor)
 	var sddl *uint16
@@ -198,10 +156,17 @@ func verifyProtectedExecutablePathACL(handle windows.Handle) error {
 		uintptr(unsafe.Pointer(&sddl)), uintptr(unsafe.Pointer(&length)),
 	)
 	if ok == 0 {
-		return fmt.Errorf("convert executable path ACL: %w", callErr)
+		return "", fmt.Errorf("convert filesystem handle ACL: %w", callErr)
 	}
 	defer procLocalFreePublisherPolicy.Call(uintptr(unsafe.Pointer(sddl)))
-	actual := windows.UTF16PtrToString(sddl)
+	return windows.UTF16PtrToString(sddl), nil
+}
+
+func verifyProtectedExecutablePathACL(handle windows.Handle) error {
+	actual, err := securityDescriptorStringForHandle(handle)
+	if err != nil {
+		return err
+	}
 	ownerText := ""
 	if strings.HasPrefix(actual, "O:") {
 		ownerText = strings.SplitN(strings.TrimPrefix(actual, "O:"), "G:", 2)[0]
@@ -237,37 +202,10 @@ func verifyProtectedExecutablePathACL(handle windows.Handle) error {
 }
 
 func verifyPublisherPolicyHandleACL(handle windows.Handle, directory bool) error {
-	var owner, dacl, descriptor uintptr
-	result, _, _ := procGetSecurityInfo.Call(
-		uintptr(handle),
-		seFileObject,
-		ownerSecurityInformation|daclSecurityInformation,
-		uintptr(unsafe.Pointer(&owner)),
-		0,
-		uintptr(unsafe.Pointer(&dacl)),
-		0,
-		uintptr(unsafe.Pointer(&descriptor)),
-	)
-	if result != 0 {
-		return fmt.Errorf("read publisher policy handle owner/DACL: %w", syscall.Errno(result))
+	actual, err := securityDescriptorStringForHandle(handle)
+	if err != nil {
+		return err
 	}
-	defer procLocalFreePublisherPolicy.Call(descriptor)
-
-	var sddl *uint16
-	var length uint32
-	ok, _, callErr := procConvertSDToStringSD.Call(
-		descriptor,
-		sddlRevision1,
-		ownerSecurityInformation|daclSecurityInformation,
-		uintptr(unsafe.Pointer(&sddl)),
-		uintptr(unsafe.Pointer(&length)),
-	)
-	if ok == 0 {
-		return fmt.Errorf("convert publisher policy handle ACL: %w", callErr)
-	}
-	defer procLocalFreePublisherPolicy.Call(uintptr(unsafe.Pointer(sddl)))
-	actual := windows.UTF16PtrToString(sddl)
-
 	serviceSID, err := brokerServiceSID("WeDecentSCMBroker")
 	if err != nil {
 		return err
