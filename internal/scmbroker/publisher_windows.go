@@ -134,6 +134,12 @@ func verifyAuthenticodePublisherHandle(path string, file windows.Handle) (string
 	if fileInfoByHandle.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return "", errors.New("broker executable must not be a reparse point")
 	}
+	action := winTrustGUID{
+		Data1: 0x00AAC56B,
+		Data2: 0xCD44,
+		Data3: 0x11D0,
+		Data4: [8]byte{0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE},
+	}
 	fileInfo := winTrustFileInfo{
 		Size:     uint32(unsafe.Sizeof(winTrustFileInfo{})),
 		FilePath: filePath,
