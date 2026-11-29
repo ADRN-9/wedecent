@@ -43,7 +43,7 @@ const (
 	serviceQueryStatus     = 0x00000004
 	serviceChangeConfig    = 0x00000002
 	serviceConfigSIDInfo   = 5
-	serviceSIDUnrestricted = 1
+	serviceSIDRestricted   = 3
 	serviceStart           = 0x00000010
 	serviceStop            = 0x00000020
 	serviceDelete          = 0x00010000
@@ -328,7 +328,7 @@ func EnableServiceSID(name string) error {
 		return err
 	}
 	defer closeServiceHandle(h)
-	info := serviceSIDInfo{ServiceSIDType: serviceSIDUnrestricted}
+	info := serviceSIDInfo{ServiceSIDType: serviceSIDRestricted}
 	result, _, callErr := procChangeServiceConfig2W.Call(h, serviceConfigSIDInfo, uintptr(unsafe.Pointer(&info)))
 	if result == 0 {
 		return winCallError("ChangeServiceConfig2W(service SID)", callErr)
@@ -342,8 +342,8 @@ func EnableServiceSID(name string) error {
 	if result == 0 {
 		return winCallError("QueryServiceConfig2W(service SID)", callErr)
 	}
-	if verified.ServiceSIDType != serviceSIDUnrestricted {
-		return fmt.Errorf("service %q does not have unrestricted service SID enabled", name)
+	if verified.ServiceSIDType != serviceSIDRestricted {
+		return fmt.Errorf("service %q does not have restricted service SID enabled", name)
 	}
 	return nil
 }
