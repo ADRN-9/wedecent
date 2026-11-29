@@ -357,9 +357,9 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 	if userRecord.SID == 0 {
 		return identity, errors.New("token user SID is missing")
 	}
-	identity.UserSID, err = (*windows.SID)(unsafe.Pointer(userRecord.SID)).String()
-	if err != nil {
-		return tokenIdentity{}, fmt.Errorf("format token user SID: %w", err)
+	identity.UserSID = (*windows.SID)(unsafe.Pointer(userRecord.SID)).String()
+	if identity.UserSID == "" {
+		return tokenIdentity{}, errors.New("format token user SID failed")
 	}
 
 	stats, err := tokenInformation(token, tokenStatistics)
@@ -397,9 +397,9 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 	for i := uint32(0); i < count; i++ {
 		entry := (*sidAndAttributes)(unsafe.Pointer(&groups[offset+uintptr(i)*entrySize]))
 		if entry.SID != 0 && entry.Attributes&seGroupLogonID == seGroupLogonID {
-			identity.LogonSID, err = (*windows.SID)(unsafe.Pointer(entry.SID)).String()
-			if err != nil {
-				return tokenIdentity{}, fmt.Errorf("format token logon SID: %w", err)
+			identity.LogonSID = (*windows.SID)(unsafe.Pointer(entry.SID)).String()
+			if identity.LogonSID == "" {
+				return tokenIdentity{}, errors.New("format token logon SID failed")
 			}
 			break
 		}
