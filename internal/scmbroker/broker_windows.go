@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -267,6 +268,9 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			if err != nil {
 				return false, err
 			}
+			if err := verifyBrokerClientExecutableRole(imagePath); err != nil {
+				return false, err
+			}
 			thumbprint, err := verifyAuthenticodePublisher(imagePath)
 			if err != nil {
 				return false, fmt.Errorf("pipe client executable failed Authenticode verification: %w", err)
@@ -393,6 +397,55 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 		return tokenIdentity{}, errors.New("token has no logon SID")
 	}
 	return identity, nil
+}
+
+// verifyBrokerClientExecutableRole narrows publisher trust to the one installed
+// executable role that owns the agent service-management CLI.
+func verifyBrokerClientExecutableRole(imagePath string) error {
+	programFiles, err := programFilesPath()
+	if err != nil {
+		return err
+	}
+	expected := filepath.Join(programFiles, "WeDecent", "wd-agent.exe")
+	actual, err := filepath.Abs(imagePath)
+	if err != nil {
+		return fmt.Errorf("canonicalize pipe client image path: %w", err)
+	}
+	if !strings.EqualFold(filepath.Clean(actual), filepath.Clean(expected)) {
+		return errors.New("pipe client is not the installed WeDecent agent management executable")
+	}
+	for _, item := range []struct {
+		path string
+		dir bool
+	}{{programFiles, true}, {filepath.Join(programFiles, "WeDecent"), true}, {expected, false}} {
+		name, err := windows.UTF16PtrFromString(item.path)
+		if err != nil {
+			return err
+		}
+		access := uint32(windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES)
+		flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT)
+		if item.dir {
+			flags |= windows.FILE_FLAG_BACKUP_SEMANTICS
+		}
+		handle, err := windows.CreateFile(name, access, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, flags, 0)
+		if err != nil {
+			return fmt.Errorf("open protected client image path: %w", err)
+		}
+		var info windows.ByHandleFileInformation
+		infoErr := windows.GetFileInformationByHandle(handle, &info)
+		closeErr := windows.CloseHandle(handle)
+		if infoErr != nil {
+			return fmt.Errorf("inspect protected client image path: %w", infoErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close protected client image path: %w", closeErr)
+		}
+		isDirectory := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || isDirectory != item.dir {
+			return errors.New("client image path contains a reparse point or unexpected object type")
+		}
+	}
+	return nil
 }
 
 // sameTokenUserSID compares the SID pointers in TOKEN_USER records.
