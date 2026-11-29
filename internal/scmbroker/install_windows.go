@@ -11,7 +11,10 @@ import (
 	"wedecent.com/wedecent/internal/winservice"
 )
 
-const brokerServiceName = "WeDecentSCMBroker"
+const (
+	brokerServiceName = "WeDecentSCMBroker"
+	brokerServiceAccount = `NT SERVICE\\WeDecentSCMBroker`
+)
 
 // InstallService installs the broker only after the binary's signer matches
 // the independently provisioned publisher policy. It never invents a trust pin.
