@@ -30,6 +30,10 @@ const (
 	tokenIntegrityLevel     = 25
 	tokenIsAppContainer     = 29
 	tokenUser               = 1
+	tokenGroups             = 2
+	tokenStatistics         = 10
+	tokenSessionID          = 12
+	seGroupLogonID          = 0xC0000000
 )
 
 var (
@@ -236,29 +240,25 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			}
 			defer processToken.Close()
 
-			var clientUserInfo, processUserInfo [1024]byte
-			result, _, callErr = procGetTokenInformation.Call(
-				uintptr(clientToken),
-				tokenUser,
-				uintptr(unsafe.Pointer(&clientUserInfo[0])),
-				uintptr(len(clientUserInfo)),
-				uintptr(unsafe.Pointer(&returned)),
+			// Re-query the pipe PID after opening the process to close the
+			// PID-query/OpenProcess reuse window.
+			var confirmedPID uint32
+			result, _, callErr = procGetNamedPipeClientProcessID.Call(
+				uintptr(pipe), uintptr(unsafe.Pointer(&confirmedPID)),
 			)
-			if result == 0 {
-				return false, fmt.Errorf("query impersonated user: %w", callErr)
+			if result == 0 || confirmedPID != pid {
+				return false, errors.New("named-pipe client process identity changed during authentication")
 			}
-			result, _, callErr = procGetTokenInformation.Call(
-				uintptr(processToken),
-				tokenUser,
-				uintptr(unsafe.Pointer(&processUserInfo[0])),
-				uintptr(len(processUserInfo)),
-				uintptr(unsafe.Pointer(&returned)),
-			)
-			if result == 0 {
-				return false, fmt.Errorf("query process user: %w", callErr)
+			clientIdentity, err := readTokenIdentity(clientToken)
+			if err != nil {
+				return false, fmt.Errorf("read impersonation token identity: %w", err)
 			}
-			if !sameTokenUserSID(&clientUserInfo[0], &processUserInfo[0]) {
-				return false, errors.New("pipe token does not match client process token")
+			processIdentity, err := readTokenIdentity(processToken)
+			if err != nil {
+				return false, fmt.Errorf("read client process token identity: %w", err)
+			}
+			if clientIdentity != processIdentity {
+				return false, errors.New("pipe token user, logon session, or Windows session does not match client process token")
 			}
 			if err := validateAdministratorHighIntegrityToken(processToken); err != nil {
 				return false, fmt.Errorf("client process token is not an eligible elevated administrator token: %w", err)
@@ -284,6 +284,115 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			return false, nil
 		},
 	)
+}
+
+type tokenIdentity struct {
+	UserSID         string
+	AuthenticationID uint64
+	SessionID       uint32
+	LogonSID        string
+}
+
+type tokenStatisticsInfo struct {
+	TokenID          uint64
+	AuthenticationID uint64
+	ExpirationTime   int64
+	TokenType        uint32
+	Impersonation    uint32
+	DynamicCharged   uint32
+	DynamicAvailable uint32
+	GroupCount       uint32
+	PrivilegeCount   uint32
+	ModifiedID       uint64
+}
+
+type sidAndAttributes struct {
+	SID        uintptr
+	Attributes uint32
+}
+
+func tokenInformation(token windows.Token, class uint32) ([]byte, error) {
+	var needed uint32
+	result, _, callErr := procGetTokenInformation.Call(
+		uintptr(token), uintptr(class), 0, 0, uintptr(unsafe.Pointer(&needed)),
+	)
+	if result != 0 || needed == 0 || needed > 1<<20 {
+		if result != 0 {
+			return nil, errors.New("unexpected empty token information")
+		}
+		return nil, fmt.Errorf("query token information size: %w", callErr)
+	}
+	buffer := make([]byte, needed)
+	result, _, callErr = procGetTokenInformation.Call(
+		uintptr(token), uintptr(class), uintptr(unsafe.Pointer(&buffer[0])),
+		uintptr(len(buffer)), uintptr(unsafe.Pointer(&needed)),
+	)
+	if result == 0 || needed > uint32(len(buffer)) {
+		return nil, fmt.Errorf("read token information: %w", callErr)
+	}
+	return buffer[:needed], nil
+}
+
+func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
+	var identity tokenIdentity
+	user, err := tokenInformation(token, tokenUser)
+	if err != nil {
+		return identity, err
+	}
+	userRecord := (*sidAndAttributes)(unsafe.Pointer(&user[0]))
+	if userRecord.SID == 0 {
+		return identity, errors.New("token user SID is missing")
+	}
+	identity.UserSID, err = (*windows.SID)(unsafe.Pointer(userRecord.SID)).String()
+	if err != nil {
+		return tokenIdentity{}, fmt.Errorf("format token user SID: %w", err)
+	}
+
+	stats, err := tokenInformation(token, tokenStatistics)
+	if err != nil {
+		return tokenIdentity{}, err
+	}
+	if len(stats) < int(unsafe.Sizeof(tokenStatisticsInfo{})) {
+		return tokenIdentity{}, errors.New("token statistics are truncated")
+	}
+	identity.AuthenticationID = (*tokenStatisticsInfo)(unsafe.Pointer(&stats[0])).AuthenticationID
+
+	session, err := tokenInformation(token, tokenSessionID)
+	if err != nil {
+		return tokenIdentity{}, err
+	}
+	if len(session) < 4 {
+		return tokenIdentity{}, errors.New("token session ID is truncated")
+	}
+	identity.SessionID = *(*uint32)(unsafe.Pointer(&session[0]))
+
+	groups, err := tokenInformation(token, tokenGroups)
+	if err != nil {
+		return tokenIdentity{}, err
+	}
+	if len(groups) < 4 {
+		return tokenIdentity{}, errors.New("token groups are truncated")
+	}
+	count := *(*uint32)(unsafe.Pointer(&groups[0]))
+	offset := uintptr(4)
+	entrySize := unsafe.Sizeof(sidAndAttributes{})
+	if uint64(count)*uint64(entrySize) > uint64(len(groups))-4 {
+		return tokenIdentity{}, errors.New("token group count exceeds returned buffer")
+	}
+	for i := uint32(0); i < count; i++ {
+		entry := (*sidAndAttributes)(unsafe.Pointer(&groups[offset+uintptr(i)*entrySize]))
+		if entry.SID != 0 && entry.Attributes&seGroupLogonID == seGroupLogonID {
+			identity.LogonSID, err = (*windows.SID)(unsafe.Pointer(entry.SID)).String()
+			if err != nil {
+				return tokenIdentity{}, fmt.Errorf("format token logon SID: %w", err)
+			}
+			break
+		}
+	}
+	if identity.LogonSID == "" {
+		return tokenIdentity{}, errors.New("token has no logon SID")
+	}
+	return identity, nil
 }
 
 // sameTokenUserSID compares the SID pointers in TOKEN_USER records.
