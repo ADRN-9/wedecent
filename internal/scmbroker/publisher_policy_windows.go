@@ -195,10 +195,9 @@ func validateProtectedExecutablePathSDDL(actual string) error {
 	if len(aces) == 0 || strings.Count(actual[daclIndex:], "(") != len(aces) {
 		return errors.New("executable path has an empty or unparseable DACL")
 	}
-	trustedPrincipals := map[string]bool{
+	privilegedPrincipals := map[string]bool{
 		"SY": true, "BA": true,
 		"S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464": true,
-		"BU": true, "AU": true, "WD": true,
 	}
 	for _, match := range aces {
 		if match[1] != "A" {
@@ -213,7 +212,7 @@ func validateProtectedExecutablePathSDDL(actual string) error {
 			const writeBits = uint64(0x40000000 | 0x10000000 | 0x00010000 | 0x00040000 | 0x00080000 | 0x00000002 | 0x00000004 | 0x00000010 | 0x00000040 | 0x00000100)
 			write = numeric&writeBits != 0
 		}
-		if write && !trustedPrincipals[trustee] {
+		if write && !privilegedPrincipals[trustee] {
 			return fmt.Errorf("executable path grants write-capable access to untrusted principal %s", trustee)
 		}
 	}
