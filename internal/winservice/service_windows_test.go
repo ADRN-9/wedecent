@@ -54,6 +54,12 @@ func TestServiceManagementUsesLeastPrivilegeMasks(t *testing.T) {
 	}
 }
 
+func TestBrokerServiceSIDUsesRestrictedMode(t *testing.T) {
+	if serviceSIDRestricted != 3 {
+		t.Fatalf("broker service SID mode = %d, want SERVICE_SID_TYPE_RESTRICTED (3)", serviceSIDRestricted)
+	}
+}
+
 func TestEnableServiceSIDConfiguresAndVerifiesSCMService(t *testing.T) {
 	executable, err := os.Executable()
 	if err != nil {
