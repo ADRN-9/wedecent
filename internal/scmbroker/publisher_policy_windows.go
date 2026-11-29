@@ -192,7 +192,7 @@ func validateProtectedExecutablePathSDDL(actual string) error {
 		return errors.New("executable path has no DACL")
 	}
 	aces := sddlACEPattern.FindAllStringSubmatch(actual[daclIndex:], -1)
-	if len(aces) == 0 {
+	if len(aces) == 0 || strings.Count(actual[daclIndex:], "(") != len(aces) {
 		return errors.New("executable path has an empty or unparseable DACL")
 	}
 	trustedPrincipals := map[string]bool{
@@ -205,9 +205,6 @@ func validateProtectedExecutablePathSDDL(actual string) error {
 			continue
 		}
 		trustee := strings.ToUpper(match[6])
-		if !trustedPrincipals[trustee] {
-			return fmt.Errorf("executable path has an unreviewed allow principal %s", trustee)
-		}
 		mask := strings.ToUpper(match[3])
 		write := mask == "GA" || mask == "FA" || mask == "GW" || mask == "FW" ||
 			mask == "WD" || mask == "WO" || mask == "DC" || mask == "WP" ||
@@ -216,7 +213,7 @@ func validateProtectedExecutablePathSDDL(actual string) error {
 			const writeBits = uint64(0x40000000 | 0x10000000 | 0x00010000 | 0x00040000 | 0x00080000 | 0x00000002 | 0x00000004 | 0x00000010 | 0x00000040 | 0x00000100)
 			write = numeric&writeBits != 0
 		}
-		if write && (trustee == "BU" || trustee == "AU" || trustee == "WD") {
+		if write && !trustedPrincipals[trustee] {
 			return fmt.Errorf("executable path grants write-capable access to untrusted principal %s", trustee)
 		}
 	}
