@@ -53,9 +53,9 @@ func loadPublisherPolicy() (publisherPolicy, error) {
 	path := filepath.Join(root, "publisher-policy.json")
 	volumeRoot := filepath.VolumeName(programData) + string(filepath.Separator)
 	items := []struct {
-		path       string
-		dir        bool
-		policyACL  bool
+		path      string
+		dir       bool
+		policyACL bool
 	}{{volumeRoot, true, false}, {programData, true, false}, {productRoot, true, true}, {root, true, true}, {path, false, true}}
 
 	var heldDirectories []windows.Handle
