@@ -449,6 +449,9 @@ func openBrokerClientExecutableRole(imagePath string) (windows.Handle, error) {
 		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 			return 0, errors.New("client image ancestor is a reparse point or not a directory")
 		}
+		if err := verifyProtectedExecutablePathACL(handle); err != nil {
+			return 0, fmt.Errorf("client image ancestor ACL: %w", err)
+		}
 	}
 	name, err := windows.UTF16PtrFromString(expected)
 	if err != nil {
@@ -466,6 +469,10 @@ func openBrokerClientExecutableRole(imagePath string) (windows.Handle, error) {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 		_ = windows.CloseHandle(handle)
 		return 0, errors.New("installed WeDecent agent executable is not a regular non-reparse file")
+	}
+	if err := verifyProtectedExecutablePathACL(handle); err != nil {
+		_ = windows.CloseHandle(handle)
+		return 0, fmt.Errorf("installed agent executable ACL: %w", err)
 	}
 	return handle, nil
 }
