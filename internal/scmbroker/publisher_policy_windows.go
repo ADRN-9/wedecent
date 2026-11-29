@@ -44,19 +44,19 @@ var sddlACEPattern = regexp.MustCompile(`\((A|D);([^;]*);([^;]*);([^;]*);([^;]*)
 
 func loadPublisherPolicy() (publisherPolicy, error) {
 	var zero publisherPolicy
-	programData, err := programDataPath()
+	programFiles, err := programFilesPath()
 	if err != nil {
 		return zero, err
 	}
-	productRoot := filepath.Join(programData, "WeDecent")
+	productRoot := filepath.Join(programFiles, "WeDecent")
 	root := filepath.Join(productRoot, "broker")
 	path := filepath.Join(root, "publisher-policy.json")
-	volumeRoot := filepath.VolumeName(programData) + string(filepath.Separator)
+	volumeRoot := filepath.VolumeName(programFiles) + string(filepath.Separator)
 	items := []struct {
 		path      string
 		dir       bool
 		policyACL bool
-	}{{volumeRoot, true, false}, {programData, true, false}, {productRoot, true, true}, {root, true, true}, {path, false, true}}
+	}{{volumeRoot, true, false}, {programFiles, true, false}, {productRoot, true, true}, {root, true, true}, {path, false, true}}
 
 	var heldDirectories []windows.Handle
 	defer func() {
