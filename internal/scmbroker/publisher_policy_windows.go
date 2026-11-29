@@ -56,7 +56,7 @@ func loadPublisherPolicy() (publisherPolicy, error) {
 		path      string
 		dir       bool
 		policyACL bool
-	}{{volumeRoot, true, false}, {programFiles, true, false}, {productRoot, true, true}, {root, true, true}, {path, false, true}}
+	}{{volumeRoot, true, false}, {programFiles, true, false}, {productRoot, true, false}, {root, true, true}, {path, false, true}}
 
 	var heldDirectories []windows.Handle
 	defer func() {
