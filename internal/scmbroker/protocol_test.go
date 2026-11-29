@@ -28,6 +28,8 @@ func TestReadRequestAcceptsOnlyReadOnlyAllowlist(t *testing.T) {
 	for _, raw := range []string{
 		`{"version":1,"request_id":"` + id + `","operation":"mutate"}`,
 		`{"version":1,"version":1,"request_id":"` + id + `","operation":"health"}`,
+		`{"version":1,"Version":2,"request_id":"` + id + `","operation":"health"}`,
+		`{"VERSION":1,"version":1,"request_id":"` + id + `","operation":"health"}`,
 		`{"version":1,"request_id":"` + id + `","operation":"health","extra":true}`,
 		`{"version":1,"request_id":"` + id + `","operation":"health"} {}`,
 	} {
