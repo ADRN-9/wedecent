@@ -637,8 +637,8 @@ func validateAdministratorHighIntegrityToken(token windows.Token) error {
 }
 
 // brokerServiceSID derives the Windows service SID for the fixed broker service
-// name. Installation must enable SERVICE_SID_TYPE_UNRESTRICTED (or a reviewed
-// restricted equivalent) so the service token actually contains this SID.
+// name. Installation must enable SERVICE_SID_TYPE_RESTRICTED so the service token
+// carries this SID in its restricted SID list.
 func brokerServiceSID(serviceName string) (string, error) {
 	if serviceName != "WeDecentSCMBroker" {
 		return "", errors.New("SCM broker: unexpected service name")
