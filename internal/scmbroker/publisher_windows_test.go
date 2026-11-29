@@ -105,7 +105,6 @@ func TestProtectedExecutablePathSDDLRejectsWritableAndUntrustedACLs(t *testing.T
 	}
 }
 
-
 func TestSDDLMaskDetectsDirectoryMutationRights(t *testing.T) {
 	cases := []struct {
 		mask string
