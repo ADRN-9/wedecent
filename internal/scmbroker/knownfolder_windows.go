@@ -32,16 +32,19 @@ var (
 
 func knownFolderPath(folder *knownFolderGUID) (string, error) {
 	var path *uint16
-	result, _, callErr := procSHGetKnownFolderPath.Call(
+	result, _, _ := procSHGetKnownFolderPath.Call(
 		uintptr(unsafe.Pointer(folder)), 0, 0, uintptr(unsafe.Pointer(&path)),
 	)
 	if result != 0 {
 		return "", fmt.Errorf("resolve Windows known folder: %w", syscall.Errno(result))
 	}
+	if path == nil {
+		return "", fmt.Errorf("Windows known folder returned a null path")
+	}
 	defer procCoTaskMemFreeKnownFolder.Call(uintptr(unsafe.Pointer(path)))
 	value := windows.UTF16PtrToString(path)
 	if value == "" || !filepath.IsAbs(value) {
-		return "", fmt.Errorf("Windows known folder returned an invalid absolute path: %w", callErr)
+		return "", fmt.Errorf("Windows known folder returned an invalid absolute path")
 	}
 	return filepath.Clean(value), nil
 }
