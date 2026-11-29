@@ -227,8 +227,8 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 				return false, err
 			}
 
-			// Bind the impersonation token to the kernel-reported client process.
-			// Exact publisher verification remains a mandatory, unimplemented gate.
+			// Bind the impersonation token to the kernel-reported client process
+			// and the protected, installed executable role.
 			process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 			if err != nil {
 				return false, fmt.Errorf("open pipe client process: %w", err)
@@ -413,8 +413,8 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 	return identity, nil
 }
 
-// verifyBrokerClientExecutableRole narrows publisher trust to the one installed
-// executable role that owns the agent service-management CLI.
+// protectedExecutable retains the image and every protected ancestor handle
+// until publisher verification has completed.
 type protectedExecutable struct {
 	handle    windows.Handle
 	ancestors []windows.Handle
