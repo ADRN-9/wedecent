@@ -122,3 +122,20 @@ func TestBrokerClientExecutableRoleRejectsUnapprovedPath(t *testing.T) {
 		t.Fatal("unapproved executable path was accepted")
 	}
 }
+
+
+func TestReadTokenIdentityCurrentProcess(t *testing.T) {
+	process, _, _ := procGetCurrentProcess.Call()
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.Handle(process), windows.TOKEN_QUERY, &token); err != nil {
+		t.Fatal(err)
+	}
+	defer token.Close()
+	identity, err := readTokenIdentity(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identity.UserSID == "" || identity.AuthenticationID == 0 || identity.LogonSID == "" {
+		t.Fatalf("incomplete current-process token identity: %#v", identity)
+	}
+}
