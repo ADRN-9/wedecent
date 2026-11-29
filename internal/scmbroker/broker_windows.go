@@ -268,10 +268,12 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			if err := verifyBrokerClientExecutableRole(imagePath); err != nil {
+			imageFile, err := openBrokerClientExecutableRole(imagePath)
+			if err != nil {
 				return false, err
 			}
-			thumbprint, err := verifyAuthenticodePublisher(imagePath)
+			defer windows.CloseHandle(imageFile)
+			thumbprint, err := verifyAuthenticodePublisherHandle(imagePath, imageFile)
 			if err != nil {
 				return false, fmt.Errorf("pipe client executable failed Authenticode verification: %w", err)
 			}
@@ -401,51 +403,63 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 
 // verifyBrokerClientExecutableRole narrows publisher trust to the one installed
 // executable role that owns the agent service-management CLI.
-func verifyBrokerClientExecutableRole(imagePath string) error {
+func openBrokerClientExecutableRole(imagePath string) (windows.Handle, error) {
 	programFiles, err := programFilesPath()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	expected := filepath.Join(programFiles, "WeDecent", "wd-agent.exe")
 	actual, err := filepath.Abs(imagePath)
 	if err != nil {
-		return fmt.Errorf("canonicalize pipe client image path: %w", err)
+		return 0, fmt.Errorf("canonicalize pipe client image path: %w", err)
 	}
 	if !strings.EqualFold(filepath.Clean(actual), filepath.Clean(expected)) {
-		return errors.New("pipe client is not the installed WeDecent agent management executable")
+		return 0, errors.New("pipe client is not the installed WeDecent agent management executable")
 	}
 	for _, item := range []struct {
 		path string
-		dir bool
-	}{{programFiles, true}, {filepath.Join(programFiles, "WeDecent"), true}, {expected, false}} {
+		dir  bool
+	}{{programFiles, true}, {filepath.Join(programFiles, "WeDecent"), true}} {
 		name, err := windows.UTF16PtrFromString(item.path)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		access := uint32(windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES)
-		flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT)
-		if item.dir {
-			flags |= windows.FILE_FLAG_BACKUP_SEMANTICS
-		}
-		handle, err := windows.CreateFile(name, access, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, flags, 0)
+		flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_FLAG_BACKUP_SEMANTICS)
+		handle, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, flags, 0)
 		if err != nil {
-			return fmt.Errorf("open protected client image path: %w", err)
+			return 0, fmt.Errorf("open protected client image ancestor: %w", err)
 		}
 		var info windows.ByHandleFileInformation
 		infoErr := windows.GetFileInformationByHandle(handle, &info)
 		closeErr := windows.CloseHandle(handle)
 		if infoErr != nil {
-			return fmt.Errorf("inspect protected client image path: %w", infoErr)
+			return 0, fmt.Errorf("inspect protected client image ancestor: %w", infoErr)
 		}
 		if closeErr != nil {
-			return fmt.Errorf("close protected client image path: %w", closeErr)
+			return 0, fmt.Errorf("close protected client image ancestor: %w", closeErr)
 		}
-		isDirectory := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
-		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || isDirectory != item.dir {
-			return errors.New("client image path contains a reparse point or unexpected object type")
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			return 0, errors.New("client image ancestor is a reparse point or not a directory")
 		}
 	}
-	return nil
+	name, err := windows.UTF16PtrFromString(expected)
+	if err != nil {
+		return 0, err
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open installed WeDecent agent executable without replacement sharing: %w", err)
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		_ = windows.CloseHandle(handle)
+		return 0, fmt.Errorf("inspect installed WeDecent agent executable: %w", err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = windows.CloseHandle(handle)
+		return 0, errors.New("installed WeDecent agent executable is not a regular non-reparse file")
+	}
+	return handle, nil
 }
 
 // sameTokenUserSID compares the SID pointers in TOKEN_USER records.
