@@ -79,3 +79,28 @@ func TestInstallServiceRejectsUnprotectedExecutablePath(t *testing.T) {
 		t.Fatal("broker service accepted an executable outside Program Files")
 	}
 }
+
+
+func TestProtectedExecutablePathSDDLRejectsWritableAndUntrustedACLs(t *testing.T) {
+	trustedOwner := "O:SYG:SYD:P"
+	cases := []struct {
+		name string
+		sddl string
+		wantErr bool
+	}{
+		{name: "protected read-only user ACE", sddl: trustedOwner + "(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"},
+		{name: "users write", sddl: trustedOwner + "(A;OICI;FA;;;SY)(A;OICI;0x120116;;;BU)", wantErr: true},
+		{name: "unreviewed principal", sddl: trustedOwner + "(A;OICI;FA;;;SY)(A;OICI;FA;;;S-1-5-21-1-2-3-1001)", wantErr: true},
+		{name: "untrusted owner", sddl: "O:BUG:SYD:P(A;OICI;FA;;;SY)", wantErr: true},
+		{name: "null DACL", sddl: "O:SYG:SYD:NO_ACCESS_CONTROL", wantErr: true},
+		{name: "missing DACL", sddl: "O:SYG:SY", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateProtectedExecutablePathSDDL(tc.sddl)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateProtectedExecutablePathSDDL() error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
