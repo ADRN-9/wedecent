@@ -439,18 +439,21 @@ func openBrokerClientExecutableRole(imagePath string) (windows.Handle, error) {
 		}
 		var info windows.ByHandleFileInformation
 		infoErr := windows.GetFileInformationByHandle(handle, &info)
-		closeErr := windows.CloseHandle(handle)
 		if infoErr != nil {
+			_ = windows.CloseHandle(handle)
 			return 0, fmt.Errorf("inspect protected client image ancestor: %w", infoErr)
+		}
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			_ = windows.CloseHandle(handle)
+			return 0, errors.New("client image ancestor is a reparse point or not a directory")
+		}
+		aclErr := verifyProtectedExecutablePathACL(handle)
+		closeErr := windows.CloseHandle(handle)
+		if aclErr != nil {
+			return 0, fmt.Errorf("client image ancestor ACL: %w", aclErr)
 		}
 		if closeErr != nil {
 			return 0, fmt.Errorf("close protected client image ancestor: %w", closeErr)
-		}
-		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-			return 0, errors.New("client image ancestor is a reparse point or not a directory")
-		}
-		if err := verifyProtectedExecutablePathACL(handle); err != nil {
-			return 0, fmt.Errorf("client image ancestor ACL: %w", err)
 		}
 	}
 	name, err := windows.UTF16PtrFromString(expected)
