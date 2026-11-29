@@ -36,10 +36,51 @@ var (
 
 type publisherPolicy struct {
 	Schema              uint32 `json:"schema"`
-	PublisherThumbprint string `json:"publisher_thumbprint"`
+	PublisherSHA256 string `json:"publisher_sha256"`
 }
 
-var publisherThumbprintPattern = regexp.MustCompile(`^[A-F0-9]{40}$`)
+var publisherThumbprintPattern = regexp.MustCompile(`^[A-F0-9]{64}//go:build windows
+
+package scmbroker
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+const (
+	seFileObject             = 1
+	ownerSecurityInformation = 0x1
+	daclSecurityInformation  = 0x4
+	sddlRevision1            = 1
+)
+
+var (
+	advapiPublisherPolicy        = syscall.NewLazyDLL("advapi32.dll")
+	procGetSecurityInfo           = advapiPublisherPolicy.NewProc("GetSecurityInfo")
+	procConvertSDToStringSD      = advapiPublisherPolicy.NewProc("ConvertSecurityDescriptorToStringSecurityDescriptorW")
+	kernelPublisherPolicy        = syscall.NewLazyDLL("kernel32.dll")
+	procLocalFreePublisherPolicy = kernelPublisherPolicy.NewProc("LocalFree")
+)
+
+type publisherPolicy struct {
+	Schema              uint32 `json:"schema"`
+	PublisherSHA256 string `json:"publisher_sha256"`
+}
+
+var publisherThumbprintPattern = regexp.MustCompile()
 
 // loadPublisherPolicy reads the single production publisher pin from a
 // machine-protected location. The installer must provision this file and its
@@ -131,8 +172,8 @@ func decodePublisherPolicy(data []byte) (publisherPolicy, error) {
 	if decoder.Decode(new(any)) != io.EOF {
 		return zero, errors.New("publisher policy contains trailing data")
 	}
-	if policy.Schema != 1 || !publisherThumbprintPattern.MatchString(policy.PublisherThumbprint) {
-		return zero, errors.New("publisher policy schema or signer thumbprint is invalid")
+	if policy.Schema != 1 || !publisherThumbprintPattern.MatchString(policy.PublisherSHA256) {
+		return zero, errors.New("publisher policy schema or signer SHA-256 fingerprint is invalid")
 	}
 	return policy, nil
 }
