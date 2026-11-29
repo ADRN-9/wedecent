@@ -219,18 +219,29 @@ func validateProtectedExecutablePathSDDL(actual string) error {
 			continue
 		}
 		mask := strings.ToUpper(match[3])
-		write := mask == "GA" || mask == "FA" || mask == "GW" || mask == "FW" ||
-			mask == "WD" || mask == "WO" || mask == "DC" || mask == "WP" ||
-			mask == "AD" || mask == "WE" || mask == "WA"
-		if numeric, err := strconv.ParseUint(mask, 0, 32); err == nil {
-			const writeBits = uint64(0x40000000 | 0x10000000 | 0x00010000 | 0x00040000 | 0x00080000 | 0x00000002 | 0x00000004 | 0x00000010 | 0x00000040 | 0x00000100)
-			write = numeric&writeBits != 0
-		}
+		write := sddlMaskHasWrite(mask)
 		if write && !privilegedPrincipals[trustee] {
 			return fmt.Errorf("executable path grants write-capable access to untrusted principal %s", trustee)
 		}
 	}
 	return nil
+}
+
+func sddlMaskHasWrite(mask string) bool {
+	if numeric, err := strconv.ParseUint(mask, 0, 32); err == nil {
+		const writeBits = uint64(0x40000000 | 0x10000000 | 0x00010000 | 0x00040000 | 0x00080000 | 0x00000002 | 0x00000004 | 0x00000010 | 0x00000040 | 0x00000100)
+		return numeric&writeBits != 0
+	}
+	if len(mask)%2 != 0 {
+		return true
+	}
+	for i := 0; i < len(mask); i += 2 {
+		switch mask[i : i+2] {
+		case "GA", "FA", "GW", "FW", "WD", "WO", "SD", "DC", "CC", "DT", "WP", "AD", "WE", "WA":
+			return true
+		}
+	}
+	return false
 }
 
 func verifyPublisherPolicyHandleACL(handle windows.Handle, directory bool) error {
