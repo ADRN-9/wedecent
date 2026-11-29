@@ -13,7 +13,7 @@ import (
 
 const (
 	brokerServiceName = "WeDecentSCMBroker"
-	brokerServiceAccount = `NT SERVICE\\WeDecentSCMBroker`
+	brokerServiceAccount = `NT SERVICE\WeDecentSCMBroker`
 )
 
 // InstallService installs the broker only after the binary's signer matches
