@@ -119,7 +119,7 @@ func TestSameClientPIDRejectsZeroAndPIDReuse(t *testing.T) {
 }
 
 func TestBrokerClientExecutableRoleRejectsUnapprovedPath(t *testing.T) {
-	if err := verifyBrokerClientExecutableRole(`C:\\Temp\\wd-agent.exe`); err == nil {
+	if _, err := openInstalledProductExecutable(`C:\\Temp\\wd-agent.exe`, "wd-agent.exe"); err == nil {
 		t.Fatal("unapproved executable path was accepted")
 	}
 }
