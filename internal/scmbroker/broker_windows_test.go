@@ -85,13 +85,12 @@ func TestProcessImagePathUsesOpenProcessHandle(t *testing.T) {
 	}
 }
 
-
 func TestTokenIdentityBindsUserLogonAndSession(t *testing.T) {
 	base := tokenIdentity{
-		UserSID: "S-1-5-21-111-222-333-1001",
+		UserSID:          "S-1-5-21-111-222-333-1001",
 		AuthenticationID: 0x1122334455667788,
-		SessionID: 7,
-		LogonSID: "S-1-5-5-123-456",
+		SessionID:        7,
+		LogonSID:         "S-1-5-5-123-456",
 	}
 	if !sameTokenIdentity(base, base) {
 		t.Fatal("identical caller token identities did not match")
