@@ -169,7 +169,12 @@ func verifyProtectedExecutablePathACL(handle windows.Handle) error {
 	}
 	ownerText := ""
 	if strings.HasPrefix(actual, "O:") {
-		ownerText = strings.SplitN(strings.TrimPrefix(actual, "O:"), "G:", 2)[0]
+		ownerText = strings.TrimPrefix(actual, "O:")
+		for _, marker := range []string{"G:", "D:", "S:"} {
+			if index := strings.Index(ownerText, marker); index >= 0 {
+				ownerText = ownerText[:index]
+			}
+		}
 	}
 	trustedOwners := map[string]bool{
 		"SY": true, "BA": true,
