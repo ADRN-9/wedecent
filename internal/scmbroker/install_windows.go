@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	brokerServiceName = "WeDecentSCMBroker"
+	brokerServiceName    = "WeDecentSCMBroker"
 	brokerServiceAccount = `NT SERVICE\WeDecentSCMBroker`
 )
 
