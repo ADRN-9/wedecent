@@ -273,7 +273,7 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 				return false, err
 			}
 			defer windows.CloseHandle(imageFile)
-			thumbprint, err := verifyAuthenticodePublisherHandle(imagePath, imageFile)
+			publisherSHA256, err := verifyAuthenticodePublisherHandle(imagePath, imageFile)
 			if err != nil {
 				return false, fmt.Errorf("pipe client executable failed Authenticode verification: %w", err)
 			}
@@ -281,7 +281,7 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			if err != nil {
 				return false, fmt.Errorf("load protected publisher policy: %w", err)
 			}
-			if thumbprint != policy.PublisherThumbprint {
+			if publisherSHA256 != policy.PublisherSHA256 {
 				return false, errors.New("pipe client signer is not the provisioned WeDecent publisher")
 			}
 
