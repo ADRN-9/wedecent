@@ -21,7 +21,7 @@ const (
 	wtdStateActionVerify               = 1
 	wtdStateActionClose                = 2
 	wtdRevocationCheckChainExcludeRoot = 0x80
-	certSHA1HashPropID                 = 3
+	certSHA256HashPropID               = 107
 )
 
 var (
@@ -98,7 +98,7 @@ type winTrustProviderCert struct {
 }
 
 // verifyAuthenticodePublisher validates the PE's Authenticode signature using
-// the Windows trust provider and returns the SHA-1 certificate thumbprint.
+// the Windows trust provider and returns the SHA-256 certificate fingerprint.
 // The caller MUST compare it to a separately provisioned, protected allowlist.
 func verifyAuthenticodePublisher(path string) (string, error) {
 	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) {
@@ -187,16 +187,16 @@ func verifyAuthenticodePublisherHandle(path string, file windows.Handle) (string
 	if cert == 0 {
 		return "", errors.New("WinVerifyTrust signer certificate context is missing")
 	}
-	var hash [20]byte
+	var hash [32]byte
 	hashSize := uint32(len(hash))
 	ok, _, callErr := procCertGetCertificateContextProperty.Call(
 		cert,
-		certSHA1HashPropID,
+		certSHA256HashPropID,
 		uintptr(unsafe.Pointer(&hash[0])),
 		uintptr(unsafe.Pointer(&hashSize)),
 	)
 	if ok == 0 || hashSize != uint32(len(hash)) {
-		return "", fmt.Errorf("read Authenticode signer certificate thumbprint: %w", callErr)
+		return "", fmt.Errorf("read Authenticode signer certificate SHA-256 fingerprint: %w", callErr)
 	}
 	return strings.ToUpper(hex.EncodeToString(hash[:])), nil
 }
