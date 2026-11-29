@@ -5,11 +5,9 @@ package scmbroker
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
-	"golang.org/x/sys/windows"
 	"wedecent.com/wedecent/internal/winservice"
 )
 
@@ -30,32 +28,12 @@ func InstallService(executable string) error {
 		!strings.EqualFold(filepath.Base(executable), "wd-scm-broker.exe") {
 		return errors.New("broker service executable must be Program Files\\WeDecent\\wd-scm-broker.exe")
 	}
-	installDir := filepath.Dir(executable)
-	dirInfo, err := os.Lstat(installDir)
-	if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
-		return errors.New("broker service installation directory is missing, non-directory, or a symlink")
-	}
-	dirName, err := windows.UTF16PtrFromString(installDir)
+	imageFile, err := openInstalledProductExecutable(executable, "wd-scm-broker.exe")
 	if err != nil {
-		return err
+		return fmt.Errorf("validate protected broker executable: %w", err)
 	}
-	dirAttrs, err := windows.GetFileAttributes(dirName)
-	if err != nil || dirAttrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return errors.New("broker service installation directory must not be a reparse point")
-	}
-	info, err := os.Lstat(executable)
-	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("broker service executable is missing, non-regular, or a symlink")
-	}
-	name, err := windows.UTF16PtrFromString(executable)
-	if err != nil {
-		return err
-	}
-	attrs, err := windows.GetFileAttributes(name)
-	if err != nil || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return errors.New("broker service executable must not be a reparse point")
-	}
-	publisherSHA256, err := verifyAuthenticodePublisher(executable)
+	defer windows.CloseHandle(imageFile)
+	publisherSHA256, err := verifyAuthenticodePublisherHandle(executable, imageFile)
 	if err != nil {
 		return fmt.Errorf("verify broker service executable: %w", err)
 	}
