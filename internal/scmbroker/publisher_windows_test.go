@@ -80,12 +80,11 @@ func TestInstallServiceRejectsUnprotectedExecutablePath(t *testing.T) {
 	}
 }
 
-
 func TestProtectedExecutablePathSDDLRejectsWritableAndUntrustedACLs(t *testing.T) {
 	trustedOwner := "O:SYG:SYD:P"
 	cases := []struct {
-		name string
-		sddl string
+		name    string
+		sddl    string
 		wantErr bool
 	}{
 		{name: "protected read-only user ACE", sddl: trustedOwner + "(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"},
