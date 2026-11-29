@@ -50,6 +50,7 @@ var (
 	procOpenThreadToken             = advapi32.NewProc("OpenThreadToken")
 	procGetTokenInformation         = advapi32.NewProc("GetTokenInformation")
 	procOpenProcessToken            = advapi32.NewProc("OpenProcessToken")
+	procIsTokenRestricted            = advapi32.NewProc("IsTokenRestricted")
 	procEqualSid                    = advapi32.NewProc("EqualSid")
 	procCheckTokenMembership        = advapi32.NewProc("CheckTokenMembership")
 	procGetSidSubAuthorityCount     = advapi32.NewProc("GetSidSubAuthorityCount")
@@ -651,6 +652,10 @@ func verifyBrokerServiceSID(serviceSID string) error {
 	}
 	if member == 0 {
 		return errors.New("SCM broker must run with its enabled dedicated service SID")
+	}
+	restricted, _, callErr := procIsTokenRestricted.Call(uintptr(token))
+	if restricted == 0 {
+		return fmt.Errorf("SCM broker token is not restricted by the service SID policy: %w", callErr)
 	}
 	return nil
 }
