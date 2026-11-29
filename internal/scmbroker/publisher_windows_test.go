@@ -58,7 +58,7 @@ func TestProcessImagePathRejectsInvalidHandle(t *testing.T) {
 }
 
 func TestPublisherPolicyFailsClosedWhenNotProvisioned(t *testing.T) {
-	t.Setenv("ProgramData", filepath.Join(t.TempDir(), "spoofed"))
+	t.Setenv("ProgramFiles", filepath.Join(t.TempDir(), "spoofed"))
 	if _, err := loadPublisherPolicy(); err == nil {
 		t.Fatal("missing publisher policy was accepted")
 	}
