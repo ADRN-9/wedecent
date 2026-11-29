@@ -84,3 +84,42 @@ func TestProcessImagePathUsesOpenProcessHandle(t *testing.T) {
 		t.Fatalf("process image path is not absolute: %q", path)
 	}
 }
+
+
+func TestTokenIdentityBindsUserLogonAndSession(t *testing.T) {
+	base := tokenIdentity{
+		UserSID: "S-1-5-21-111-222-333-1001",
+		AuthenticationID: 0x1122334455667788,
+		SessionID: 7,
+		LogonSID: "S-1-5-5-123-456",
+	}
+	if !sameTokenIdentity(base, base) {
+		t.Fatal("identical caller token identities did not match")
+	}
+	cases := []tokenIdentity{
+		{UserSID: "S-1-5-21-111-222-333-1002", AuthenticationID: base.AuthenticationID, SessionID: base.SessionID, LogonSID: base.LogonSID},
+		{UserSID: base.UserSID, AuthenticationID: base.AuthenticationID + 1, SessionID: base.SessionID, LogonSID: base.LogonSID},
+		{UserSID: base.UserSID, AuthenticationID: base.AuthenticationID, SessionID: base.SessionID + 1, LogonSID: base.LogonSID},
+		{UserSID: base.UserSID, AuthenticationID: base.AuthenticationID, SessionID: base.SessionID, LogonSID: "S-1-5-5-789-123"},
+	}
+	for i, other := range cases {
+		if sameTokenIdentity(base, other) {
+			t.Fatalf("caller token identity mismatch %d was accepted", i)
+		}
+	}
+}
+
+func TestSameClientPIDRejectsZeroAndPIDReuse(t *testing.T) {
+	if !sameClientPID(42, 42) {
+		t.Fatal("same named-pipe client PID was rejected")
+	}
+	if sameClientPID(0, 42) || sameClientPID(43, 42) {
+		t.Fatal("zero or changed named-pipe client PID was accepted")
+	}
+}
+
+func TestBrokerClientExecutableRoleRejectsUnapprovedPath(t *testing.T) {
+	if err := verifyBrokerClientExecutableRole(`C:\\Temp\\wd-agent.exe`); err == nil {
+		t.Fatal("unapproved executable path was accepted")
+	}
+}
