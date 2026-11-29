@@ -123,7 +123,6 @@ func TestBrokerClientExecutableRoleRejectsUnapprovedPath(t *testing.T) {
 	}
 }
 
-
 func TestReadTokenIdentityCurrentProcess(t *testing.T) {
 	process, _, _ := procGetCurrentProcess.Call()
 	var token windows.Token
