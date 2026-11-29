@@ -104,3 +104,22 @@ func TestProtectedExecutablePathSDDLRejectsWritableAndUntrustedACLs(t *testing.T
 		})
 	}
 }
+
+
+func TestSDDLMaskDetectsDirectoryMutationRights(t *testing.T) {
+	cases := []struct {
+		mask string
+		want bool
+	}{
+		{mask: "DCLCRPCR", want: true},
+		{mask: "CCLCRP", want: true},
+		{mask: "0x120116", want: true},
+		{mask: "0x1200a9", want: false},
+		{mask: "GXGR", want: false},
+	}
+	for _, tc := range cases {
+		if got := sddlMaskHasWrite(tc.mask); got != tc.want {
+			t.Errorf("sddlMaskHasWrite(%q) = %v, want %v", tc.mask, got, tc.want)
+		}
+	}
+}
