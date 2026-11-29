@@ -268,7 +268,7 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			imageFile, err := openBrokerClientExecutableRole(imagePath)
+			imageFile, err := openInstalledProductExecutable(imagePath, "wd-agent.exe")
 			if err != nil {
 				return false, err
 			}
@@ -412,18 +412,21 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 
 // verifyBrokerClientExecutableRole narrows publisher trust to the one installed
 // executable role that owns the agent service-management CLI.
-func openBrokerClientExecutableRole(imagePath string) (windows.Handle, error) {
+func openInstalledProductExecutable(imagePath, executableName string) (windows.Handle, error) {
 	programFiles, err := programFilesPath()
 	if err != nil {
 		return 0, err
 	}
-	expected := filepath.Join(programFiles, "WeDecent", "wd-agent.exe")
+	if filepath.Base(executableName) != executableName || (executableName != "wd-agent.exe" && executableName != "wd-scm-broker.exe") {
+		return 0, errors.New("unapproved WeDecent executable role")
+	}
+	expected := filepath.Join(programFiles, "WeDecent", executableName)
 	actual, err := filepath.Abs(imagePath)
 	if err != nil {
 		return 0, fmt.Errorf("canonicalize pipe client image path: %w", err)
 	}
 	if !strings.EqualFold(filepath.Clean(actual), filepath.Clean(expected)) {
-		return 0, errors.New("pipe client is not the installed WeDecent agent management executable")
+		return 0, errors.New("pipe client is not the approved installed WeDecent executable role")
 	}
 	volumeRoot := filepath.VolumeName(programFiles) + string(filepath.Separator)
 	var heldDirectories []windows.Handle
@@ -463,20 +466,20 @@ func openBrokerClientExecutableRole(imagePath string) (windows.Handle, error) {
 	}
 	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
-		return 0, fmt.Errorf("open installed WeDecent agent executable without replacement sharing: %w", err)
+		return 0, fmt.Errorf("open installed WeDecent executable without replacement sharing: %w", err)
 	}
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
 		_ = windows.CloseHandle(handle)
-		return 0, fmt.Errorf("inspect installed WeDecent agent executable: %w", err)
+		return 0, fmt.Errorf("inspect installed WeDecent executable: %w", err)
 	}
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 		_ = windows.CloseHandle(handle)
-		return 0, errors.New("installed WeDecent agent executable is not a regular non-reparse file")
+		return 0, errors.New("installed WeDecent executable is not a regular non-reparse file")
 	}
 	if err := verifyProtectedExecutablePathACL(handle); err != nil {
 		_ = windows.CloseHandle(handle)
-		return 0, fmt.Errorf("installed agent executable ACL: %w", err)
+		return 0, fmt.Errorf("installed executable ACL: %w", err)
 	}
 	return handle, nil
 }
