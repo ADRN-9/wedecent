@@ -27,7 +27,7 @@ const (
 
 var (
 	advapiPublisherPolicy        = syscall.NewLazyDLL("advapi32.dll")
-	procGetNamedSecurityInfo     = advapiPublisherPolicy.NewProc("GetNamedSecurityInfoW")
+	procGetSecurityInfo           = advapiPublisherPolicy.NewProc("GetSecurityInfo")
 	procConvertSDToStringSD      = advapiPublisherPolicy.NewProc("ConvertSecurityDescriptorToStringSecurityDescriptorW")
 	kernelPublisherPolicy        = syscall.NewLazyDLL("kernel32.dll")
 	procLocalFreePublisherPolicy = kernelPublisherPolicy.NewProc("LocalFree")
@@ -45,44 +45,65 @@ var publisherThumbprintPattern = regexp.MustCompile(`^[A-F0-9]{40}$`)
 // ACLs from an independently authenticated release-publisher certificate.
 func loadPublisherPolicy() (publisherPolicy, error) {
 	var zero publisherPolicy
-	programData := os.Getenv("ProgramData")
-	if !filepath.IsAbs(programData) || strings.TrimSpace(programData) == "" {
-		return zero, errors.New("ProgramData is unavailable or not absolute")
+	programData, err := programDataPath()
+	if err != nil {
+		return zero, err
 	}
 	productRoot := filepath.Join(programData, "WeDecent")
 	root := filepath.Join(productRoot, "broker")
 	path := filepath.Join(root, "publisher-policy.json")
-	for _, item := range []struct {
+	items := []struct {
 		path string
 		dir  bool
-	}{{productRoot, true}, {root, true}, {path, false}} {
-		info, err := os.Lstat(item.path)
-		if err != nil {
-			return zero, fmt.Errorf("inspect protected publisher policy path: %w", err)
+	}{{productRoot, true}, {root, true}, {path, false}}
+
+	var policyFile windows.Handle
+	defer func() {
+		if policyFile != 0 && policyFile != windows.InvalidHandle {
+			_ = windows.CloseHandle(policyFile)
 		}
-		if item.dir && !info.IsDir() || !item.dir && !info.Mode().IsRegular() {
-			return zero, errors.New("publisher policy path has an unexpected filesystem type")
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return zero, errors.New("publisher policy path must not be a reparse point or symlink")
-		}
+	}()
+	for _, item := range items {
 		name, err := windows.UTF16PtrFromString(item.path)
 		if err != nil {
 			return zero, err
 		}
-		attrs, err := windows.GetFileAttributes(name)
-		if err != nil || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-			return zero, errors.New("publisher policy path contains a reparse point")
+		access := uint32(windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES)
+		flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT)
+		if item.dir {
+			flags |= windows.FILE_FLAG_BACKUP_SEMANTICS
+		} else {
+			access = windows.GENERIC_READ | windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES
 		}
-		if err := verifyPublisherPolicyACL(item.path, item.dir); err != nil {
+		handle, err := windows.CreateFile(name, access, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, flags, 0)
+		if err != nil {
+			return zero, fmt.Errorf("open protected publisher path without replacement sharing: %w", err)
+		}
+		var info windows.ByHandleFileInformation
+		if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+			_ = windows.CloseHandle(handle)
+			return zero, fmt.Errorf("inspect protected publisher path handle: %w", err)
+		}
+		isDirectory := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || isDirectory != item.dir {
+			_ = windows.CloseHandle(handle)
+			return zero, errors.New("publisher policy path has an unexpected type or reparse point")
+		}
+		if err := verifyPublisherPolicyHandleACL(handle, item.dir); err != nil {
+			_ = windows.CloseHandle(handle)
 			return zero, err
 		}
+		if !item.dir {
+			policyFile = handle
+		} else {
+			_ = windows.CloseHandle(handle)
+		}
 	}
-
-	file, err := os.Open(path)
-	if err != nil {
-		return zero, fmt.Errorf("open protected publisher policy: %w", err)
+	file := os.NewFile(uintptr(policyFile), path)
+	if file == nil {
+		return zero, errors.New("wrap protected publisher policy handle")
 	}
+	policyFile = 0
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Size() < 2 || info.Size() > 4096 {
@@ -115,14 +136,10 @@ func decodePublisherPolicy(data []byte) (publisherPolicy, error) {
 	return policy, nil
 }
 
-func verifyPublisherPolicyACL(path string, directory bool) error {
-	name, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return err
-	}
+func verifyPublisherPolicyHandleACL(handle windows.Handle, directory bool) error {
 	var owner, dacl, descriptor uintptr
-	result, _, _ := procGetNamedSecurityInfo.Call(
-		uintptr(unsafe.Pointer(name)),
+	result, _, _ := procGetSecurityInfo.Call(
+		uintptr(handle),
 		seFileObject,
 		ownerSecurityInformation|daclSecurityInformation,
 		uintptr(unsafe.Pointer(&owner)),
@@ -132,7 +149,7 @@ func verifyPublisherPolicyACL(path string, directory bool) error {
 		uintptr(unsafe.Pointer(&descriptor)),
 	)
 	if result != 0 {
-		return fmt.Errorf("read publisher policy owner/DACL: %w", syscall.Errno(result))
+		return fmt.Errorf("read publisher policy handle owner/DACL: %w", syscall.Errno(result))
 	}
 	defer procLocalFreePublisherPolicy.Call(descriptor)
 
@@ -146,7 +163,7 @@ func verifyPublisherPolicyACL(path string, directory bool) error {
 		uintptr(unsafe.Pointer(&length)),
 	)
 	if ok == 0 {
-		return fmt.Errorf("convert publisher policy ACL: %w", callErr)
+		return fmt.Errorf("convert publisher policy handle ACL: %w", callErr)
 	}
 	defer procLocalFreePublisherPolicy.Call(uintptr(unsafe.Pointer(sddl)))
 	actual := windows.UTF16PtrToString(sddl)
@@ -160,7 +177,7 @@ func verifyPublisherPolicyACL(path string, directory bool) error {
 		expected = "O:BAD:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GR;;;" + serviceSID + ")"
 	}
 	if !strings.EqualFold(actual, expected) {
-		return fmt.Errorf("publisher policy ACL is not the exact protected allow-list: %s", actual)
+		return fmt.Errorf("publisher policy handle ACL is not the exact protected allow-list: %s", actual)
 	}
 	return nil
 }
