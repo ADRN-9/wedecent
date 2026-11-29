@@ -11,12 +11,12 @@ import (
 )
 
 func TestDecodePublisherPolicyAcceptsCanonicalPin(t *testing.T) {
-	const pin = "0123456789ABCDEF0123456789ABCDEF01234567"
-	got, err := decodePublisherPolicy([]byte(`{"schema":1,"publisher_thumbprint":"` + pin + `"}`))
+	const pin = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+	got, err := decodePublisherPolicy([]byte(`{"schema":1,"publisher_sha256":"` + pin + `"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Schema != 1 || got.PublisherThumbprint != pin {
+	if got.Schema != 1 || got.PublisherSHA256 != pin {
 		t.Fatalf("unexpected policy: %#v", got)
 	}
 }
@@ -24,11 +24,11 @@ func TestDecodePublisherPolicyAcceptsCanonicalPin(t *testing.T) {
 func TestDecodePublisherPolicyRejectsUnsafeShapes(t *testing.T) {
 	cases := []string{
 		`{"schema":1,"publisher_thumbprint":"0123456789abcdef0123456789abcdef01234567"}`,
-		`{"schema":1,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF01234567","extra":true}`,
-		`{"schema":1,"schema":1,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF01234567"}`,
-		`{"schema":2,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF01234567"}`,
+		`{"schema":1,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF","extra":true}`,
+		`{"schema":1,"schema":1,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"}`,
+		`{"schema":2,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"}`,
 		`{"schema":1,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF0123456Z"}`,
-		`{"schema":1,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF01234567"} {}`,
+		`{"schema":1,"publisher_thumbprint":"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"} {}`,
 	}
 	for _, input := range cases {
 		t.Run(input, func(t *testing.T) {
@@ -63,12 +63,12 @@ func TestPublisherPolicyFailsClosedWhenNotProvisioned(t *testing.T) {
 	}
 }
 
-func TestPublisherPolicyRequiresUppercaseSHA1Pin(t *testing.T) {
-	pin := strings.Repeat("A", 40)
+func TestPublisherPolicyRequiresUppercaseSHA256Fingerprint(t *testing.T) {
+	pin := strings.Repeat("A", 64)
 	if !publisherThumbprintPattern.MatchString(pin) {
-		t.Fatal("canonical SHA-1 thumbprint was rejected")
+		t.Fatal("canonical SHA-256 fingerprint was rejected")
 	}
-	if publisherThumbprintPattern.MatchString(strings.Repeat("a", 40)) {
+	if publisherThumbprintPattern.MatchString(strings.Repeat("a", 64)) {
 		t.Fatal("lowercase thumbprint was accepted")
 	}
 }
