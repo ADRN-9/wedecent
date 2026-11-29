@@ -5,7 +5,6 @@ package scmbroker
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -22,7 +21,10 @@ func InstallService(executable string) error {
 		return errors.New("broker service executable path must be absolute")
 	}
 	executable = filepath.Clean(executable)
-	programFiles := os.Getenv("ProgramFiles")
+	programFiles, err := programFilesPath()
+	if err != nil {
+		return fmt.Errorf("resolve Program Files known folder: %w", err)
+	}
 	if !filepath.IsAbs(programFiles) || !strings.EqualFold(filepath.Dir(executable), filepath.Join(programFiles, "WeDecent")) ||
 		!strings.EqualFold(filepath.Base(executable), "wd-scm-broker.exe") {
 		return errors.New("broker service executable must be Program Files\\WeDecent\\wd-scm-broker.exe")
