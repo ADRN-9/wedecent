@@ -388,9 +388,10 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 		return tokenIdentity{}, errors.New("token groups are truncated")
 	}
 	count := *(*uint32)(unsafe.Pointer(&groups[0]))
-	offset := uintptr(4)
+	var groupsHeader struct { Count uint32; First sidAndAttributes }
+	offset := unsafe.Offsetof(groupsHeader.First)
 	entrySize := unsafe.Sizeof(sidAndAttributes{})
-	if uint64(count)*uint64(entrySize) > uint64(len(groups))-4 {
+	if uintptr(len(groups)) < offset || uint64(count)*uint64(entrySize) > uint64(len(groups))-uint64(offset) {
 		return tokenIdentity{}, errors.New("token group count exceeds returned buffer")
 	}
 	for i := uint32(0); i < count; i++ {
