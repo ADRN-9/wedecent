@@ -51,11 +51,19 @@ func loadPublisherPolicy() (publisherPolicy, error) {
 	productRoot := filepath.Join(programData, "WeDecent")
 	root := filepath.Join(productRoot, "broker")
 	path := filepath.Join(root, "publisher-policy.json")
+	volumeRoot := filepath.VolumeName(programData) + string(filepath.Separator)
 	items := []struct {
-		path string
-		dir  bool
-	}{{productRoot, true}, {root, true}, {path, false}}
+		path       string
+		dir        bool
+		policyACL  bool
+	}{{volumeRoot, true, false}, {programData, true, false}, {productRoot, true, true}, {root, true, true}, {path, false, true}}
 
+	var heldDirectories []windows.Handle
+	defer func() {
+		for _, handle := range heldDirectories {
+			_ = windows.CloseHandle(handle)
+		}
+	}()
 	var policyFile windows.Handle
 	defer func() {
 		if policyFile != 0 && policyFile != windows.InvalidHandle {
@@ -88,14 +96,17 @@ func loadPublisherPolicy() (publisherPolicy, error) {
 			_ = windows.CloseHandle(handle)
 			return zero, errors.New("publisher policy path has an unexpected type or reparse point")
 		}
-		if err := verifyPublisherPolicyHandleACL(handle, item.dir); err != nil {
+		if item.policyACL {
+			if err := verifyPublisherPolicyHandleACL(handle, item.dir); err != nil {
+				_ = windows.CloseHandle(handle)
+				return zero, err
+			}
+		} else if err := verifyProtectedExecutablePathACL(handle); err != nil {
 			_ = windows.CloseHandle(handle)
-			return zero, err
+			return zero, fmt.Errorf("publisher policy ancestor ACL: %w", err)
 		}
 		if item.dir {
-			if err := windows.CloseHandle(handle); err != nil {
-				return zero, fmt.Errorf("close publisher policy directory handle: %w", err)
-			}
+			heldDirectories = append(heldDirectories, handle)
 		} else {
 			policyFile = handle
 		}
