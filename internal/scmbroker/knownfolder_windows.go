@@ -19,9 +19,9 @@ type knownFolderGUID struct {
 }
 
 var (
-	shell32KnownFolder = syscall.NewLazyDLL("shell32.dll")
-	procSHGetKnownFolderPath = shell32KnownFolder.NewProc("SHGetKnownFolderPath")
-	ole32KnownFolder = syscall.NewLazyDLL("ole32.dll")
+	shell32KnownFolder           = syscall.NewLazyDLL("shell32.dll")
+	procSHGetKnownFolderPath     = shell32KnownFolder.NewProc("SHGetKnownFolderPath")
+	ole32KnownFolder             = syscall.NewLazyDLL("ole32.dll")
 	procCoTaskMemFreeKnownFolder = ole32KnownFolder.NewProc("CoTaskMemFree")
 )
 
