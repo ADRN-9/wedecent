@@ -55,7 +55,7 @@ func InstallService(executable string) error {
 	if err != nil || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return errors.New("broker service executable must not be a reparse point")
 	}
-	thumbprint, err := verifyAuthenticodePublisher(executable)
+	publisherSHA256, err := verifyAuthenticodePublisher(executable)
 	if err != nil {
 		return fmt.Errorf("verify broker service executable: %w", err)
 	}
@@ -63,7 +63,7 @@ func InstallService(executable string) error {
 	if err != nil {
 		return fmt.Errorf("load broker service publisher policy: %w", err)
 	}
-	if thumbprint != policy.PublisherThumbprint {
+	if publisherSHA256 != policy.PublisherSHA256 {
 		return errors.New("broker service executable is not signed by the provisioned WeDecent publisher")
 	}
 
