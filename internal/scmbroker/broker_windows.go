@@ -297,10 +297,10 @@ func sameClientPID(actual, expected uint32) bool {
 }
 
 type tokenIdentity struct {
-	UserSID         string
+	UserSID          string
 	AuthenticationID uint64
-	SessionID       uint32
-	LogonSID        string
+	SessionID        uint32
+	LogonSID         string
 }
 
 func sameTokenIdentity(a, b tokenIdentity) bool {
@@ -388,7 +388,10 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 		return tokenIdentity{}, errors.New("token groups are truncated")
 	}
 	count := *(*uint32)(unsafe.Pointer(&groups[0]))
-	var groupsHeader struct { Count uint32; First sidAndAttributes }
+	var groupsHeader struct {
+		Count uint32
+		First sidAndAttributes
+	}
 	offset := unsafe.Offsetof(groupsHeader.First)
 	entrySize := unsafe.Sizeof(sidAndAttributes{})
 	if uintptr(len(groups)) < offset || uint64(count)*uint64(entrySize) > uint64(len(groups))-uint64(offset) {
@@ -413,8 +416,8 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 // verifyBrokerClientExecutableRole narrows publisher trust to the one installed
 // executable role that owns the agent service-management CLI.
 type protectedExecutable struct {
-	handle     windows.Handle
-	ancestors  []windows.Handle
+	handle    windows.Handle
+	ancestors []windows.Handle
 }
 
 func (p *protectedExecutable) Close() error {
