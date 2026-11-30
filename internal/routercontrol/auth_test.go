@@ -1,7 +1,6 @@
 package routercontrol
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"context"
 	"errors"
 	"io"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"wedecent.com/wedecent/internal/identity"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
