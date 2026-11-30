@@ -1,6 +1,7 @@
 package session
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"crypto/tls"
 	"net"
 	"path/filepath"
@@ -15,12 +16,12 @@ import (
 )
 
 func TestConcurrentTLSPairingRedeemsSecretOnce(t *testing.T) {
-	stateDir := t.TempDir()
-	serverID, err := identity.Ensure(t.TempDir(), "server")
+	stateDir := testutil.PrivateStateDir(t)
+	serverID, err := identity.Ensure(testutil.PrivateStateDir(t), "server")
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientID, err := identity.Ensure(t.TempDir(), "client")
+	clientID, err := identity.Ensure(testutil.PrivateStateDir(t), "client")
 	if err != nil {
 		t.Fatal(err)
 	}
