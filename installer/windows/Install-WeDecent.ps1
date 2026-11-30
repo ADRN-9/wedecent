@@ -185,7 +185,7 @@ function Restore-WeDecentServiceStateAclJournal {
 
     if (-not (Test-Path -LiteralPath $JournalPath -PathType Leaf)) { return }
     $journal = Get-Content -LiteralPath $JournalPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-    if ($journal.version -ne 1 -or -not $journal.entries) {
+    if ($journal.version -ne 2 -or -not $journal.entries) {
         throw 'Service-state ACL recovery journal is malformed; refusing migration.'
     }
     $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
@@ -276,7 +276,7 @@ function Initialize-WeDecentServiceState {
     }
 
     $journal = [pscustomobject]@{
-        version = 1
+        version = 2
         entries = @($plans | ForEach-Object {
             [pscustomobject]@{ path = $_.Path; sddl = $_.OriginalSddl; identity = $_.Identity; isDirectory = $_.IsDirectory }
         })
