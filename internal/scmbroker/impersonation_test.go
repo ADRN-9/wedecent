@@ -11,6 +11,7 @@ func TestWithImpersonationAlwaysReverts(t *testing.T) {
 	reverted := false
 	authorized, err := withImpersonation(
 		func() error { return nil },
+		func() error { return nil },
 		func() error { reverted = true; return nil },
 		func() (bool, error) { return true, nil },
 	)
@@ -24,6 +25,7 @@ func TestWithImpersonationRevertsAfterAuthorizationError(t *testing.T) {
 	reverted := false
 	authorized, err := withImpersonation(
 		func() error { return nil },
+		func() error { return nil },
 		func() error { reverted = true; return nil },
 		func() (bool, error) { return false, wantErr },
 	)
@@ -35,6 +37,7 @@ func TestWithImpersonationRevertsAfterAuthorizationError(t *testing.T) {
 func TestWithImpersonationReversionFailureTerminatesProcess(t *testing.T) {
 	if os.Getenv("WD_TEST_REVERT_FATAL") == "1" {
 		_, _ = withImpersonation(
+			func() error { return nil },
 			func() error { return nil },
 			func() error { return errors.New("revert failed") },
 			func() (bool, error) { return true, nil },
@@ -60,6 +63,7 @@ func TestWithImpersonationRevertsDuringPanic(t *testing.T) {
 		}()
 		_, _ = withImpersonation(
 			func() error { return nil },
+			func() error { return nil },
 			func() error { reverted = true; return nil },
 			func() (bool, error) { panic("authorization panic") },
 		)
@@ -69,15 +73,55 @@ func TestWithImpersonationRevertsDuringPanic(t *testing.T) {
 	}
 }
 
-func TestWithImpersonationDoesNotRevertIfImpersonationFails(t *testing.T) {
+func TestWithImpersonationRevertsIfImpersonationFails(t *testing.T) {
 	wantErr := errors.New("impersonation failed")
 	reverted := false
 	authorized, err := withImpersonation(
+		func() error { return nil },
 		func() error { return wantErr },
 		func() error { reverted = true; return nil },
 		func() (bool, error) { return true, nil },
 	)
-	if authorized || reverted || !errors.Is(err, wantErr) {
+	if authorized || !reverted || !errors.Is(err, wantErr) {
 		t.Fatalf("authorized=%v reverted=%v err=%v", authorized, reverted, err)
+	}
+}
+
+func TestImpersonationFatalContexts(t *testing.T) {
+	mode := os.Getenv("WD_TEST_FATAL_CONTEXT")
+	if mode != "" {
+		checks := 0
+		check := func() error {
+			checks++
+			if mode == "preexisting" || (mode == "postcheck" && checks == 2) {
+				return errors.New("unexpected impersonation")
+			}
+			return nil
+		}
+		_, _ = withImpersonation(check, func() error {
+			if mode == "partial" {
+				return errors.New("partial setup")
+			}
+			return nil
+		}, func() error {
+			if mode == "revert-panic" {
+				panic("revert panic")
+			}
+			if mode == "partial" {
+				return errors.New("partial setup cleanup failed")
+			}
+			return nil
+		}, func() (bool, error) { return false, nil })
+		os.Exit(99)
+	}
+	for _, mode := range []string{"preexisting", "postcheck", "revert-panic", "partial"} {
+		t.Run(mode, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestImpersonationFatalContexts$")
+			cmd.Env = append(os.Environ(), "WD_TEST_FATAL_CONTEXT="+mode)
+			var exitErr *exec.ExitError
+			if err := cmd.Run(); !errors.As(err, &exitErr) || exitErr.ExitCode() != 70 {
+				t.Fatalf("expected fatal containment exit 70, got %v", err)
+			}
+		})
 	}
 }

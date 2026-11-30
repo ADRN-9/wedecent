@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -53,7 +54,6 @@ var (
 	procOpenProcessToken            = advapi32.NewProc("OpenProcessToken")
 	procIsTokenRestricted           = advapi32.NewProc("IsTokenRestricted")
 	procEqualSid                    = advapi32.NewProc("EqualSid")
-	procCheckTokenMembership        = advapi32.NewProc("CheckTokenMembership")
 	procGetSidSubAuthorityCount     = advapi32.NewProc("GetSidSubAuthorityCount")
 	procGetSidSubAuthority          = advapi32.NewProc("GetSidSubAuthority")
 )
@@ -179,6 +179,7 @@ func servePipe(pipe windows.Handle) error {
 
 func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 	return withImpersonation(
+		requireUnimpersonatedThread,
 		func() error {
 			result, _, callErr := procImpersonateNamedPipeClient.Call(uintptr(pipe))
 			if result == 0 {
@@ -225,7 +226,7 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			if elevation.TokenIsElevated != 1 {
 				return false, nil
 			}
-			if err := validateAdministratorHighIntegrityToken(clientToken); err != nil {
+			if err := validateAdministratorHighIntegrityToken(clientToken, 2); err != nil {
 				return false, err
 			}
 
@@ -268,7 +269,7 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			if clientIdentity.SessionID == 0 || clientIdentity.AuthenticationID == 0 || !sameTokenIdentity(clientIdentity, processIdentity) {
 				return false, errors.New("pipe token user, logon session, or Windows session does not match client process token")
 			}
-			if err := validateAdministratorHighIntegrityToken(processToken); err != nil {
+			if err := validateAdministratorHighIntegrityToken(processToken, 1); err != nil {
 				return false, fmt.Errorf("client process token is not an eligible elevated administrator token: %w", err)
 			}
 			imagePath, err := processImagePath(process)
@@ -336,15 +337,25 @@ type sidAndAttributes struct {
 	Attributes uint32
 }
 
-func tokenHasRestrictedSID(token windows.Token, expectedSID string) (bool, error) {
-	groups, err := tokenInformation(token, tokenRestrictedSids)
+// tokenGroupMembership reads TOKEN_GROUPS for either primary or impersonation
+// tokens. Restricted SID entries are a separate access-check list, not enabled
+// ordinary groups. Their attributes are not used to establish enabled membership.
+func tokenGroupMembership(token windows.Token, class uint32, expectedSID string) (bool, error) {
+	groups, err := tokenInformation(token, class)
 	if err != nil {
-		return false, fmt.Errorf("read restricted service SID list: %w", err)
+		return false, err
 	}
-	if len(groups) < 4 {
-		return false, errors.New("restricted service SID list is truncated")
+	return inspectTokenGroups(groups, class, expectedSID)
+}
+
+func inspectTokenGroups(groups []byte, class uint32, expectedSID string) (bool, error) {
+	if (class != tokenGroups && class != tokenRestrictedSids) || expectedSID == "" || len(groups) < 4 {
+		return false, errors.New("invalid token group query or truncated group list")
 	}
 	count := *(*uint32)(unsafe.Pointer(&groups[0]))
+	if count == 0 {
+		return false, nil
+	}
 	var header struct {
 		Count uint32
 		First sidAndAttributes
@@ -352,18 +363,64 @@ func tokenHasRestrictedSID(token windows.Token, expectedSID string) (bool, error
 	offset := unsafe.Offsetof(header.First)
 	entrySize := unsafe.Sizeof(sidAndAttributes{})
 	if uintptr(len(groups)) < offset || uint64(count)*uint64(entrySize) > uint64(len(groups))-uint64(offset) {
-		return false, errors.New("restricted service SID count exceeds returned buffer")
+		return false, errors.New("token group count exceeds returned buffer")
 	}
+	base := uintptr(unsafe.Pointer(&groups[0]))
+	entriesEnd := offset + uintptr(count)*entrySize
+	found := false
 	for i := uint32(0); i < count; i++ {
 		entry := (*sidAndAttributes)(unsafe.Pointer(&groups[offset+uintptr(i)*entrySize]))
-		if entry.SID == 0 {
+		if entry.SID < base || entry.SID-base < entriesEnd || entry.SID-base > uintptr(len(groups))-8 {
+			return false, errors.New("token group SID is outside returned buffer")
+		}
+		sidOffset := entry.SID - base
+		sidBytes := groups[sidOffset:]
+		if sidBytes[0] != 1 || sidBytes[1] > 15 || len(sidBytes) < 8+4*int(sidBytes[1]) {
+			return false, errors.New("malformed token group SID")
+		}
+		value := (*windows.SID)(unsafe.Pointer(&sidBytes[0])).String()
+		if value == "" {
+			return false, errors.New("unreadable token group SID")
+		}
+		if value != expectedSID {
 			continue
 		}
-		if strings.EqualFold((*windows.SID)(unsafe.Pointer(entry.SID)).String(), expectedSID) {
-			return true, nil
+		if found {
+			return false, errors.New("duplicate expected token group SID")
 		}
+		if class == tokenGroups && !enabledGroupAttributes(entry.Attributes) {
+			return false, errors.New("expected token group is disabled or deny-only")
+		}
+		found = true
 	}
-	return false, nil
+	return found, nil
+}
+
+func enabledGroupAttributes(attributes uint32) bool {
+	return attributes&0x4 != 0 && attributes&0x10 == 0 // SE_GROUP_ENABLED / SE_GROUP_USE_FOR_DENY_ONLY
+}
+
+func tokenHasRestrictedSID(token windows.Token, expectedSID string) (bool, error) {
+	return tokenGroupMembership(token, tokenRestrictedSids, expectedSID)
+}
+
+// OpenAsSelf queries the thread token using the broker process security context.
+// Only ERROR_NO_TOKEN establishes that the current thread is not impersonating.
+func requireUnimpersonatedThread() error {
+	thread, err := windows.GetCurrentThread()
+	if err != nil {
+		return err
+	}
+	var token windows.Token
+	ok, _, callErr := procOpenThreadToken.Call(uintptr(thread), uintptr(windows.TOKEN_QUERY), 1, uintptr(unsafe.Pointer(&token)))
+	if ok != 0 {
+		_ = token.Close()
+		return errors.New("unexpected thread impersonation token")
+	}
+	if errors.Is(callErr, syscall.Errno(1008)) { // ERROR_NO_TOKEN
+		return nil
+	}
+	return fmt.Errorf("query thread security context: %w", callErr)
 }
 
 func tokenInformation(token windows.Token, class uint32) ([]byte, error) {
@@ -566,25 +623,28 @@ func sameTokenUserSID(a, b *byte) bool {
 	return result != 0
 }
 
-// validateAdministratorHighIntegrityToken checks the effective impersonation
-// token, not the broker process token. It does not by itself authorize a client;
-// exact publisher verification remains a separate mandatory gate.
-func validateAdministratorHighIntegrityToken(token windows.Token) error {
-	adminSID, err := windows.StringToSid("S-1-5-32-544")
+// validateAdministratorHighIntegrityToken checks the specified client token.
+// Ordinary membership and restricting SID membership are evaluated separately.
+func validateAdministratorHighIntegrityToken(token windows.Token, expectedType uint32) error {
+	if err := requireTokenType(token, expectedType); err != nil {
+		return err
+	}
+	const adminSID = "S-1-5-32-544"
+	member, err := tokenGroupMembership(token, tokenGroups, adminSID)
 	if err != nil {
-		return fmt.Errorf("construct administrators SID: %w", err)
+		return err
 	}
-	var isMember int32
-	result, _, callErr := procCheckTokenMembership.Call(
-		uintptr(token),
-		uintptr(unsafe.Pointer(adminSID)),
-		uintptr(unsafe.Pointer(&isMember)),
-	)
-	if result == 0 {
-		return fmt.Errorf("check administrators membership: %w", callErr)
-	}
-	if isMember == 0 {
+	if !member {
 		return errors.New("client token is not an enabled administrator")
+	}
+	// Reject restricted client tokens rather than infer full administrator
+	// authority from their ordinary groups.
+	restrictedGroups, err := tokenInformation(token, tokenRestrictedSids)
+	if err != nil {
+		return err
+	}
+	if len(restrictedGroups) < 4 || *(*uint32)(unsafe.Pointer(&restrictedGroups[0])) != 0 {
+		return errors.New("restricted or malformed client token")
 	}
 
 	var elevationType uint32
@@ -673,9 +733,13 @@ func brokerServiceSID(serviceName string) (string, error) {
 // verifyBrokerServiceSID refuses to start the privileged broker outside its
 // dedicated service identity. SCM configuration alone is not sufficient.
 func verifyBrokerServiceSID(serviceSID string) error {
-	sid, err := windows.StringToSid(serviceSID)
-	if err != nil {
-		return fmt.Errorf("parse broker service SID: %w", err)
+	// Validate startup on a known clean OS thread before inspecting the process token.
+	runtime.LockOSThread()
+	requireCleanThreadOrExit(requireUnimpersonatedThread)
+	runtime.UnlockOSThread()
+	expected, err := brokerServiceSID("WeDecentSCMBroker")
+	if err != nil || expected != serviceSID {
+		return errors.New("unexpected broker service SID")
 	}
 	process, _, _ := procGetCurrentProcess.Call()
 	var token windows.Token
@@ -691,19 +755,14 @@ func verifyBrokerServiceSID(serviceSID string) error {
 	if err != nil {
 		return err
 	}
-	if user.User.Sid.String() != serviceSID {
+	if user.User.Sid == nil || user.User.Sid.String() != serviceSID {
 		return errors.New("broker token user is not the dedicated virtual account")
 	}
-	var member int32
-	ok, _, callErr = procCheckTokenMembership.Call(
-		uintptr(token),
-		uintptr(unsafe.Pointer(sid)),
-		uintptr(unsafe.Pointer(&member)),
-	)
-	if ok == 0 {
-		return fmt.Errorf("verify broker service SID in process token: %w", callErr)
+	member, err := tokenGroupMembership(token, tokenGroups, serviceSID)
+	if err != nil {
+		return err
 	}
-	if member == 0 {
+	if !member {
 		return errors.New("SCM broker must run with its enabled dedicated service SID")
 	}
 	restricted, _, callErr := procIsTokenRestricted.Call(uintptr(token))
@@ -729,7 +788,7 @@ func requireTokenType(token windows.Token, expected uint32) error {
 		return errors.New("token statistics are truncated")
 	}
 	stats := (*tokenStatisticsInfo)(unsafe.Pointer(&data[0]))
-	if stats.TokenType != expected || (expected == 2 && stats.Impersonation != 2) {
+	if !validTokenType(stats.TokenType, stats.Impersonation, expected) {
 		return errors.New("unsupported token type or impersonation level")
 	}
 	return nil
@@ -741,4 +800,8 @@ func requireLiveProcess(process windows.Handle) error {
 		return errors.New("client process terminated or its lifetime is unverifiable")
 	}
 	return nil
+}
+
+func validTokenType(actual, level, expected uint32) bool {
+	return (expected == 1 || expected == 2) && actual == expected && (expected != 2 || level == 2)
 }

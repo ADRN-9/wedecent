@@ -147,3 +147,36 @@ func TestReadTokenIdentityCurrentProcess(t *testing.T) {
 		t.Fatalf("incomplete current-process token identity: %#v", identity)
 	}
 }
+
+func TestTokenTypeValidation(t *testing.T) {
+	if !validTokenType(1, 0, 1) || !validTokenType(2, 2, 2) {
+		t.Fatal("valid token types rejected")
+	}
+	if validTokenType(1, 0, 2) || validTokenType(2, 1, 2) || validTokenType(3, 0, 3) {
+		t.Fatal("unexpected token type or impersonation level accepted")
+	}
+}
+
+func TestEnabledGroupAttributes(t *testing.T) {
+	if !enabledGroupAttributes(4) || enabledGroupAttributes(0) || enabledGroupAttributes(16) || enabledGroupAttributes(20) {
+		t.Fatal("invalid group membership classification")
+	}
+}
+
+func TestPrimaryTokenGroupQuery(t *testing.T) {
+	process, _, _ := procGetCurrentProcess.Call()
+	var token windows.Token
+	if err := windows.OpenProcessToken(windows.Handle(process), windows.TOKEN_QUERY, &token); err != nil {
+		t.Fatal(err)
+	}
+	defer token.Close()
+	if err := requireTokenType(token, 1); err != nil {
+		t.Fatal(err)
+	}
+	if present, err := tokenGroupMembership(token, tokenGroups, "S-1-5-21-111-222-333-999999"); err != nil || present {
+		t.Fatalf("unexpected group result: present=%v err=%v", present, err)
+	}
+	if present, err := tokenHasRestrictedSID(token, "S-1-5-21-111-222-333-999999"); err != nil || present {
+		t.Fatalf("unexpected restricted group result: present=%v err=%v", present, err)
+	}
+}
