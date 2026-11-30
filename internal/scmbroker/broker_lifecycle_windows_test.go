@@ -247,7 +247,8 @@ func TestNativePipeRejectedClientReconnect(t *testing.T) {
 			windows.CloseHandle(client)
 			t.Fatal(err)
 		}
-		// Close before PID lookup to exercise the ordinary disconnect path.
+		// Closing the client need not invalidate the kernel's stored PID.
+		// This test proves reset/reuse, not a specific PID-query error.
 		if err := windows.CloseHandle(client); err != nil {
 			t.Fatal(err)
 		}
@@ -265,5 +266,32 @@ func TestNativePipeRejectedClientReconnect(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Use a sentinel rather than a recycled closed handle: no other goroutine
+// can turn this value into a valid named-pipe handle.
+func TestNativePipePIDQueryInvalidHandle(t *testing.T) {
+	var pid uint32
+	ok, _, err := procGetNamedPipeClientProcessID.Call(uintptr(windows.InvalidHandle), uintptr(unsafe.Pointer(&pid)))
+	if ok != 0 || !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
+		t.Fatalf("native PID query: ok=%d error=%v", ok, err)
+	}
+	authCalls, resets := 0, 0
+	err = servePipeSession(func() (uint32, error) {
+		ok, _, err := procGetNamedPipeClientProcessID.Call(uintptr(windows.InvalidHandle), uintptr(unsafe.Pointer(&pid)))
+		if ok != 0 || !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
+			t.Fatalf("native PID query: ok=%d error=%v", ok, err)
+		}
+		return 0, err
+	}, func(uint32) (bool, error) {
+		authCalls++
+		return false, nil
+	}, func() error {
+		resets++
+		return nil
+	})
+	if err != nil || authCalls != 0 || resets != 1 {
+		t.Fatalf("native failure containment: auth=%d reset=%d error=%v", authCalls, resets, err)
 	}
 }

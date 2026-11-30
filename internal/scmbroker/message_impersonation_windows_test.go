@@ -4,6 +4,7 @@ package scmbroker
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"runtime"
 	"syscall"
@@ -14,28 +15,69 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// The fixed byte is a test-only marker, not a production request protocol.
-func readImpersonationFixture(ctx context.Context, pipe windows.Handle) error {
-	var data [2]byte
+var (
+	errFixtureMalformed    = errors.New("invalid fixture marker")
+	errFixtureTrailing     = errors.New("unexpected fixture trailing data")
+	errFixtureDisconnected = errors.New("fixture client disconnected")
+	errFixtureStale        = errors.New("stale or consumed fixture receipt")
+)
+
+// The fixed-size test marker and generation are not a production protocol.
+type fixtureReceipt struct {
+	generation uint64
+	consumed   bool
+}
+
+func readImpersonationFixture(ctx context.Context, pipe windows.Handle, generation uint64) (*fixtureReceipt, error) {
+	var data [10]byte
+	used := 0
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		var n uint32
-		err := windows.ReadFile(pipe, data[:], &n, nil)
-		if err == nil && n != 0 {
-			if n != 1 || data[0] != 0x57 {
-				return errors.New("invalid fixture message")
-			}
-			return ctx.Err()
+		err := windows.ReadFile(pipe, data[used:], &n, nil)
+		if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
+			return nil, errFixtureDisconnected
 		}
 		if err != nil && !errors.Is(err, windows.ERROR_NO_DATA) {
-			return err
+			return nil, err
+		}
+		if err == nil {
+			used += int(n)
+			if used > 9 {
+				return nil, errFixtureTrailing
+			}
+			if used == 9 {
+				if data[0] != 0x57 {
+					return nil, errFixtureMalformed
+				}
+				if binary.LittleEndian.Uint64(data[1:9]) != generation {
+					return nil, errFixtureStale
+				}
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return &fixtureReceipt{generation: generation}, nil
+			}
 		}
 		if err := waitPipeRetry(ctx); err != nil {
-			return err
+			return nil, err
 		}
 	}
+}
+
+// Consume evidence before invoking native inspection, even on cancellation.
+// This fixture-only receipt is owned by the serial test session.
+func (r *fixtureReceipt) inspect(ctx context.Context, generation uint64, inspect func() error) error {
+	if r == nil || r.consumed || r.generation != generation {
+		return errFixtureStale
+	}
+	r.consumed = true
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return inspect()
 }
 
 func fixtureCallerIdentity(pipe windows.Handle, expected tokenIdentity) error {
@@ -93,21 +135,25 @@ func TestNativeMessageAssociatedImpersonation(t *testing.T) {
 	}
 	pipe, name := newLifecycleFixturePipe(t)
 	defer windows.CloseHandle(pipe)
-	for _, tc := range []struct {
-		name       string
-		message    []byte
-		disconnect bool
-		cancel     bool
-		valid      bool
+	var previous *fixtureReceipt
+	for index, tc := range []struct {
+		name string
+		mode string
+		want error
 	}{
-		{"first", []byte{0x57}, false, false, true},
-		{"malformed", []byte{0x58}, false, false, false},
-		{"incomplete", nil, false, false, false},
-		{"disconnect", nil, true, false, false},
-		{"cancelled", []byte{0x57}, false, true, false},
-		{"next", []byte{0x57}, false, false, true},
+		{"first", "valid", nil},
+		{"malformed", "malformed", errFixtureMalformed},
+		{"incomplete", "partial", context.DeadlineExceeded},
+		{"disconnect", "disconnect", errFixtureDisconnected},
+		{"cancelled", "cancel", context.Canceled},
+		{"deadline", "empty", context.DeadlineExceeded},
+		{"trailing", "trailing", errFixtureTrailing},
+		{"cancel_after_read", "cancel-after-read", context.Canceled},
+		{"stale_message", "stale", errFixtureStale},
+		{"next", "valid", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			generation := uint64(index + 1)
 			ready, _, callErr := procConnectNamedPipe.Call(uintptr(pipe), 0)
 			if ready == 0 && !errors.Is(callErr, syscall.Errno(536)) {
 				t.Fatal(callErr)
@@ -119,7 +165,9 @@ func TestNativeMessageAssociatedImpersonation(t *testing.T) {
 			}
 			defer func() {
 				if client != windows.InvalidHandle {
-					windows.CloseHandle(client)
+					if err := windows.CloseHandle(client); err != nil {
+						t.Error(err)
+					}
 				}
 				if err := disconnectPipe(pipe); err != nil {
 					t.Fatal(err)
@@ -130,33 +178,73 @@ func TestNativeMessageAssociatedImpersonation(t *testing.T) {
 			if err := connectPipe(ctx, pipe); err != nil {
 				t.Fatal(err)
 			}
-			if len(tc.message) != 0 {
+			message := make([]byte, 9)
+			message[0] = 0x57
+			binary.LittleEndian.PutUint64(message[1:], generation)
+			switch tc.mode {
+			case "malformed":
+				message[0] = 0x58
+			case "partial":
+				message = message[:4]
+			case "disconnect", "empty":
+				message = nil
+			case "trailing":
+				message = append(message, 0xff)
+			case "stale":
+				binary.LittleEndian.PutUint64(message[1:], generation-1)
+			}
+			if len(message) != 0 {
 				var n uint32
-				if err := windows.WriteFile(client, tc.message, &n, nil); err != nil || n != uint32(len(tc.message)) {
+				if err := windows.WriteFile(client, message, &n, nil); err != nil || n != uint32(len(message)) {
 					t.Fatalf("fixture write: %d %v", n, err)
 				}
 			}
-			if tc.disconnect {
+			if tc.mode == "disconnect" {
 				if err := windows.CloseHandle(client); err != nil {
 					t.Fatal(err)
 				}
 				client = windows.InvalidHandle
 			}
-			if tc.cancel {
+			if tc.mode == "cancel" {
 				cancel()
 			}
-			err = readImpersonationFixture(ctx, pipe)
-			if !tc.valid {
-				if err == nil {
-					t.Fatal("invalid fixture message accepted")
+			inspections := 0
+			inspect := func() error {
+				inspections++
+				return fixtureCallerIdentity(pipe, expected)
+			}
+			if previous != nil {
+				if err := previous.inspect(ctx, generation, inspect); !errors.Is(err, errFixtureStale) {
+					t.Fatalf("previous receipt: %v", err)
 				}
-				return
 			}
-			if err != nil {
-				t.Fatal(err)
+			receipt, err := readImpersonationFixture(ctx, pipe, generation)
+			if err == nil {
+				if tc.mode == "cancel-after-read" {
+					cancel()
+				}
+				err = receipt.inspect(ctx, generation, inspect)
+				previous = receipt
+			} else if receipt != nil {
+				t.Fatal("failed read produced evidence")
 			}
-			if err := fixtureCallerIdentity(pipe, expected); err != nil {
-				t.Fatal(err)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			wantInspections := 0
+			if tc.want == nil {
+				wantInspections = 1
+			}
+			if inspections != wantInspections {
+				t.Fatalf("native inspections=%d, want %d", inspections, wantInspections)
+			}
+			if receipt != nil {
+				if err := receipt.inspect(ctx, generation, inspect); !errors.Is(err, errFixtureStale) {
+					t.Fatalf("duplicate receipt: %v", err)
+				}
+				if inspections != wantInspections {
+					t.Fatal("duplicate receipt invoked native inspection")
+				}
 			}
 		})
 	}
