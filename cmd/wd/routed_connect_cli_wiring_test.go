@@ -6,11 +6,12 @@ import (
 	"strings"
 	"testing"
 
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
 func TestRunConnectRoutedBypassesDestinationLocatorAndRequiresRouterTrust(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	destinationID := "wd_cccccccccccccccc"
 
 	store, err := trust.Open(filepath.Join(stateDir, "trusted-devices.json"))

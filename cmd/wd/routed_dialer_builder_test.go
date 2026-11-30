@@ -7,11 +7,12 @@ import (
 	"wedecent.com/wedecent/internal/identity"
 	"wedecent.com/wedecent/internal/mesh"
 	"wedecent.com/wedecent/internal/meshnet"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
 func TestBuildRoutedDialerUsesDedicatedRouterTrust(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	id, err := identity.Ensure(stateDir, "source")
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +66,7 @@ func TestBuildRoutedDialerUsesDedicatedRouterTrust(t *testing.T) {
 }
 
 func TestBuildRoutedDialerRejectsRouterMismatch(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	id, err := identity.Ensure(stateDir, "source")
 	if err != nil {
 		t.Fatal(err)

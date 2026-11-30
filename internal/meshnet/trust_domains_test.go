@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"testing"
 
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
@@ -15,7 +16,7 @@ func TestRoutingTrustPathsAreRoleSeparated(
 ) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 
 	paths, err := RoutingTrustPathsForStateDir(stateDir)
 	if err != nil {
@@ -74,7 +75,7 @@ func TestRoutingTrustStoresPersistIndependently(
 ) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 
 	sourceRouters, err := OpenRouteSourceRoutersTrust(stateDir)
 	if err != nil {
@@ -221,7 +222,7 @@ func TestRoutingTrustDoesNotReuseTerminalClientStore(
 ) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	const peerID = "wd_bbbbbbbbbbbbbbbb"
 
 	terminalClients, err := trust.Open(

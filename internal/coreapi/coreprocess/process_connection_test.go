@@ -12,6 +12,7 @@ import (
 	"wedecent.com/wedecent/internal/coreapi/ipc"
 	v1 "wedecent.com/wedecent/internal/coreapi/v1"
 	"wedecent.com/wedecent/internal/identity"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
@@ -46,7 +47,7 @@ func (b processConnectionBackend) Open(context.Context, string) (coreapi.OpenedC
 }
 
 func TestOpenRuntimeComposesConnectionCapabilityAndOwnsShutdown(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	if _, err := identity.Ensure(dir, "core-connect-test"); err != nil {
 		t.Fatal(err)
 	}

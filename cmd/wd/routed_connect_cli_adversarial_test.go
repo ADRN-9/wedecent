@@ -12,6 +12,7 @@ import (
 
 	"wedecent.com/wedecent/internal/account"
 	"wedecent.com/wedecent/internal/meshnet"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
@@ -23,7 +24,7 @@ const (
 func prepareRoutedCLITestState(t *testing.T, serverURL string) string {
 	t.Helper()
 
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 
 	store, err := trust.Open(filepath.Join(stateDir, "trusted-devices.json"))
 	if err != nil {

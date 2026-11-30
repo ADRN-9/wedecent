@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"wedecent.com/wedecent/internal/testutil"
 )
 
 func TestPairingRejectsSymlinkStateDirectory(t *testing.T) {
@@ -35,7 +36,7 @@ func TestPairingRejectsInsecureStateDirectory(t *testing.T) {
 
 func TestConsumePairingSecretRejectsSymlinkAndHardlinkFiles(t *testing.T) {
 	t.Run("symlink", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := testutil.PrivateStateDir(t)
 		secret := "test-secret"
 		target := filepath.Join(dir, "target")
 		if err := os.WriteFile(target, []byte(HashSecret(secret)+"\n"), 0o600); err != nil {
@@ -69,6 +70,51 @@ func TestConsumePairingSecretRejectsSymlinkAndHardlinkFiles(t *testing.T) {
 		}
 		if _, err := RotatePairingSecret(dir); err == nil {
 			t.Fatal("rotation unexpectedly replaced a hard-linked secret file")
+		}
+	})
+}
+
+func TestConsumePairingSecretBoundedReadBoundary(t *testing.T) {
+	t.Run("128-bytes-accepted", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "state")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		secret := "boundary-secret"
+		data := []byte(HashSecret(secret) + "\n")
+		for len(data) < 128 {
+			data = append(data, ' ')
+		}
+		path := filepath.Join(dir, "pairing-secret.sha256")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ok, err := ConsumePairingSecret(dir, secret)
+		if err != nil || !ok {
+			t.Fatalf("128-byte redemption = (%v, %v), want (true, nil)", ok, err)
+		}
+	})
+	t.Run("129-bytes-rejected", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "state")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		secret := "boundary-secret"
+		data := []byte(HashSecret(secret) + "\n")
+		for len(data) < 129 {
+			data = append(data, ' ')
+		}
+		path := filepath.Join(dir, "pairing-secret.sha256")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ok, err := ConsumePairingSecret(dir, secret)
+		if err == nil || ok {
+			t.Fatalf("129-byte redemption = (%v, %v), want error", ok, err)
+		}
+		got, readErr := os.ReadFile(path)
+		if readErr != nil || len(got) != 129 {
+			t.Fatalf("oversized pairing record changed: length=%d err=%v", len(got), readErr)
 		}
 	})
 }

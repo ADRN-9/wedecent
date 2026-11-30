@@ -10,6 +10,7 @@ import (
 
 	"wedecent.com/wedecent/internal/identity"
 	"wedecent.com/wedecent/internal/protocol"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
@@ -109,15 +110,15 @@ func TestServeConnRejectsAuthorizedSessionWithoutAuthorizer(t *testing.T) {
 
 func directSessionTestPair(t *testing.T, auth DirectAuthorizer) (*Server, *tls.Conn, <-chan struct{}) {
 	t.Helper()
-	serverID, err := identity.Ensure(t.TempDir(), "server")
+	serverID, err := identity.Ensure(testutil.PrivateStateDir(t), "server")
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientID, err := identity.Ensure(t.TempDir(), "client")
+	clientID, err := identity.Ensure(testutil.PrivateStateDir(t), "client")
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := trust.Open(t.TempDir() + "/trusted-clients.json")
+	store, err := trust.Open(testutil.PrivateStateDir(t) + "/trusted-clients.json")
 	if err != nil {
 		t.Fatal(err)
 	}

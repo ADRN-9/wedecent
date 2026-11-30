@@ -8,10 +8,11 @@ import (
 	"testing"
 
 	"wedecent.com/wedecent/internal/audit"
+	"wedecent.com/wedecent/internal/testutil"
 )
 
 func TestRouterControllerTrustAndRevokeAreAudited(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	controller := controllerTestIdentity(t, "controller")
 	fingerprint := controllerTestFingerprint(t, controller)
 

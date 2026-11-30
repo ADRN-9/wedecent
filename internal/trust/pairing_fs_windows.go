@@ -9,17 +9,40 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/sys/windows"
 )
 
-func currentWindowsSID() (*windows.SID, error) {
-	user, err := windows.GetTokenUser(windows.GetCurrentProcessToken())
+func currentWindowsUserSID() (*windows.SID, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read process token user: %w", err)
 	}
 	return user.User.Sid, nil
+}
+
+func windowsStateOwnerAllowed(owner, userSID *windows.SID) bool {
+	if owner == nil {
+		return false
+	}
+	if userSID != nil && owner.Equals(userSID) {
+		return true
+	}
+	// Only fixed platform principals may own service state. In particular,
+	// never accept the token's default-owner group: Windows grants owners
+	// implicit WRITE_DAC unless an OWNER RIGHTS ACE explicitly constrains it.
+	administrators, _ := windows.StringToSid("S-1-5-32-544")
+	system, _ := windows.StringToSid("S-1-5-18")
+	return owner.Equals(administrators) || owner.Equals(system)
+}
+
+func windowsStateACLPrincipalAllowed(sid string, userSID *windows.SID) bool {
+	if userSID != nil && sid == userSID.String() {
+		return true
+	}
+	return sid == "SY" || sid == "S-1-5-18" || sid == "BA" || sid == "S-1-5-32-544"
 }
 
 func verifyWindowsACL(handle windows.Handle) error {
@@ -31,12 +54,12 @@ func verifyWindowsACL(handle windows.Handle) error {
 	if err != nil {
 		return fmt.Errorf("read state owner: %w", err)
 	}
-	current, err := currentWindowsSID()
+	userSID, err := currentWindowsUserSID()
 	if err != nil {
 		return err
 	}
-	if owner == nil || !owner.Equals(current) {
-		return fmt.Errorf("state path is not owned by the current Windows user")
+	if !windowsStateOwnerAllowed(owner, userSID) {
+		return fmt.Errorf("state path owner SID %v is not an approved process or platform owner", owner)
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil {
@@ -51,7 +74,8 @@ func verifyWindowsACL(handle windows.Handle) error {
 	if end := strings.Index(aclText, "S:"); end >= 0 {
 		aclText = aclText[:end]
 	}
-	ownerSID := current.String()
+	// Ownership is checked separately. A token's default-owner group is
+	// not automatically authorized for full control by this DACL.
 	aceCount := 0
 	for len(aclText) > 0 {
 		open := strings.IndexByte(aclText, '(')
@@ -68,8 +92,8 @@ func verifyWindowsACL(handle windows.Handle) error {
 		}
 		sid := ace[5]
 		aceCount++
-		if sid != ownerSID && sid != "SY" && sid != "BA" {
-			return fmt.Errorf("state DACL grants access to an unapproved principal")
+		if !windowsStateACLPrincipalAllowed(sid, userSID) {
+			return fmt.Errorf("state DACL grants access to unapproved principal SID %q (token user=%q)", sid, userSID.String())
 		}
 		aclText = aclText[open+2+close:]
 	}
@@ -98,11 +122,12 @@ func verifyWindowsDirectoryACL(handle windows.Handle) error {
 }
 
 func applyPrivateWindowsACL(handle windows.Handle) error {
-	current, err := currentWindowsSID()
+	userSID, _, err := currentWindowsSIDs()
 	if err != nil {
 		return err
 	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + current.String() + ")")
+	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID.String() + ")"
+	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err
 	}
@@ -138,15 +163,47 @@ func openWindowsPath(path string, access uint32, creation uint32, flags uint32) 
 }
 
 func resolveWindowsStateDir(path string) (string, error) {
+	// Keep the lexical absolute path. Do not resolve parents by name: the
+	// traversal below opens each child relative to its already-open parent.
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	return filepath.Clean(abs), nil
+}
+
+func openWindowsRelativeDirectory(parent windows.Handle, name string, access uint32) (windows.Handle, error) {
+	name16, err := windows.UTF16PtrFromString(name)
 	if err != nil {
-		return "", fmt.Errorf("resolve state directory parent: %w", err)
+		return windows.InvalidHandle, err
 	}
-	return filepath.Join(parent, filepath.Base(abs)), nil
+	var objectName windows.NTUnicodeString
+	windows.RtlInitUnicodeString(&objectName, name16)
+	attributes := windows.OBJECT_ATTRIBUTES{
+		RootDirectory: parent,
+		ObjectName:    &objectName,
+		Attributes:    windows.OBJ_CASE_INSENSITIVE,
+	}
+	attributes.Length = uint32(unsafe.Sizeof(attributes))
+	var ioStatus windows.IO_STATUS_BLOCK
+	var handle windows.Handle
+	err = windows.NtCreateFile(
+		&handle,
+		access|windows.SYNCHRONIZE,
+		&attributes,
+		&ioStatus,
+		nil,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		windows.FILE_OPEN,
+		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT,
+		0,
+		0,
+	)
+	if err != nil {
+		return windows.InvalidHandle, fmt.Errorf("open state path component relative to parent handle: %w", err)
+	}
+	return handle, nil
 }
 
 func openSecureStateDir(path string, create bool) (windows.Handle, error) {
@@ -160,19 +217,25 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 	}
 	rest := strings.TrimLeft(strings.TrimPrefix(abs, volume), `\\/`)
 	parts := strings.Split(rest, string(filepath.Separator))
-	current := volume + string(filepath.Separator)
+	rootPath := volume + string(filepath.Separator)
+	parent, err := openWindowsPath(rootPath, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
+	if err != nil {
+		return windows.InvalidHandle, fmt.Errorf("open state volume root: %w", err)
+	}
+	current := rootPath
 	var final windows.Handle = windows.InvalidHandle
 	created := false
 	for i, part := range parts {
 		if part == "" || part == "." {
 			continue
 		}
-		current = filepath.Join(current, part)
+		nextPath := filepath.Join(current, part)
 		isFinal := i == len(parts)-1
 		if isFinal && create {
-			if err := os.Mkdir(current, 0o700); err == nil {
+			if err := os.Mkdir(nextPath, 0o700); err == nil {
 				created = true
 			} else if !os.IsExist(err) {
+				_ = windows.CloseHandle(parent)
 				return windows.InvalidHandle, err
 			}
 		}
@@ -180,26 +243,33 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 		if isFinal {
 			access |= windows.WRITE_DAC
 		}
-		h, err := openWindowsPath(current, access, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
+		child, err := openWindowsRelativeDirectory(parent, part, access)
 		if err != nil {
+			_ = windows.CloseHandle(parent)
 			return windows.InvalidHandle, err
 		}
 		info := windows.ByHandleFileInformation{}
-		if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-			_ = windows.CloseHandle(h)
+		if err := windows.GetFileInformationByHandle(child, &info); err != nil {
+			_ = windows.CloseHandle(child)
+			_ = windows.CloseHandle(parent)
 			return windows.InvalidHandle, err
 		}
-		if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-			_ = windows.CloseHandle(h)
-			return windows.InvalidHandle, fmt.Errorf("state path component is not a directory")
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+			info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			_ = windows.CloseHandle(child)
+			_ = windows.CloseHandle(parent)
+			return windows.InvalidHandle, fmt.Errorf("state path component is not a plain directory")
 		}
+		_ = windows.CloseHandle(parent)
+		parent = child
+		current = nextPath
 		if isFinal {
-			final = h
+			final = child
 			break
 		}
-		_ = windows.CloseHandle(h)
 	}
 	if final == windows.InvalidHandle {
+		_ = windows.CloseHandle(parent)
 		return windows.InvalidHandle, fmt.Errorf("state directory path is empty")
 	}
 	if created {
@@ -260,26 +330,6 @@ func lockWindowsFile(path string) (func(), error) {
 	}
 	return func() {
 		_ = windows.UnlockFileEx(h, 0, 1, 0, &overlapped)
-		_ = windows.CloseHandle(h)
-	}, nil
-}
-
-func lockStoreFile(path string) (func(), error) {
-	dir, err := resolveWindowsStateDir(filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
-	h, err := openSecureStateDir(dir, true)
-	if err != nil {
-		return nil, err
-	}
-	unlock, err := lockWindowsFile(filepath.Join(dir, filepath.Base(path)+".lock"))
-	if err != nil {
-		_ = windows.CloseHandle(h)
-		return nil, err
-	}
-	return func() {
-		unlock()
 		_ = windows.CloseHandle(h)
 	}, nil
 }

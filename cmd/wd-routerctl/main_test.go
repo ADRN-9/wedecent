@@ -6,12 +6,13 @@ import (
 
 	"wedecent.com/wedecent/internal/identity"
 	"wedecent.com/wedecent/internal/routercontrol"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
 func controllerTestIdentity(t *testing.T, name string) *identity.Identity {
 	t.Helper()
-	id, err := identity.Ensure(t.TempDir(), name)
+	id, err := identity.Ensure(testutil.PrivateStateDir(t), name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +29,7 @@ func controllerTestFingerprint(t *testing.T, id *identity.Identity) string {
 }
 
 func TestRunTrustStoresDedicatedController(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	controller := controllerTestIdentity(t, "controller")
 	fingerprint := controllerTestFingerprint(t, controller)
 
@@ -54,7 +55,7 @@ func TestRunTrustStoresDedicatedController(t *testing.T) {
 }
 
 func TestRunTrustRequiresExplicitFingerprintRotation(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	controller := controllerTestIdentity(t, "controller")
 	other := controllerTestIdentity(t, "other")
 	fingerprint := controllerTestFingerprint(t, controller)
@@ -82,7 +83,7 @@ func TestRunTrustRequiresExplicitFingerprintRotation(t *testing.T) {
 }
 
 func TestRunTrustRejectsFingerprintAlias(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	controller := controllerTestIdentity(t, "controller")
 	fingerprint := controllerTestFingerprint(t, controller)
 
@@ -101,7 +102,7 @@ func TestRunTrustRejectsFingerprintAlias(t *testing.T) {
 }
 
 func TestRunRevokeRemovesController(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	controller := controllerTestIdentity(t, "controller")
 	fingerprint := controllerTestFingerprint(t, controller)
 	if err := runTrust(stateDir, []string{
@@ -127,7 +128,7 @@ func TestRunRevokeRemovesController(t *testing.T) {
 }
 
 func TestRunTrustRejectsInvalidFingerprintBeforeMutation(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	if err := runTrust(stateDir, []string{
 		"--id", "wd_controller",
 		"--fingerprint", "not-a-fingerprint",

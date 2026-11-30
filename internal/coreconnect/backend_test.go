@@ -14,6 +14,7 @@ import (
 	"wedecent.com/wedecent/internal/identity"
 	"wedecent.com/wedecent/internal/mesh"
 	"wedecent.com/wedecent/internal/meshnet"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/transport"
 	"wedecent.com/wedecent/internal/trust"
 )
@@ -83,7 +84,7 @@ func testBackendTrust(t *testing.T, stateDir string, peers ...trust.Peer) *trust
 }
 
 func TestBackendOpensDirectPathWithConnectionGrant(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	id := &identity.Identity{ID: "wd_aaaaaaaaaaaaaaaa"}
 	peer := trust.Peer{ID: "wd_bbbbbbbbbbbbbbbb", Fingerprint: "unused-in-test", Endpoint: "tcp://127.0.0.1:7443"}
 	store := testBackendTrust(t, stateDir, peer)
@@ -117,7 +118,7 @@ func TestBackendOpensDirectPathWithConnectionGrant(t *testing.T) {
 }
 
 func TestBackendWebRelayCarriesGrantInDialer(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	id := &identity.Identity{ID: "wd_aaaaaaaaaaaaaaaa"}
 	peer := trust.Peer{ID: "wd_bbbbbbbbbbbbbbbb", Fingerprint: "unused-in-test", Endpoint: "wsrelay://relay.example/wd_bbbbbbbbbbbbbbbb"}
 	store := testBackendTrust(t, stateDir, peer)
@@ -156,7 +157,7 @@ func TestBackendWebRelayCarriesGrantInDialer(t *testing.T) {
 }
 
 func TestBackendLANIdentityMismatchFailsBeforeGrant(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	id := &identity.Identity{ID: "wd_aaaaaaaaaaaaaaaa"}
 	peer := trust.Peer{ID: "wd_bbbbbbbbbbbbbbbb", Fingerprint: "trusted", Endpoint: "wsrelay://relay.example/wd_bbbbbbbbbbbbbbbb"}
 	store := testBackendTrust(t, stateDir, peer)
@@ -185,7 +186,7 @@ func TestBackendLANIdentityMismatchFailsBeforeGrant(t *testing.T) {
 }
 
 func TestBackendRoutedPathKeepsGrantAndRouteAuthorizationDistinct(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	now := time.Date(2026, 9, 22, 18, 30, 0, 0, time.UTC)
 	id := &identity.Identity{ID: "wd_aaaaaaaaaaaaaaaa"}
 	destination := trust.Peer{ID: "wd_bbbbbbbbbbbbbbbb", Fingerprint: "unused-in-test"}

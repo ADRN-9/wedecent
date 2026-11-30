@@ -5,11 +5,12 @@ import (
 	"testing"
 
 	"wedecent.com/wedecent/internal/meshnet"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
 func TestOpenRoutedSourceRouterTrustDoesNotUseTerminalTrust(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	routerID := "wd_bbbbbbbbbbbbbbbb"
 
 	terminalTrust, err := trust.Open(filepath.Join(stateDir, "trusted-devices.json"))
@@ -26,7 +27,7 @@ func TestOpenRoutedSourceRouterTrustDoesNotUseTerminalTrust(t *testing.T) {
 }
 
 func TestOpenRoutedSourceRouterTrustAcceptsDedicatedTrust(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	routerID := "wd_bbbbbbbbbbbbbbbb"
 
 	routeTrust, err := meshnet.OpenRouteSourceRoutersTrust(stateDir)

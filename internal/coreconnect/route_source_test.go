@@ -10,6 +10,7 @@ import (
 
 	"wedecent.com/wedecent/internal/mesh"
 	"wedecent.com/wedecent/internal/meshnet"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
@@ -43,7 +44,7 @@ func trustRouteRouter(t *testing.T, stateDir, routerID string) {
 }
 
 func TestPolicyRouteSourceNoPolicyUsesExistingPath(t *testing.T) {
-	source, err := NewPolicyRouteSource(t.TempDir())
+	source, err := NewPolicyRouteSource(testutil.PrivateStateDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +58,7 @@ func TestPolicyRouteSourceNoPolicyUsesExistingPath(t *testing.T) {
 }
 
 func TestPolicyRouteSourceDisabledPolicyUsesExistingPath(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	writeRouteSelectionPolicy(t, stateDir, routeSelectionPolicy{
 		Version:        routeSelectionPolicyVersion,
 		Enabled:        false,
@@ -83,7 +84,7 @@ func TestPolicyRouteSourceDisabledPolicyUsesExistingPath(t *testing.T) {
 }
 
 func TestPolicyRouteSourceRequiresDedicatedSourceRouterTrust(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	writeRouteSelectionPolicy(t, stateDir, routeSelectionPolicy{
 		Version:        routeSelectionPolicyVersion,
 		Enabled:        true,
@@ -130,7 +131,7 @@ func TestPolicyRouteSourceRequiresDedicatedSourceRouterTrust(t *testing.T) {
 }
 
 func TestPolicyRouteSourceSelectsLowestCostTrustedCandidate(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	writeRouteSelectionPolicy(t, stateDir, routeSelectionPolicy{
 		Version:        routeSelectionPolicyVersion,
 		Enabled:        true,
@@ -179,7 +180,7 @@ func TestPolicyRouteSourceSelectsLowestCostTrustedCandidate(t *testing.T) {
 }
 
 func TestPolicyRouteSourceSkipsCheaperUntrustedRouter(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	writeRouteSelectionPolicy(t, stateDir, routeSelectionPolicy{
 		Version:        routeSelectionPolicyVersion,
 		Enabled:        true,
@@ -219,7 +220,7 @@ func TestPolicyRouteSourceSkipsCheaperUntrustedRouter(t *testing.T) {
 }
 
 func TestPolicyRouteSourceRejectsUnknownPolicyField(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	path := filepath.Join(stateDir, RouteSelectionPolicyFile)
 	data, err := json.Marshal(map[string]any{
 		"version":          1,
@@ -244,7 +245,7 @@ func TestPolicyRouteSourceRejectsUnknownPolicyField(t *testing.T) {
 }
 
 func TestPolicyRouteSourceRejectsUnsupportedTransport(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	writeRouteSelectionPolicy(t, stateDir, routeSelectionPolicy{
 		Version:        routeSelectionPolicyVersion,
 		Enabled:        true,
@@ -266,7 +267,7 @@ func TestPolicyRouteSourceRejectsUnsupportedTransport(t *testing.T) {
 }
 
 func TestPolicyRouteSourceRejectsMismatchedBoundSource(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	writeRouteSelectionPolicy(t, stateDir, routeSelectionPolicy{
 		Version:        routeSelectionPolicyVersion,
 		Enabled:        true,
@@ -282,7 +283,7 @@ func TestPolicyRouteSourceRejectsMismatchedBoundSource(t *testing.T) {
 }
 
 func TestPolicyRouteSourceHonorsCanceledContext(t *testing.T) {
-	source, err := NewPolicyRouteSource(t.TempDir())
+	source, err := NewPolicyRouteSource(testutil.PrivateStateDir(t))
 	if err != nil {
 		t.Fatal(err)
 	}

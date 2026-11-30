@@ -1,11 +1,13 @@
 package routercontrol
 
-import "testing"
-
+import (
+	"testing"
+	"wedecent.com/wedecent/internal/testutil"
+)
 func TestFileControllerTrustReloadsAddAndRevoke(t *testing.T) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	source, err := NewFileControllerTrust(stateDir)
 	if err != nil {
 		t.Fatal(err)

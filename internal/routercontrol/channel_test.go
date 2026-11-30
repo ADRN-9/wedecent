@@ -12,6 +12,7 @@ import (
 	v1 "wedecent.com/wedecent/internal/coreapi/v1"
 	"wedecent.com/wedecent/internal/mesh"
 	"wedecent.com/wedecent/internal/meshruntime"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
@@ -161,7 +162,7 @@ func TestRuntimeServerRejectsControllerOutsideDedicatedTrust(t *testing.T) {
 func TestOpenControllerTrustUsesDedicatedStore(t *testing.T) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	store, err := OpenControllerTrust(stateDir)
 	if err != nil {
 		t.Fatal(err)

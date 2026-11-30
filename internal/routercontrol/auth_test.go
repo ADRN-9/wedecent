@@ -10,12 +10,13 @@ import (
 	"time"
 
 	"wedecent.com/wedecent/internal/identity"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
 func routerControlTestIdentity(t *testing.T, name string) *identity.Identity {
 	t.Helper()
-	id, err := identity.Ensure(t.TempDir(), name)
+	id, err := identity.Ensure(testutil.PrivateStateDir(t), name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +38,7 @@ func routerControlPeer(t *testing.T, id *identity.Identity) trust.Peer {
 
 func routerControllerStore(t *testing.T) *trust.Store {
 	t.Helper()
-	store, err := trust.Open(filepath.Join(t.TempDir(), "trusted-router-controllers.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "trusted-router-controllers.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

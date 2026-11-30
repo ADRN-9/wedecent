@@ -54,7 +54,7 @@ func openSecureStateDir(path string, create bool) (int, error) {
 	}
 	if st.Uid != uint32(os.Geteuid()) || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0o077 != 0 {
 		_ = unix.Close(fd)
-		return -1, fmt.Errorf("state directory must be owned by the current user and have no group/other permissions")
+		return -1, fmt.Errorf("state directory security check failed (uid=%d euid=%d mode=%#o type=%#o)", st.Uid, os.Geteuid(), st.Mode&0o777, st.Mode&unix.S_IFMT)
 	}
 	return fd, nil
 }
@@ -169,10 +169,13 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 		return false, fmt.Errorf("pairing secret state must be a private regular file owned by the current user")
 	}
 	f := os.NewFile(uintptr(fd), "pairing-secret.sha256")
-	data, readErr := io.ReadAll(f)
+	data, readErr := io.ReadAll(io.LimitReader(f, 129))
 	_ = f.Close()
 	if readErr != nil {
 		return false, readErr
+	}
+	if len(data) > 128 {
+		return false, fmt.Errorf("pairing secret state exceeds maximum size")
 	}
 	if !SecretMatches(strings.TrimSpace(string(data)), secret) {
 		return false, nil

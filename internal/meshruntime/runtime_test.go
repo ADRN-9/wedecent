@@ -17,6 +17,7 @@ import (
 	"wedecent.com/wedecent/internal/mesh"
 	"wedecent.com/wedecent/internal/meshnet"
 	"wedecent.com/wedecent/internal/meshstate"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
@@ -193,7 +194,7 @@ func TestOpenFailsClosedWithoutProvisionedAuthority(
 ) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	id := testIdentity(t, stateDir, "router")
 
 	_, err := Open(Config{
@@ -219,7 +220,7 @@ func TestOpenBuildsNonListeningRoleSeparatedRuntime(
 ) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	id := testIdentity(t, stateDir, "router")
 	publicKey, _ := provisionAuthority(t, stateDir)
 
@@ -313,13 +314,13 @@ func TestRouterAuthorizationUsesTrustedSourceAndDurableReplay(
 ) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 
 	routerID := testIdentity(t, stateDir, "router")
-	sourceID := testIdentity(t, t.TempDir(), "source")
+	sourceID := testIdentity(t, testutil.PrivateStateDir(t), "source")
 	destinationID := testIdentity(
 		t,
-		t.TempDir(),
+		testutil.PrivateStateDir(t),
 		"destination",
 	)
 
@@ -417,13 +418,13 @@ func TestUntrustedSourceDenialDoesNotConsumeCapability(
 ) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 
 	routerID := testIdentity(t, stateDir, "router")
-	sourceID := testIdentity(t, t.TempDir(), "source")
+	sourceID := testIdentity(t, testutil.PrivateStateDir(t), "source")
 	destinationID := testIdentity(
 		t,
-		t.TempDir(),
+		testutil.PrivateStateDir(t),
 		"destination",
 	)
 
@@ -511,7 +512,7 @@ func TestOpenRejectsUnsupportedStage3Policy(
 ) {
 	t.Parallel()
 
-	id := testIdentity(t, t.TempDir(), "router")
+	id := testIdentity(t, testutil.PrivateStateDir(t), "router")
 
 	tests := []mesh.RouterPolicy{
 		{
@@ -532,7 +533,7 @@ func TestOpenRejectsUnsupportedStage3Policy(
 			t.Parallel()
 
 			_, err := Open(Config{
-				StateDir: t.TempDir(),
+				StateDir: testutil.PrivateStateDir(t),
 				Identity: id,
 				EndpointHandler: endpointHandlerFunc(
 					func(net.Conn) {},
@@ -556,10 +557,10 @@ func TestOpenRejectsUnsupportedDestinationTransport(
 ) {
 	t.Parallel()
 
-	id := testIdentity(t, t.TempDir(), "router")
+	id := testIdentity(t, testutil.PrivateStateDir(t), "router")
 
 	_, err := Open(Config{
-		StateDir: t.TempDir(),
+		StateDir: testutil.PrivateStateDir(t),
 		Identity: id,
 		EndpointHandler: endpointHandlerFunc(
 			func(net.Conn) {},

@@ -10,6 +10,7 @@ import (
 
 	"wedecent.com/wedecent/internal/discovery"
 	"wedecent.com/wedecent/internal/meshnet"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
@@ -20,7 +21,7 @@ func routeTrustTestFingerprint() string {
 }
 
 func TestRouteTrustAddExplicitEndpointUsesDedicatedStore(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 
 	peer, err := addRouteRouterTrust(
 		context.Background(),
@@ -56,7 +57,7 @@ func TestRouteTrustAddExplicitEndpointUsesDedicatedStore(t *testing.T) {
 }
 
 func TestRouteTrustAddViaSignedDiscovery(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	fp := routeTrustTestFingerprint()
 	calls := 0
 	finder := func(ctx context.Context, deviceID, fingerprint string) (discovery.Result, bool, error) {
@@ -96,7 +97,7 @@ func TestRouteTrustAddViaSignedDiscovery(t *testing.T) {
 }
 
 func TestRouteTrustRejectsDiscoveryIdentityMismatchWithoutMutation(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	finder := func(context.Context, string, string) (discovery.Result, bool, error) {
 		return discovery.Result{
 			DeviceID:    routeTrustTestRouterID,
@@ -128,7 +129,7 @@ func TestRouteTrustRejectsDiscoveryIdentityMismatchWithoutMutation(t *testing.T)
 }
 
 func TestRouteTrustRejectsInvalidInputsWithoutMutation(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 
 	if _, err := addRouteRouterTrust(
 		context.Background(),
@@ -176,7 +177,7 @@ func TestRouteTrustRejectsInvalidInputsWithoutMutation(t *testing.T) {
 }
 
 func TestRouteTrustListSortedAndRevoke(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	store, err := meshnet.OpenRouteSourceRoutersTrust(stateDir)
 	if err != nil {
 		t.Fatal(err)
@@ -215,7 +216,7 @@ func TestRouteTrustListSortedAndRevoke(t *testing.T) {
 }
 
 func TestRouteTrustCLIAddAndRevoke(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	fp := routeTrustTestFingerprint()
 
 	if err := runRouteTrustAddWithFinder([]string{
