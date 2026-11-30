@@ -300,6 +300,10 @@ func rotatePairingSecretFile(dir string, secret string) error {
 	}
 	defer unlock()
 
+	if err := validateExistingWindowsPairingSecret(filepath.Join(dir, "pairing-secret.sha256")); err != nil {
+		return err
+	}
+
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return err
@@ -421,4 +425,24 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 	}
 	_ = os.Remove(tombstone)
 	return true, nil
+}
+
+func validateExistingWindowsPairingSecret(path string) error {
+	h, err := openWindowsPath(path, windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
+	if err == windows.ERROR_FILE_NOT_FOUND || err == windows.ERROR_PATH_NOT_FOUND {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	info := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	size := uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow)
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 || size == 0 || size > 128 {
+		return fmt.Errorf("existing pairing secret state must be a single-link regular file")
+	}
+	return verifyWindowsACL(h)
 }
