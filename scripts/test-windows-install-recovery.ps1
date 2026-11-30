@@ -1993,7 +1993,7 @@ public static class WeDecentIdentityProcess
         Console.WriteLine("Isolation probe privilege {0}: {1}; native error={2}", name, status, error);
     }
 
-    private static string GetPrivilegeInventory()
+    public static string GetPrivilegeInventory()
     {
         IntPtr handle;
         if (!OpenProcessToken(GetCurrentProcess(), 0x8, out handle))
@@ -2036,6 +2036,9 @@ public static class WeDecentIdentityProcess
             ApiPhase = phase;
             WithTokenError = withTokenError;
             AsUserError = asUserError;
+            Data["ApiPhase"] = phase;
+            Data["WithTokenError"] = withTokenError;
+            Data["AsUserError"] = asUserError;
         }
     }
 
@@ -2941,14 +2944,15 @@ public static class WeDecentIdentityProcess
         }
     } catch [System.ComponentModel.Win32Exception] {
         $creationFailure = $_.Exception
+        $hasApiErrors = $creationFailure.Data.Contains('WithTokenError') -and $creationFailure.Data.Contains('AsUserError')
         if ($creationFailure.NativeErrorCode -ne 1314 -and
-            -not ($creationFailure -is [IsolationProcessCreationException] -and
-                ($creationFailure.WithTokenError -eq 1314 -or $creationFailure.AsUserError -eq 1314))) { throw }
+            -not ($hasApiErrors -and
+                ([int]$creationFailure.Data['WithTokenError'] -eq 1314 -or [int]$creationFailure.Data['AsUserError'] -eq 1314))) { throw }
         $identityIsolationAvailable = $false
-        if ($creationFailure -is [IsolationProcessCreationException]) {
-            Write-Warning ('Isolation process creation phase: ' + $creationFailure.ApiPhase)
-            Write-Warning ('CreateProcessWithTokenW native error: ' + $creationFailure.WithTokenError)
-            Write-Warning ('CreateProcessAsUserW native error: ' + $creationFailure.AsUserError)
+        if ($hasApiErrors) {
+            Write-Warning ('Isolation process creation phase: ' + $creationFailure.Data['ApiPhase'])
+            Write-Warning ('CreateProcessWithTokenW native error: ' + $creationFailure.Data['WithTokenError'])
+            Write-Warning ('CreateProcessAsUserW native error: ' + $creationFailure.Data['AsUserError'])
         } else {
             Write-Warning ('Process creation native error: ' + $creationFailure.NativeErrorCode + '; API-specific error pair unavailable.')
         }
