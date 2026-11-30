@@ -3,6 +3,7 @@
 package trust
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"os"
 	"path/filepath"
 	"testing"
@@ -35,7 +36,7 @@ func TestPairingRejectsInsecureStateDirectory(t *testing.T) {
 
 func TestConsumePairingSecretRejectsSymlinkAndHardlinkFiles(t *testing.T) {
 	t.Run("symlink", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := testutil.PrivateStateDir(t)
 		secret := "test-secret"
 		target := filepath.Join(dir, "target")
 		if err := os.WriteFile(target, []byte(HashSecret(secret)+"\n"), 0o600); err != nil {
