@@ -105,7 +105,7 @@ func openWindowsPath(path string, access uint32, creation uint32, flags uint32) 
 	info := windows.ByHandleFileInformation{}
 	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
 		_ = windows.CloseHandle(handle)
-		return windows.InvalidHandle, false, err
+		return windows.InvalidHandle, err
 	}
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		_ = windows.CloseHandle(handle)
