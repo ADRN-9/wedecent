@@ -108,12 +108,6 @@ func (s *Server) handlePair(conn *tls.Conn, first protocol.Frame, transport stri
 		_ = sendError(conn, "bad_request", "invalid pair request")
 		return
 	}
-	ok, err := trust.CheckPairingSecret(s.StateDir, req.PairingSecret)
-	if err != nil || !ok {
-		s.recordAudit(audit.Event{Type: "pairing.request", Outcome: "denied", PeerID: req.ClientID, Transport: transport, Reason: "invalid_pairing_secret"})
-		_ = sendError(conn, "pairing_denied", "invalid pairing secret")
-		return
-	}
 	fp, err := identity.FingerprintPublicKey(peer.PublicKey)
 	if err != nil {
 		s.recordAudit(audit.Event{Type: "pairing.request", Outcome: "denied", PeerID: req.ClientID, Transport: transport, Reason: "invalid_client_key"})
@@ -130,10 +124,16 @@ func (s *Server) handlePair(conn *tls.Conn, first protocol.Frame, transport stri
 	if name == "" {
 		name = peer.Subject.CommonName
 	}
-	// Consume the high-entropy secret before persisting trust so it cannot be reused.
-	if err := invalidatePairingSecret(s.StateDir); err != nil {
+	// Atomically verify and consume the secret before persisting trust.
+	consumed, err := trust.ConsumePairingSecret(s.StateDir, req.PairingSecret)
+	if err != nil {
 		s.recordAudit(audit.Event{Type: "pairing.request", Outcome: "failed", PeerID: clientID, Transport: transport, Reason: "pairing_secret_consume_failed"})
 		_ = sendError(conn, "server_error", "could not consume pairing secret")
+		return
+	}
+	if !consumed {
+		s.recordAudit(audit.Event{Type: "pairing.request", Outcome: "denied", PeerID: clientID, Transport: transport, Reason: "invalid_pairing_secret"})
+		_ = sendError(conn, "pairing_denied", "invalid pairing secret")
 		return
 	}
 	if err := s.Trust.Put(trust.Peer{ID: clientID, Name: name, Fingerprint: fp}); err != nil {
