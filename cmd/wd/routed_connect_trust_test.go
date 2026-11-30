@@ -9,7 +9,7 @@ import (
 )
 
 func TestOpenRoutedSourceRouterTrustDoesNotUseTerminalTrust(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	routerID := "wd_bbbbbbbbbbbbbbbb"
 
 	terminalTrust, err := trust.Open(filepath.Join(stateDir, "trusted-devices.json"))
@@ -26,7 +26,7 @@ func TestOpenRoutedSourceRouterTrustDoesNotUseTerminalTrust(t *testing.T) {
 }
 
 func TestOpenRoutedSourceRouterTrustAcceptsDedicatedTrust(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	routerID := "wd_bbbbbbbbbbbbbbbb"
 
 	routeTrust, err := meshnet.OpenRouteSourceRoutersTrust(stateDir)
