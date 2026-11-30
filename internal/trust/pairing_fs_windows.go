@@ -11,39 +11,16 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-type windowsTokenOwner struct {
-	Owner *windows.SID
-}
-
-func currentWindowsSIDs() (*windows.SID, *windows.SID, error) {
-	token := windows.GetCurrentProcessToken()
-	user, err := token.GetTokenUser()
+func currentWindowsUserSID() (*windows.SID, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		return nil, nil, fmt.Errorf("read process token user: %w", err)
+		return nil, fmt.Errorf("read process token user: %w", err)
 	}
-	buffer := make([]byte, 1024)
-	var returned uint32
-	if err := windows.GetTokenInformation(token, windows.TokenOwner, &buffer[0], uint32(len(buffer)), &returned); err != nil {
-		return nil, nil, fmt.Errorf("read process token owner: %w", err)
-	}
-	if returned < uint32(unsafe.Sizeof(windowsTokenOwner{})) {
-		return nil, nil, fmt.Errorf("process token owner information is truncated")
-	}
-	owner := (*windowsTokenOwner)(unsafe.Pointer(&buffer[0])).Owner
-	if owner == nil {
-		return nil, nil, fmt.Errorf("process token owner SID is missing")
-	}
-	ownerSID, err := windows.StringToSid(owner.String())
-	runtime.KeepAlive(buffer)
-	if err != nil {
-		return nil, nil, fmt.Errorf("copy process token owner SID: %w", err)
-	}
-	return user.User.Sid, ownerSID, nil
+	return user.User.Sid, nil
 }
 
 func windowsStateOwnerAllowed(owner, userSID *windows.SID) bool {
@@ -77,7 +54,7 @@ func verifyWindowsACL(handle windows.Handle) error {
 	if err != nil {
 		return fmt.Errorf("read state owner: %w", err)
 	}
-	userSID, _, err := currentWindowsSIDs()
+	userSID, err := currentWindowsUserSID()
 	if err != nil {
 		return err
 	}
