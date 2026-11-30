@@ -92,82 +92,133 @@ func RunContext(ctx context.Context) error {
 		return fmt.Errorf("encode broker pipe path: %w", err)
 	}
 
-	for {
-		if ctx.Err() != nil {
-			return nil
-		}
-		handle, _, callErr := procCreateNamedPipe.Call(
-			uintptr(unsafe.Pointer(name)),
-			pipeAccessDuplex|fileFlagFirstPipe,
-			pipeTypeByte|pipeReadModeByte|pipeNowait|pipeRejectRemoteClients,
-			1,
-			MaxResponseBytes,
-			MaxRequestBytes,
-			0,
-			uintptr(unsafe.Pointer(security)),
-		)
-		if handle == uintptr(windows.InvalidHandle) {
-			return fmt.Errorf("create SCM broker pipe: %w", callErr)
-		}
+	handle, _, callErr := procCreateNamedPipe.Call(
+		uintptr(unsafe.Pointer(name)),
+		pipeAccessDuplex|fileFlagFirstPipe,
+		pipeTypeByte|pipeReadModeByte|pipeNowait|pipeRejectRemoteClients,
+		1,
+		MaxResponseBytes,
+		MaxRequestBytes,
+		0,
+		uintptr(unsafe.Pointer(security)),
+	)
+	if handle == uintptr(windows.InvalidHandle) || handle == 0 {
+		return fmt.Errorf("create SCM broker pipe: %w", callErr)
+	}
 
-		pipe := windows.Handle(handle)
-		err := connectPipe(ctx, pipe)
-		if err == nil && ctx.Err() == nil {
-			err = servePipe(pipe)
-		}
-		_ = windows.CloseHandle(pipe)
-		if ctx.Err() != nil {
-			return nil
-		}
-		if err != nil {
+	pipe := windows.Handle(handle)
+	defer windows.CloseHandle(pipe)
+	return runPipeSessions(ctx, pipe)
+}
+
+// Retain the first pipe instance across sessions, with at most one client
+// being processed. Never release the namespace between ordinary rejections.
+func runPipeSessions(ctx context.Context, pipe windows.Handle) error {
+	for ctx.Err() == nil {
+		if err := connectPipe(ctx, pipe); err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			return err
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if err := servePipe(pipe); err != nil {
+			return err
+		}
+		if err := waitPipeRetry(ctx); err != nil {
+			return nil
+		}
+	}
+	return nil
+}
+
+const pipeRetryDelay = 100 * time.Millisecond
+
+func waitPipeRetry(ctx context.Context) error {
+	timer := time.NewTimer(pipeRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
 	}
 }
 
 func connectPipe(ctx context.Context, pipe windows.Handle) error {
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
+	return pollPipeConnection(ctx, func() (bool, error) {
+		result, _, callErr := procConnectNamedPipe.Call(uintptr(pipe), 0)
+		return result != 0, callErr
+	}, func() error {
+		return disconnectPipe(pipe)
+	})
+}
+
+func pollPipeConnection(ctx context.Context, connect func() (bool, error), disconnect func() error) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		connected, _, callErr := procConnectNamedPipe.Call(uintptr(pipe), 0)
-		if connected != 0 || errors.Is(callErr, windows.ERROR_PIPE_CONNECTED) {
-			return nil
-		}
-		if !errors.Is(callErr, syscall.Errno(535)) { // ERROR_PIPE_LISTENING
-			return fmt.Errorf("connect broker pipe: %w", callErr)
-		}
-		select {
-		case <-ctx.Done():
+		ready, err := connect()
+		switch {
+		case ready:
+			// In PIPE_NOWAIT, success can mean listening has begun, not
+			// that a client is connected. Require ERROR_PIPE_CONNECTED.
+		case errors.Is(err, windows.ERROR_PIPE_CONNECTED):
 			return ctx.Err()
-		case <-ticker.C:
+		case errors.Is(err, syscall.Errno(536)): // ERROR_PIPE_LISTENING
+		case errors.Is(err, windows.ERROR_NO_DATA), errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED):
+			if err := disconnect(); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("connect broker pipe: %w", err)
+		}
+		if err := waitPipeRetry(ctx); err != nil {
+			return err
 		}
 	}
 }
 
-func servePipe(pipe windows.Handle) error {
-
-	var pid uint32
-	ok, _, callErr := procGetNamedPipeClientProcessID.Call(
-		uintptr(pipe),
-		uintptr(unsafe.Pointer(&pid)),
-	)
-	if ok == 0 || pid == 0 {
-		_, _, _ = procDisconnectNamedPipe.Call(uintptr(pipe))
-		return fmt.Errorf("get pipe client process ID: %w", callErr)
-	}
-
-	authorized, err := authenticateClient(pipe, pid)
-	if err != nil || !authorized {
-		_, _, _ = procDisconnectNamedPipe.Call(uintptr(pipe))
-		// Fail closed without letting an unauthorized connection stop the service.
+func disconnectPipe(pipe windows.Handle) error {
+	result, _, err := procDisconnectNamedPipe.Call(uintptr(pipe))
+	if result != 0 || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
 		return nil
 	}
+	return fmt.Errorf("disconnect broker pipe: %w", err)
+}
 
-	_, _, _ = procDisconnectNamedPipe.Call(uintptr(pipe))
-	// No IPC operation is dispatched in this foundation.
+func servePipe(pipe windows.Handle) error {
+	return servePipeSession(func() (uint32, error) {
+		var pid uint32
+		ok, _, err := procGetNamedPipeClientProcessID.Call(
+			uintptr(pipe), uintptr(unsafe.Pointer(&pid)),
+		)
+		if ok == 0 || pid == 0 {
+			return 0, fmt.Errorf("get pipe client process ID: %w", err)
+		}
+		return pid, nil
+	}, func(pid uint32) (bool, error) {
+		return authenticateClient(pipe, pid)
+	}, func() error {
+		return disconnectPipe(pipe)
+	})
+}
+
+// PID lookup and authentication failures are scoped to the client. Failure
+// to reset the server instance is fatal; impersonation cleanup retains its
+// process-exit containment. No IPC operation is dispatched on any outcome.
+func servePipeSession(clientPID func() (uint32, error), authenticate func(uint32) (bool, error), disconnect func() error) (err error) {
+	defer func() {
+		err = disconnect()
+	}()
+	pid, err := clientPID()
+	if err != nil || pid == 0 {
+		return nil
+	}
+	_, _ = authenticate(pid)
 	return nil
 }
 
