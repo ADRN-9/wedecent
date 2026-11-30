@@ -1999,11 +1999,12 @@ public static class WeDecentIdentityProcess
         if (!OpenProcessToken(GetCurrentProcess(), 0x8, out handle))
         {
             int error = Marshal.GetLastWin32Error();
-            return "unavailable (OpenProcessToken error " + error + ")";
+            return "unavailable (OpenProcessToken error " + error + "); token-close=not-opened";
         }
+        var values = new System.Collections.Generic.List<string>();
+        Exception inventoryFailure = null;
         try
         {
-            var values = new System.Collections.Generic.List<string>();
             foreach (string name in ProbePrivileges)
             {
                 LUID luid;
@@ -2014,14 +2015,16 @@ public static class WeDecentIdentityProcess
                 bool present = ReadPrivilege(handle, luid, out attributes);
                 values.Add(name + "=" + ClassifyPrivilege(present, attributes));
             }
-            return string.Join(", ", values.ToArray());
         }
-        finally
-        {
-            bool closed = CloseHandle(handle);
-            int error = Marshal.GetLastWin32Error();
-            if (!closed) Console.WriteLine("Privilege inventory token close failed: " + error);
-        }
+        catch (Exception ex) { inventoryFailure = ex; }
+        bool closed = CloseHandle(handle);
+        int closeError = Marshal.GetLastWin32Error();
+        values.Add(closed ? "token-close=confirmed" : "token-close=FAILED:" + closeError);
+        if (inventoryFailure != null)
+            throw new AggregateException("Privilege inventory failed; token close result: " + values[values.Count - 1], inventoryFailure);
+        if (!closed)
+            throw new Win32Exception(closeError, "Privilege inventory token close failed; handle disposition is uncertain.");
+        return string.Join(", ", values.ToArray());
     }
 
     private sealed class IsolationProcessCreationException : Win32Exception
@@ -2100,6 +2103,8 @@ public static class WeDecentIdentityProcess
         private IntPtr token;
         private bool closeDispositionUncertain;
         private bool ownsScope;
+        private enum DisposalState { Active, Disposing, Disposed, Uncertain }
+        private DisposalState disposalState = DisposalState.Active;
         private readonly System.Collections.Generic.List<TOKEN_PRIVILEGES> restore = new System.Collections.Generic.List<TOKEN_PRIVILEGES>();
         private readonly RestoreOne restoreOne;
         private readonly CloseOne closeOne;
@@ -2135,6 +2140,12 @@ public static class WeDecentIdentityProcess
         }
 
         private ProbePrivilegeScope(LifetimeOwner lifetime, IntPtr ownedToken, RestoreOne restoreOperation, CloseOne closeOperation)
+            : this(lifetime, ownedToken, restoreOperation, closeOperation, () => { })
+        {
+        }
+
+        private ProbePrivilegeScope(LifetimeOwner lifetime, IntPtr ownedToken, RestoreOne restoreOperation,
+            CloseOne closeOperation, Action initialize)
         {
             owner = lifetime;
             creatingThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
@@ -2144,6 +2155,14 @@ public static class WeDecentIdentityProcess
             restoreOne = restoreOperation;
             closeOne = closeOperation;
             restore.Add(new TOKEN_PRIVILEGES());
+            try { initialize(); }
+            catch (Exception initializationFailure)
+            {
+                Exception preserved = PreserveInitializationFailure(initializationFailure, Dispose);
+                if (preserved != initializationFailure) throw preserved;
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(initializationFailure).Throw();
+                throw;
+            }
         }
 
         private int RestoreNativePrivilege(TOKEN_PRIVILEGES original)
@@ -2227,19 +2246,22 @@ public static class WeDecentIdentityProcess
 
         public void Dispose()
         {
-            if (!ownsScope) return;
+            if (disposalState != DisposalState.Active)
+                throw new InvalidOperationException("Privilege scope disposal is irreversible; state=" + disposalState + ".");
             if (System.Threading.Thread.CurrentThread.ManagedThreadId != creatingThreadId)
             {
+                disposalState = DisposalState.Uncertain;
                 owner.PoisonToken(token);
                 throw new InvalidOperationException("Privilege scope must be restored on its creating thread; owner lifetime poisoned.");
             }
+            disposalState = DisposalState.Disposing;
             if (token == IntPtr.Zero)
             {
                 owner.ExitScope();
                 ownsScope = false;
+                disposalState = DisposalState.Disposed;
                 return;
             }
-            if (closeDispositionUncertain) throw new InvalidOperationException("Privilege token close disposition is uncertain; owner lifetime remains poisoned.");
             bool closeAttempted, closed;
             var failures = RestorePrivilegeState(owner, token, restore, restoreOne, closeOne,
                 out closeAttempted, out closed);
@@ -2248,9 +2270,15 @@ public static class WeDecentIdentityProcess
                 token = IntPtr.Zero;
                 owner.ExitScope();
                 ownsScope = false;
+                disposalState = DisposalState.Disposed;
             }
-            if (closeAttempted && !closed) closeDispositionUncertain = true;
-            if (failures.Count != 0) throw new AggregateException("Isolation probe privilege restoration uncertain; owner lifetime poisoned.", failures);
+            else
+            {
+                if (closeAttempted) closeDispositionUncertain = true;
+                disposalState = DisposalState.Uncertain;
+            }
+            if (failures.Count != 0)
+                throw new AggregateException("Isolation probe privilege restoration uncertain; owner lifetime poisoned.", failures);
             Console.WriteLine("Isolation probe privilege restoration confirmed.");
         }
 
@@ -2273,12 +2301,32 @@ public static class WeDecentIdentityProcess
                 string.IsNullOrEmpty(primary.StackTrace))
                 throw new InvalidOperationException("Creation and restoration failures or original stack were not preserved.");
 
+            var initializationOwner = new LifetimeOwner();
+            var initializationFailure = new InvalidOperationException("synthetic constructor initialization failure");
+            Exception constructorFailure = null;
+            try
+            {
+                new ProbePrivilegeScope(initializationOwner, new IntPtr(500),
+                    entry => 5, handle => 0, () => { throw initializationFailure; });
+            }
+            catch (Exception ex) { constructorFailure = ex; }
+            var constructorAggregate = constructorFailure as AggregateException;
+            if (constructorAggregate == null || constructorAggregate.InnerExceptions.Count != 2 ||
+                constructorAggregate.InnerExceptions[0] != initializationFailure ||
+                initializationFailure.StackTrace == null || !initializationOwner.Poisoned ||
+                !initializationOwner.ScopeActive || !initializationOwner.UncertainTokens.Contains(new IntPtr(500)))
+                throw new InvalidOperationException("Constructor initialization and restoration failures or original stack were not preserved.");
+
             var failedOwner = new LifetimeOwner();
             var failedScope = new ProbePrivilegeScope(failedOwner, new IntPtr(501), entry => 5, handle => 0);
             bool failed = false;
             try { failedScope.Dispose(); } catch (AggregateException) { failed = true; }
             if (!failed || !failedOwner.Poisoned || !failedOwner.ScopeActive)
                 throw new InvalidOperationException("Actual scope restoration failure did not poison and retain ownership.");
+            bool retryRejected = false;
+            try { failedScope.Dispose(); } catch (InvalidOperationException) { retryRejected = true; }
+            if (!retryRejected || !failedOwner.UncertainTokens.Contains(new IntPtr(501)))
+                throw new InvalidOperationException("Restoration failure permitted disposal retry or lost token ownership.");
             bool rejected = false;
             try { failedOwner.RequireAdmission(); } catch (InvalidOperationException) { rejected = true; }
             if (!rejected) throw new InvalidOperationException("Admission succeeded after actual scope restoration failure.");
@@ -2293,6 +2341,10 @@ public static class WeDecentIdentityProcess
             try { closeScope.Dispose(); } catch (AggregateException) { failed = true; }
             if (!failed || !closeOwner.Poisoned || !closeOwner.ScopeActive)
                 throw new InvalidOperationException("Actual token-close failure did not poison and retain ownership.");
+            retryRejected = false;
+            try { closeScope.Dispose(); } catch (InvalidOperationException) { retryRejected = true; }
+            if (!retryRejected || !closeOwner.UncertainTokens.Contains(new IntPtr(502)))
+                throw new InvalidOperationException("Token-close failure permitted retry or lost uncertain handle ownership.");
 
             var wrongThreadOwner = new LifetimeOwner();
             var wrongThreadScope = new ProbePrivilegeScope(wrongThreadOwner, new IntPtr(504), entry => 0, handle => 0);
@@ -2306,6 +2358,10 @@ public static class WeDecentIdentityProcess
             thread.Join();
             if (wrongThreadFailure == null || !wrongThreadOwner.Poisoned || !wrongThreadOwner.ScopeActive)
                 throw new InvalidOperationException("Wrong-thread disposal did not poison and retain the scope owner.");
+            retryRejected = false;
+            try { wrongThreadScope.Dispose(); } catch (InvalidOperationException) { retryRejected = true; }
+            if (!retryRejected || !wrongThreadOwner.UncertainTokens.Contains(new IntPtr(504)))
+                throw new InvalidOperationException("Wrong-thread disposal permitted retry or lost token ownership.");
 
             var overlapOwner = new LifetimeOwner();
             var outer = new ProbePrivilegeScope(overlapOwner, new IntPtr(505), entry => 0, handle => 0);
@@ -2340,6 +2396,30 @@ public static class WeDecentIdentityProcess
             }
             catch (AggregateException) { }
             if (waited) throw new InvalidOperationException("Child wait ran after uncertain scope restoration.");
+
+            // Emergency termination/wait of an already-owned child is permitted;
+            // it never releases the poisoned privilege scope or token ownership.
+            var unwindOwner = new LifetimeOwner();
+            var unwindScope = new ProbePrivilegeScope(unwindOwner, new IntPtr(512), entry => 5, handle => 0);
+            try { unwindScope.Dispose(); } catch (AggregateException) { }
+            var ownedHandles = new PROCESS_INFORMATION { hProcess = new IntPtr(601), hThread = new IntPtr(602) };
+            var ownedChild = new OwnedChild(ownedHandles);
+            int unwindWaits = 0, unwindTerminations = 0, unwindCloses = 0;
+            Exception unwindFailure = null;
+            CleanupChild(unwindOwner, ownedChild, (handle, milliseconds) =>
+            {
+                unwindWaits++;
+                return milliseconds == 0 ? 258u : 0u;
+            }, handle => { unwindTerminations++; return 0; },
+            handle => { unwindCloses++; }, ref unwindFailure);
+            if (unwindFailure != null || unwindWaits != 2 || unwindTerminations != 1 || unwindCloses != 2 ||
+                !ownedChild.TerminationConfirmed || ownedChild.Handles.hProcess != IntPtr.Zero ||
+                ownedChild.Handles.hThread != IntPtr.Zero || !unwindOwner.Poisoned ||
+                !unwindOwner.ScopeActive || !unwindOwner.UncertainTokens.Contains(new IntPtr(512)))
+                throw new InvalidOperationException("Emergency owned-child cleanup released or obscured poisoned scope ownership.");
+            rejected = false;
+            try { unwindOwner.RequireAdmission(); } catch (InvalidOperationException) { rejected = true; }
+            if (!rejected) throw new InvalidOperationException("Emergency child cleanup rehabilitated poisoned owner.");
             Console.WriteLine("TestPrivilegeRestoration deterministic-failure-injection PASS (synthetic)");
         }
     }
@@ -2944,9 +3024,9 @@ public static class WeDecentIdentityProcess
     } catch [System.ComponentModel.Win32Exception] {
         $creationFailure = $_.Exception
         $hasApiErrors = $creationFailure.Data.Contains('WithTokenError') -and $creationFailure.Data.Contains('AsUserError')
-        if ($creationFailure.NativeErrorCode -ne 1314 -and
-            -not ($hasApiErrors -and
-                ([int]$creationFailure.Data['WithTokenError'] -eq 1314 -or [int]$creationFailure.Data['AsUserError'] -eq 1314))) { throw }
+        if (-not $hasApiErrors -or
+            [int]$creationFailure.Data['WithTokenError'] -ne 1314 -or
+            [int]$creationFailure.Data['AsUserError'] -ne 1314) { throw }
         $identityIsolationAvailable = $false
         if ($hasApiErrors) {
             Write-Warning ('Isolation process creation phase: ' + $creationFailure.Data['ApiPhase'])
