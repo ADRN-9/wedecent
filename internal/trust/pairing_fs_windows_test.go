@@ -164,6 +164,9 @@ func TestWindowsStateOwnerAcceptsTokenUserAndDefaultOwner(t *testing.T) {
 	if windowsStateOwnerAllowed(unrelatedSID, userSID, administratorSID) {
 		t.Fatal("unrelated owner SID was accepted")
 	}
+	if !windowsStateOwnerAllowed(administratorSID, userSID, unrelatedSID) {
+		t.Fatal("fixed BUILTIN Administrators ownership was rejected")
+	}
 	if windowsStateOwnerAllowed(nil, userSID, administratorSID) {
 		t.Fatal("missing owner SID was accepted")
 	}
