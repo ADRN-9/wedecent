@@ -106,10 +106,16 @@ function Initialize-WeDecentServiceState {
         foreach ($existing in @($acl.Access)) {
             [void]$acl.RemoveAccessRuleSpecific($existing)
         }
+        $inheritance = [Security.AccessControl.InheritanceFlags]::None
+        if ($target.PSIsContainer) {
+            $inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+        }
         foreach ($sid in @($service, $system, $administrators)) {
             $rule = [Security.AccessControl.FileSystemAccessRule]::new(
                 $sid,
                 [Security.AccessControl.FileSystemRights]::FullControl,
+                $inheritance,
+                [Security.AccessControl.PropagationFlags]::None,
                 [Security.AccessControl.AccessControlType]::Allow
             )
             [void]$acl.AddAccessRule($rule)
