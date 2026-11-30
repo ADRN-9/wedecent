@@ -119,6 +119,11 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 	if err != nil {
 		return windows.InvalidHandle, err
 	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return windows.InvalidHandle, fmt.Errorf("resolve state directory parent: %w", err)
+	}
+	abs = filepath.Join(parent, filepath.Base(abs))
 	volume := filepath.VolumeName(abs)
 	if volume == "" || strings.HasPrefix(volume, `\\`) {
 		return windows.InvalidHandle, fmt.Errorf("unsupported or network state-directory path")
