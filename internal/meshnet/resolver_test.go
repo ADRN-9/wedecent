@@ -1,7 +1,6 @@
 package meshnet
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"context"
 	"errors"
 	"path/filepath"
@@ -10,6 +9,7 @@ import (
 
 	"wedecent.com/wedecent/internal/discovery"
 	"wedecent.com/wedecent/internal/mesh"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
