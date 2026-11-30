@@ -3,11 +3,14 @@
 package scmbroker
 
 import (
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"runtime"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -224,8 +227,11 @@ func TestFileSDDLMaskEquivalence(t *testing.T) {
 					t.Fatalf("wrong file access interpretation: %s %x %v", value, bits, err)
 				}
 			}
-			if _, err := windows.SecurityDescriptorFromString("D:(A;;" + tc.symbol + ";;;BU)"); err != nil {
-				t.Fatalf("native SDDL conversion rejected supported right: %v", err)
+			for _, value := range []string{tc.symbol, fmt.Sprintf("0x%x", tc.bits)} {
+				mask := nativeFixtureACEMask(t, "D:(A;;"+value+";;;BU)")
+				if mask != tc.bits || sddlMaskHasWrite(fmt.Sprintf("0X%X", mask)) != tc.write {
+					t.Fatalf("native ACE mask mismatch: %s: %#x, want %#x", value, mask, tc.bits)
+				}
 			}
 		})
 	}
@@ -282,5 +288,129 @@ func TestProtectedObservationRejectsChangedMetadata(t *testing.T) {
 	observation.handle = windows.InvalidHandle
 	if observation.revalidate() == nil {
 		t.Fatal("accepted unavailable object metadata")
+	}
+}
+
+// nativeFixtureACEMask reads one ordinary allow ACE from an OS-parsed descriptor.
+func nativeFixtureACEMask(t *testing.T, input string) uint32 {
+	t.Helper()
+	sd, err := windows.SecurityDescriptorFromString(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.KeepAlive(sd)
+	acl, _, err := sd.DACL()
+	if err != nil || acl == nil {
+		t.Fatalf("fixture DACL unavailable: %v", err)
+	}
+	var info [3]uint32
+	getInfo := advapiPublisherPolicy.NewProc("GetAclInformation")
+	ok, _, callErr := getInfo.Call(uintptr(unsafe.Pointer(acl)), uintptr(unsafe.Pointer(&info[0])), uintptr(unsafe.Sizeof(info)), 2)
+	if ok == 0 || info[0] != 1 || info[1] < 28 || info[1] > 65535 {
+		t.Fatalf("invalid fixture ACL size information: %v %v", info, callErr)
+	}
+	var ace *byte
+	getACE := advapiPublisherPolicy.NewProc("GetAce")
+	ok, _, callErr = getACE.Call(uintptr(unsafe.Pointer(acl)), 0, uintptr(unsafe.Pointer(&ace)))
+	base, address := uintptr(unsafe.Pointer(acl)), uintptr(unsafe.Pointer(ace))
+	if ok == 0 || address < base || address-base < 8 || address-base > uintptr(info[1])-4 {
+		t.Fatalf("invalid fixture ACE pointer: %v", callErr)
+	}
+	remaining := int(info[1]) - int(address-base)
+	header := unsafe.Slice(ace, 4)
+	size := int(binary.LittleEndian.Uint16(header[2:]))
+	if header[0] != 0 || header[1] != 0 || size < 20 || size > remaining || size%4 != 0 {
+		t.Fatal("unexpected fixture ACE structure")
+	}
+	data := unsafe.Slice(ace, size)
+	if data[8] != 1 || data[9] > 15 || 16+4*int(data[9]) != size {
+		t.Fatal("invalid fixture ACE SID")
+	}
+	return binary.LittleEndian.Uint32(data[4:8])
+}
+
+func TestPublisherPolicyNativeRoundTrip(t *testing.T) {
+	sid, err := brokerServiceSID("WeDecentSCMBroker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, directory := range []bool{false, true} {
+		flags := ""
+		if directory {
+			flags = "OICI"
+		}
+		input := "O:BAD:P(A;" + flags + ";GA;;;SY)(A;" + flags + ";GA;;;BA)(A;" + flags + ";GR;;;" + sid + ")"
+		sd, err := windows.SecurityDescriptorFromString(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		serialized := sd.String()
+		if err := validatePublisherPolicySDDL(serialized, directory); err != nil {
+			t.Fatalf("native serialization differs from strict policy: %q: %v", serialized, err)
+		}
+		for _, bad := range []string{strings.Replace(input, ";GR;;;", ";GW;;;", 1), input + "(A;;GR;;;BU)", strings.Replace(input, "O:BA", "O:BU", 1)} {
+			if validatePublisherPolicySDDL(bad, directory) == nil {
+				t.Fatal("accepted unauthorized publisher policy")
+			}
+		}
+	}
+}
+
+func TestProtectedReservedDeviceNames(t *testing.T) {
+	for _, name := range []string{"COMA", "LPTX", "COM10", "LPTdocs"} {
+		if _, err := protectedPathComponents(filepath.Join(`C:\Relocated`, name, "wd-agent.exe")); err != nil {
+			t.Fatalf("rejected ordinary directory %q: %v", name, err)
+		}
+	}
+	for _, name := range []string{"COM1", "LPT9", "COM¹", "LPT²", "COM³.txt", "NUL.txt", "COM1 .txt"} {
+		if _, err := protectedPathComponents(filepath.Join(`C:\Relocated`, name, "wd-agent.exe")); err == nil {
+			t.Fatalf("accepted reserved directory %q", name)
+		}
+	}
+}
+
+func TestProtectedConflictingWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fixture.exe")
+	if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := windows.CreateFile(name, windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(writer)
+	if handle, err := openProtectedObject(path, false); err == nil {
+		windows.CloseHandle(handle)
+		t.Fatal("admitted file with conflicting writer")
+	}
+}
+
+func TestProtectedIntermediateReparsePoint(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.Mkdir(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("directory symlink creation unavailable: %v", err)
+	}
+	handle, err := openProtectedObject(link, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+	if _, err := protectedFileIdentity(handle, true); err == nil {
+		t.Fatal("admitted intermediate directory reparse point")
+	}
+}
+
+func TestProtectedACLMetadataUnavailable(t *testing.T) {
+	if _, err := securityDescriptorStringForHandle(windows.InvalidHandle); err == nil {
+		t.Fatal("accepted unavailable native ACL metadata")
 	}
 }

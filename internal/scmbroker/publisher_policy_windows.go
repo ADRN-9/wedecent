@@ -314,7 +314,7 @@ func validACEFlags(flags string) bool {
 	}
 	seen := make(map[string]bool)
 	for i := 0; i < len(flags); i += 2 {
-		flag := flags[i:i+2]
+		flag := flags[i : i+2]
 		if seen[flag] {
 			return false
 		}

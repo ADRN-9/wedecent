@@ -34,13 +34,24 @@ func protectedPathComponents(path string) ([]string, error) {
 				return nil, errors.New("invalid protected path character")
 			}
 		}
-		stem := strings.ToUpper(strings.SplitN(component, ".", 2)[0])
-		if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" || strings.HasPrefix(stem, "COM") && len(stem) == 4 || strings.HasPrefix(stem, "LPT") && len(stem) == 4 {
+		stem := strings.ToUpper(strings.TrimRight(strings.SplitN(component, ".", 2)[0], " "))
+		if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" || reservedNumberedDevice(stem) {
 			return nil, errors.New("reserved protected path component")
 		}
 		parts = append(parts, filepath.Join(parts[len(parts)-1], component))
 	}
 	return parts, nil
+}
+
+func reservedNumberedDevice(stem string) bool {
+	if !strings.HasPrefix(stem, "COM") && !strings.HasPrefix(stem, "LPT") {
+		return false
+	}
+	switch stem[3:] {
+	case "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³":
+		return true
+	}
+	return false
 }
 
 type protectedIdentity struct {
