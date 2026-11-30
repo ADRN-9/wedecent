@@ -1,6 +1,7 @@
 package meshnet
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"context"
 	"errors"
 	"fmt"
@@ -115,7 +116,7 @@ func TestDestinationIngressRejectsUntrustedRouterBeforeHandoff(t *testing.T) {
 	destinationID := testIdentity(t, "destination")
 
 	emptyTrust, err := trust.Open(
-		filepath.Join(t.TempDir(), "trusted-routers.json"),
+		filepath.Join(testutil.PrivateStateDir(t), "trusted-routers.json"),
 	)
 	if err != nil {
 		t.Fatalf("trust.Open() error: %v", err)
