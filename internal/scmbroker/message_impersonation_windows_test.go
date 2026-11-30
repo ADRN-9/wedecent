@@ -28,47 +28,49 @@ type fixtureReceipt struct {
 	consumed   bool
 }
 
-func readImpersonationFixture(ctx context.Context, pipe windows.Handle, generation uint64) (*fixtureReceipt, error) {
+// A byte stream cannot prove that no further bytes will arrive after this read.
+func readImpersonationFixture(ctx context.Context, pipe windows.Handle, generation uint64) (*fixtureReceipt, int, error) {
 	var data [10]byte
 	used := 0
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, used, err
 		}
 		var n uint32
 		err := windows.ReadFile(pipe, data[used:], &n, nil)
 		if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
-			return nil, errFixtureDisconnected
+			return nil, used, errFixtureDisconnected
 		}
 		if err != nil && !errors.Is(err, windows.ERROR_NO_DATA) {
-			return nil, err
+			return nil, used, err
 		}
 		if err == nil {
 			used += int(n)
 			if used > 9 {
-				return nil, errFixtureTrailing
+				return nil, used, errFixtureTrailing
 			}
 			if used == 9 {
 				if data[0] != 0x57 {
-					return nil, errFixtureMalformed
+					return nil, used, errFixtureMalformed
 				}
 				if binary.LittleEndian.Uint64(data[1:9]) != generation {
-					return nil, errFixtureStale
+					return nil, used, errFixtureStale
 				}
 				if err := ctx.Err(); err != nil {
-					return nil, err
+					return nil, used, err
 				}
-				return &fixtureReceipt{generation: generation}, nil
+				return &fixtureReceipt{generation: generation}, used, nil
 			}
 		}
 		if err := waitPipeRetry(ctx); err != nil {
-			return nil, err
+			return nil, used, err
 		}
 	}
 }
 
 // Consume evidence before invoking native inspection, even on cancellation.
-// This fixture-only receipt is owned by the serial test session.
+// This fixture-only receipt is owned by the serial test session. It does not
+// synchronize concurrent cancellation or establish an atomic native deadline.
 func (r *fixtureReceipt) inspect(ctx context.Context, generation uint64, inspect func() error) error {
 	if r == nil || r.consumed || r.generation != generation {
 		return errFixtureStale
@@ -152,7 +154,7 @@ func TestNativeMessageAssociatedImpersonation(t *testing.T) {
 		{"stale_message", "stale", errFixtureStale},
 		{"next", "valid", nil},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		ok := t.Run(tc.name, func(t *testing.T) {
 			generation := uint64(index + 1)
 			ready, _, callErr := procConnectNamedPipe.Call(uintptr(pipe), 0)
 			if ready == 0 && !errors.Is(callErr, syscall.Errno(536)) {
@@ -218,7 +220,13 @@ func TestNativeMessageAssociatedImpersonation(t *testing.T) {
 					t.Fatalf("previous receipt: %v", err)
 				}
 			}
-			receipt, err := readImpersonationFixture(ctx, pipe, generation)
+			receipt, consumed, err := readImpersonationFixture(ctx, pipe, generation)
+			if tc.mode == "partial" && consumed != len(message) {
+				t.Fatalf("partial input consumed=%d, want %d", consumed, len(message))
+			}
+			if tc.mode == "empty" && consumed != 0 {
+				t.Fatalf("empty session consumed=%d", consumed)
+			}
 			if err == nil {
 				if tc.mode == "cancel-after-read" {
 					cancel()
@@ -247,5 +255,47 @@ func TestNativeMessageAssociatedImpersonation(t *testing.T) {
 				}
 			}
 		})
+		if !ok {
+			t.Fatal("fixture session failed; refusing server-instance reuse")
+		}
+	}
+}
+
+func TestFixtureReceiptRejectsInvalidConsumption(t *testing.T) {
+	ctx := context.Background()
+	calls := 0
+	inspect := func() error {
+		calls++
+		return nil
+	}
+	var absent *fixtureReceipt
+	fresh := &fixtureReceipt{generation: 1}
+	consumed := &fixtureReceipt{generation: 1, consumed: true}
+	for _, tc := range []struct {
+		name       string
+		receipt    *fixtureReceipt
+		generation uint64
+	}{
+		{"nil", absent, 1},
+		{"unconsumed_mismatch", fresh, 2},
+		{"duplicate_same_generation", consumed, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.receipt.inspect(ctx, tc.generation, inspect); !errors.Is(err, errFixtureStale) {
+				t.Fatalf("unexpected rejection: %v", err)
+			}
+			if calls != 0 {
+				t.Fatal("rejection invoked identity inspection")
+			}
+		})
+	}
+	if fresh.consumed {
+		t.Fatal("mismatched receipt was consumed")
+	}
+	if err := fresh.inspect(ctx, 1, inspect); err != nil || calls != 1 {
+		t.Fatalf("positive control: calls=%d error=%v", calls, err)
+	}
+	if err := fresh.inspect(ctx, 1, inspect); !errors.Is(err, errFixtureStale) || calls != 1 {
+		t.Fatalf("duplicate control: calls=%d error=%v", calls, err)
 	}
 }

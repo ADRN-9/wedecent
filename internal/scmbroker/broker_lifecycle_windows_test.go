@@ -272,14 +272,29 @@ func TestNativePipeRejectedClientReconnect(t *testing.T) {
 // Use a sentinel rather than a recycled closed handle: no other goroutine
 // can turn this value into a valid named-pipe handle.
 func TestNativePipePIDQueryInvalidHandle(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		handle windows.Handle
+	}{
+		{"invalid", windows.InvalidHandle},
+		{"zero", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testNativePipePIDQueryInvalidHandle(t, tc.handle)
+		})
+	}
+}
+
+func testNativePipePIDQueryInvalidHandle(t *testing.T, handle windows.Handle) {
+	t.Helper()
 	var pid uint32
-	ok, _, err := procGetNamedPipeClientProcessID.Call(uintptr(windows.InvalidHandle), uintptr(unsafe.Pointer(&pid)))
+	ok, _, err := procGetNamedPipeClientProcessID.Call(uintptr(handle), uintptr(unsafe.Pointer(&pid)))
 	if ok != 0 || !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
 		t.Fatalf("native PID query: ok=%d error=%v", ok, err)
 	}
 	authCalls, resets := 0, 0
 	err = servePipeSession(func() (uint32, error) {
-		ok, _, err := procGetNamedPipeClientProcessID.Call(uintptr(windows.InvalidHandle), uintptr(unsafe.Pointer(&pid)))
+		ok, _, err := procGetNamedPipeClientProcessID.Call(uintptr(handle), uintptr(unsafe.Pointer(&pid)))
 		if ok != 0 || !errors.Is(err, windows.ERROR_INVALID_HANDLE) {
 			t.Fatalf("native PID query: ok=%d error=%v", ok, err)
 		}
