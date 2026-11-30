@@ -39,3 +39,32 @@ func TestPairingRejectsWindowsReparsePointStateDirectory(t *testing.T) {
 		t.Fatal("expected reparse-point state directory rejection")
 	}
 }
+
+func TestPairingRejectsBroadWindowsStateDACL(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h, err := openWindowsPath(dir, windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)")
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		t.Fatal(err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		t.Fatal(err)
+	}
+	err = windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil)
+	_ = windows.CloseHandle(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RotatePairingSecret(dir); err == nil {
+		t.Fatal("expected broad Windows state DACL rejection")
+	}
+}
