@@ -1,12 +1,12 @@
 package main
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"path/filepath"
 	"testing"
 
 	"wedecent.com/wedecent/internal/identity"
 	"wedecent.com/wedecent/internal/routercontrol"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
