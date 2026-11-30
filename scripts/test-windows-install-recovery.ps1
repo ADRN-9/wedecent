@@ -2134,6 +2134,23 @@ public static class WeDecentIdentityProcess
         private delegate int RestoreOne(TOKEN_PRIVILEGES original);
         private delegate int CloseOne(IntPtr handle);
 
+        private static IntPtr RequireAcquiredToken(LifetimeOwner lifetime, bool opened, IntPtr acquiredToken,
+            int nativeError, Action releaseOwnership)
+        {
+            if (opened && acquiredToken != IntPtr.Zero) return acquiredToken;
+            Exception acquisitionFailure = new Win32Exception(nativeError,
+                "OpenProcessToken failed; privilege enablement and process creation are prohibited.");
+            try { releaseOwnership(); }
+            catch (Exception cleanupFailure)
+            {
+                lifetime.PoisonToken(acquiredToken);
+                throw new AggregateException("Token acquisition and scope ownership cleanup both failed.",
+                    acquisitionFailure, cleanupFailure);
+            }
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(acquisitionFailure).Throw();
+            throw acquisitionFailure;
+        }
+
         public ProbePrivilegeScope(LifetimeOwner lifetime)
         {
             owner = lifetime;
@@ -2141,13 +2158,7 @@ public static class WeDecentIdentityProcess
             owner.EnterScope();
             bool opened = OpenProcessToken(GetCurrentProcess(), 0x20 | 0x8, out token);
             int error = Marshal.GetLastWin32Error();
-            if (!opened)
-            {
-                token = IntPtr.Zero;
-                owner.ExitScope();
-                foreach (string name in ProbePrivileges) ReportPrivilege(name, "token-acquisition-failed", error);
-                return;
-            }
+            token = RequireAcquiredToken(owner, opened, token, error, owner.ExitScope);
             restoreOne = RestoreNativePrivilege;
             closeOne = CloseNativeToken;
             try { foreach (string name in ProbePrivileges) Enable(name); }
@@ -2298,6 +2309,37 @@ public static class WeDecentIdentityProcess
 
         public static void TestFailureInjection()
         {
+            var acquisitionOwner = new LifetimeOwner();
+            acquisitionOwner.EnterScope();
+            int releases = 0, processCreations = 0, postCreation = 0;
+            Exception acquisitionFailure = null;
+            try
+            {
+                ExecuteWithTemporaryPrivileges(() =>
+                {
+                    RequireAcquiredToken(acquisitionOwner, false, IntPtr.Zero, 5, () =>
+                    {
+                        releases++;
+                        acquisitionOwner.ExitScope();
+                    });
+                    throw new InvalidOperationException("Unreachable after failed token acquisition.");
+                }, () => processCreations++, () => postCreation++);
+            }
+            catch (Exception ex) { acquisitionFailure = ex; }
+            var nativeAcquisition = acquisitionFailure as Win32Exception;
+            if (nativeAcquisition == null || nativeAcquisition.NativeErrorCode != 5 ||
+                releases != 1 || acquisitionOwner.ScopeActive || acquisitionOwner.Poisoned ||
+                processCreations != 0 || postCreation != 0)
+                throw new InvalidOperationException("Token acquisition failure did not preserve its native error, release scope exactly once, and block process creation.");
+            acquisitionOwner.RequireAdmission();
+            bool doubleReleaseRejected = false;
+            try { acquisitionOwner.ExitScope(); } catch (InvalidOperationException) { doubleReleaseRejected = true; }
+            if (!doubleReleaseRejected)
+                throw new InvalidOperationException("Failed acquisition permitted a second scope release.");
+            acquisitionOwner.EnterScope();
+            acquisitionOwner.ExitScope();
+            Console.WriteLine("TestPrivilegeScope token-acquisition-failure PASS (synthetic)");
+
             var primary = new InvalidOperationException("synthetic process-creation failure");
             var restoration = new InvalidOperationException("synthetic privilege-restoration failure");
             Exception combined = null;
