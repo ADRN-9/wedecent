@@ -1,7 +1,6 @@
 package coreprocess
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"context"
 	"encoding/json"
 	"net"
@@ -13,6 +12,7 @@ import (
 	"wedecent.com/wedecent/internal/coreapi/ipc"
 	v1 "wedecent.com/wedecent/internal/coreapi/v1"
 	"wedecent.com/wedecent/internal/identity"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
