@@ -48,7 +48,9 @@ try {
         'Protect-WeDecentMetadataAcl',
         'Get-WeDecentHardLinkCount',
         'Restore-WeDecentServiceStateAclJournal',
-        'Initialize-WeDecentServiceState'
+        'Initialize-WeDecentServiceState',
+        'Test-ServiceLogonRight',
+        'Set-ServiceLogonRight'
     )
     foreach ($functionName in $functionNames) {
         $functionAst = $installerAst.Find({
@@ -109,10 +111,58 @@ try {
         throw "Service-account pairing/trust lifecycle test failed with exit code $($process.ExitCode)."
     }
     Write-Host "Service-account process-token pairing, trust persistence, and revocation passed for SID $serviceSid."
-    Write-Warning 'This validates the dedicated account process token and installer ACL initializer; it does not yet start the native WeDecentAgent SCM service.'
+
+    # Exercise the real agent binary and SCM service lifecycle under the same account.
+    & $go build -o $agentExe ./cmd/wd-agent
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to build wd-agent for SCM integration.' }
+
+    $hadServiceLogonRight = Test-ServiceLogonRight -Sid $serviceSid
+    if (-not $hadServiceLogonRight) { Set-ServiceLogonRight -Sid $serviceSid -Present $true }
+
+    $installArgs = @(
+        'service', 'install',
+        "--service-name=$serviceName",
+        "--account=.\$name",
+        '--account-password-stdin',
+        "--state=$stateDir",
+        '--listen=127.0.0.1:0',
+        '--web-relay=',
+        '--automatic=false',
+        '--start=false'
+    )
+    $passwordText | & $agentExe @installArgs | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "SCM service installation failed with exit code $LASTEXITCODE." }
+    $serviceInstalled = $true
+
+    & $agentExe service start "--service-name=$serviceName" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "SCM service start failed with exit code $LASTEXITCODE." }
+    $status = & $agentExe service status "--service-name=$serviceName" 2>&1
+    if ($LASTEXITCODE -ne 0 -or ($status -join ' ') -notmatch '\brunning\b') {
+        throw "SCM service did not reach running state: $($status -join ' ')"
+    }
+
+    $serviceLog = Join-Path $stateDir 'service.log'
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while (-not (Test-Path -LiteralPath $serviceLog) -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
+    if (-not (Test-Path -LiteralPath $serviceLog)) {
+        throw 'SCM service did not create its state-directory service log.'
+    }
+    if (-not (Select-String -LiteralPath $serviceLog -Pattern 'service starting' -Quiet)) {
+        throw 'SCM service log did not confirm service startup.'
+    }
+    Write-Host "SCM service $serviceName reached running state and opened the migrated state directory under SID $serviceSid."
 } finally {
     $env:WEDECENT_SERVICE_STATE_DIR = $oldStateDir
-    Remove-Item -LiteralPath $testBinary, $stdout, $stderr -Force -ErrorAction SilentlyContinue
+    if ($serviceInstalled) {
+        & $agentExe service stop "--service-name=$serviceName" 2>$null | Out-Null
+        & $agentExe service uninstall "--service-name=$serviceName" 2>$null | Out-Null
+    }
+    if ($null -ne $hadServiceLogonRight -and -not $hadServiceLogonRight -and $user) {
+        Set-ServiceLogonRight -Sid $user.SID.Value -Present $false
+    }
+    Remove-Item -LiteralPath $testBinary, $agentExe, $stdout, $stderr -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $stateDir, $probeRoot, $probeAlias -Recurse -Force -ErrorAction SilentlyContinue
     if ($user) { Remove-LocalUser -Name $name -ErrorAction SilentlyContinue }
     $passwordText = $null
