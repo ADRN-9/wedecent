@@ -63,6 +63,13 @@ func windowsStateOwnerAllowed(owner, userSID, tokenOwnerSID *windows.SID) bool {
 	return owner.Equals(administrators) || owner.Equals(system)
 }
 
+func windowsStateACLPrincipalAllowed(sid string, userSID *windows.SID) bool {
+	if userSID != nil && sid == userSID.String() {
+		return true
+	}
+	return sid == "SY" || sid == "BA"
+}
+
 func verifyWindowsACL(handle windows.Handle) error {
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
@@ -94,11 +101,6 @@ func verifyWindowsACL(handle windows.Handle) error {
 	}
 	// Ownership is checked separately. A token's default-owner group is
 	// not automatically authorized for full control by this DACL.
-	approved := map[string]bool{
-		userSID.String(): true,
-		"SY":             true,
-		"BA":             true,
-	}
 	aceCount := 0
 	for len(aclText) > 0 {
 		open := strings.IndexByte(aclText, '(')
@@ -115,7 +117,7 @@ func verifyWindowsACL(handle windows.Handle) error {
 		}
 		sid := ace[5]
 		aceCount++
-		if !approved[sid] {
+		if !windowsStateACLPrincipalAllowed(sid, userSID) {
 			return fmt.Errorf("state DACL grants access to unapproved principal SID %q (token user=%q token owner=%q)", sid, userSID.String(), tokenOwnerSID.String())
 		}
 		aclText = aclText[open+2+close:]
