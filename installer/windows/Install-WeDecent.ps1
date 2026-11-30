@@ -195,6 +195,9 @@ function Restore-WeDecentServiceStateAclJournal {
         if ((Get-WeDecentFileIdentity -Path $entry.path) -ne [string]$entry.identity) {
             throw "Service-state recovery target identity changed; refusing path-based rollback: $($entry.path)"
         }
+        if (-not [bool]$entry.isDirectory -and (Get-WeDecentHardLinkCount -Path $entry.path) -ne 1) {
+            throw "Service-state recovery target gained a hard-link alias; refusing rollback: $($entry.path)"
+        }
         $acl = Get-Acl -LiteralPath $entry.path -ErrorAction Stop
         $acl.SetSecurityDescriptorSddlForm([string]$entry.sddl, $sections)
         Set-Acl -LiteralPath $entry.path -AclObject $acl -ErrorAction Stop
@@ -275,7 +278,7 @@ function Initialize-WeDecentServiceState {
     $journal = [pscustomobject]@{
         version = 1
         entries = @($plans | ForEach-Object {
-            [pscustomobject]@{ path = $_.Path; sddl = $_.OriginalSddl; identity = $_.Identity }
+            [pscustomobject]@{ path = $_.Path; sddl = $_.OriginalSddl; identity = $_.Identity; isDirectory = $_.IsDirectory }
         })
     }
     $journal | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journalTemp -Encoding UTF8
