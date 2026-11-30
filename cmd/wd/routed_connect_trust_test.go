@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"wedecent.com/wedecent/internal/meshnet"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
