@@ -1,6 +1,7 @@
 package meshnet
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -18,7 +19,7 @@ import (
 func testIdentity(t *testing.T, name string) *identity.Identity {
 	t.Helper()
 
-	id, err := identity.Ensure(filepath.Join(t.TempDir(), name), name)
+	id, err := identity.Ensure(filepath.Join(testutil.PrivateStateDir(t), name), name)
 	if err != nil {
 		t.Fatalf("identity.Ensure() error: %v", err)
 	}
@@ -81,7 +82,7 @@ func testNeighborStore(
 ) *trust.Store {
 	t.Helper()
 
-	store, err := trust.Open(filepath.Join(t.TempDir(), "router-peers.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "router-peers.json"))
 	if err != nil {
 		t.Fatalf("trust.Open() error: %v", err)
 	}
@@ -351,7 +352,7 @@ func TestAcceptTrustedLinkRejectsPinnedFingerprintMismatch(t *testing.T) {
 	routerID := testIdentity(t, "router")
 	otherID := testIdentity(t, "other")
 
-	store, err := trust.Open(filepath.Join(t.TempDir(), "router-peers.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "router-peers.json"))
 	if err != nil {
 		t.Fatalf("trust.Open() error: %v", err)
 	}
@@ -540,7 +541,7 @@ func TestServerFingerprintRejectionStaysLocal(t *testing.T) {
 	routerID := testIdentity(t, "router")
 	otherID := testIdentity(t, "other")
 
-	store, err := trust.Open(filepath.Join(t.TempDir(), "router-peers.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "router-peers.json"))
 	if err != nil {
 		t.Fatalf("trust.Open() error: %v", err)
 	}
