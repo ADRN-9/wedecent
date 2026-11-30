@@ -2031,7 +2031,7 @@ public static class WeDecentIdentityProcess
     private sealed class ProcessArguments { public STARTUPINFO Startup; public StringBuilder CommandLine; }
     private delegate bool ProcessAttempt(ProcessArguments arguments);
 
-    private static string QuoteWindowsArgument(string value)
+    public static string QuoteWindowsArgument(string value)
     {
         if (value == null) throw new ArgumentNullException("value");
         var output = new StringBuilder("\"");
@@ -2136,7 +2136,22 @@ public static class WeDecentIdentityProcess
         rejected = false;
         try { ValidateIsolationCommandLine(boundary + "a"); } catch (ArgumentOutOfRangeException) { rejected = true; }
         if (!rejected) throw new InvalidOperationException("Terminating-null boundary was not enforced.");
-        Console.WriteLine("TestIsolationArguments fallback and bounded-command regressions PASS (synthetic)");
+        int nativeAttempts = 0;
+        bool acquisitionRejected = false;
+        try
+        {
+            ExecuteWithTemporaryPrivileges(
+                () => { throw new Win32Exception(5, "synthetic OpenProcessToken failure"); },
+                () => InvokeWithFallback("fixture.exe", "--fixture",
+                    args => { nativeAttempts++; return false; },
+                    args => { nativeAttempts++; return false; },
+                    () => 5, out firstError, out fallbackError),
+                () => { });
+        }
+        catch (Win32Exception ex) { acquisitionRejected = ex.NativeErrorCode == 5; }
+        if (!acquisitionRejected || nativeAttempts != 0)
+            throw new InvalidOperationException("Failed privilege-scope acquisition invoked a process-creation delegate.");
+        Console.WriteLine("TestIsolationArguments fallback, acquisition gate and bounded-command regressions PASS (synthetic)");
     }
 
     private sealed class IsolationProcessCreationException : Win32Exception
@@ -3082,13 +3097,22 @@ public static class WeDecentIdentityProcess
             '    exit 43'
             '}'
         ) -join [Environment]::NewLine
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($probe))
+        $probe = @(
+            '$i=[Security.Principal.WindowsIdentity]::GetCurrent();$s=$i.User.Value'
+            '$l=@($i.Groups|%{$_.Value}|?{$_ -like ''S-1-5-5-*''}|select -First 1)'
+            "if ($s -ne '$sidLiteral' -or $l.Count -ne 1) { exit 20 }"
+            "[IO.File]::WriteAllText('$evidenceLiteral', ($s + '|' + $l[0]))"
+            "try { [IO.File]::AppendAllText('$journalLiteral', 'unauthorized mutation'); exit 0 }"
+            'catch [UnauthorizedAccessException] { exit 42 } catch { exit 43 }'
+        ) -join ';'
+        $probeArguments = '-NoProfile -NonInteractive -Command ' +
+            [WeDecentIdentityProcess]::QuoteWindowsArgument($probe)
         $processExitCode = [WeDecentIdentityProcess]::Run(
             $serviceAccountName,
             $env:COMPUTERNAME,
             $servicePasswordPlain,
             $powershellExe,
-            "-NoProfile -NonInteractive -EncodedCommand $encoded",
+            $probeArguments,
             (Join-Path $env:SystemRoot 'System32')
         )
         if ($processExitCode -ne 42) {
