@@ -3107,8 +3107,8 @@ public static class WeDecentIdentityProcess
         $probe = @(
             '$i=[Security.Principal.WindowsIdentity]::GetCurrent();$s=$i.User.Value'
             '$l=@($i.Groups|%{$_.Value}|?{$_ -like ''S-1-5-5-*''}|select -First 1)'
-            "if ($s -ne '$sidLiteral' -or $l.Count -ne 1) { exit 20 }"
-            "[IO.File]::WriteAllText('$evidenceLiteral', ($s + '|' + $l[0]))"
+            "if (`$s -ne '$sidLiteral' -or `$l.Count -ne 1) { exit 20 }"
+            "[IO.File]::WriteAllText('$evidenceLiteral', (`$s + '|' + `$l[0]))"
             "try { [IO.File]::AppendAllText('$journalLiteral', 'unauthorized mutation'); exit 0 }"
             'catch [UnauthorizedAccessException] { exit 42 } catch { exit 43 }'
         ) -join ';'
