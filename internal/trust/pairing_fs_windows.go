@@ -46,18 +46,16 @@ func currentWindowsSIDs() (*windows.SID, *windows.SID, error) {
 	return user.User.Sid, ownerSID, nil
 }
 
-func windowsStateOwnerAllowed(owner, userSID, tokenOwnerSID *windows.SID) bool {
+func windowsStateOwnerAllowed(owner, userSID *windows.SID) bool {
 	if owner == nil {
 		return false
 	}
 	if userSID != nil && owner.Equals(userSID) {
 		return true
 	}
-	if tokenOwnerSID != nil && owner.Equals(tokenOwnerSID) {
-		return true
-	}
-	// Fixed platform principals may own state, but ownership never grants
-	// access: the DACL is independently restricted below.
+	// Only fixed platform principals may own service state. In particular,
+	// never accept the token's default-owner group: Windows grants owners
+	// implicit WRITE_DAC unless an OWNER RIGHTS ACE explicitly constrains it.
 	administrators, _ := windows.StringToSid("S-1-5-32-544")
 	system, _ := windows.StringToSid("S-1-5-18")
 	return owner.Equals(administrators) || owner.Equals(system)
@@ -79,11 +77,11 @@ func verifyWindowsACL(handle windows.Handle) error {
 	if err != nil {
 		return fmt.Errorf("read state owner: %w", err)
 	}
-	userSID, tokenOwnerSID, err := currentWindowsSIDs()
+	userSID, _, err := currentWindowsSIDs()
 	if err != nil {
 		return err
 	}
-	if !windowsStateOwnerAllowed(owner, userSID, tokenOwnerSID) {
+	if !windowsStateOwnerAllowed(owner, userSID) {
 		return fmt.Errorf("state path owner SID %v is not an approved process or platform owner", owner)
 	}
 	dacl, _, err := sd.DACL()
@@ -118,7 +116,7 @@ func verifyWindowsACL(handle windows.Handle) error {
 		sid := ace[5]
 		aceCount++
 		if !windowsStateACLPrincipalAllowed(sid, userSID) {
-			return fmt.Errorf("state DACL grants access to unapproved principal SID %q (token user=%q token owner=%q)", sid, userSID.String(), tokenOwnerSID.String())
+			return fmt.Errorf("state DACL grants access to unapproved principal SID %q (token user=%q)", sid, userSID.String())
 		}
 		aclText = aclText[open+2+close:]
 	}
