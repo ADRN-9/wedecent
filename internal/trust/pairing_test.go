@@ -45,11 +45,6 @@ func TestConsumePairingSecretConcurrentSingleUse(t *testing.T) {
 		t.Fatalf("redemption errors = %d, want 0", got)
 	}
 
-	reopened, err := Open(filepath.Join(dir, "trusted-clients.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = reopened // A fresh process/store instance cannot redeem the removed secret.
 	ok, err := ConsumePairingSecret(dir, secret)
 	if err != nil {
 		t.Fatal(err)
