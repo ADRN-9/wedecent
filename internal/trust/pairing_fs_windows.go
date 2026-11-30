@@ -147,7 +147,7 @@ func verifyWindowsDirectoryACL(handle windows.Handle) error {
 }
 
 func applyPrivateWindowsACL(handle windows.Handle) error {
-	userSID, tokenOwnerSID, err := currentWindowsSIDs()
+	userSID, _, err := currentWindowsSIDs()
 	if err != nil {
 		return err
 	}
