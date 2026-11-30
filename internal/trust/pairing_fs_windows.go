@@ -84,7 +84,7 @@ func verifyWindowsACL(handle windows.Handle) error {
 		return err
 	}
 	if !windowsStateOwnerAllowed(owner, userSID, tokenOwnerSID) {
-		return fmt.Errorf("state path owner SID %v matches neither process token user nor token owner", owner)
+		return fmt.Errorf("state path owner SID %v is not an approved process or platform owner", owner)
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil {
