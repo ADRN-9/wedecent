@@ -10,16 +10,36 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"runtime"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func currentWindowsSID() (*windows.SID, error) {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+type windowsTokenOwner struct {
+	Owner *windows.SID
+}
+
+func currentWindowsSIDs() (*windows.SID, *windows.SID, error) {
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
 	if err != nil {
-		return nil, err
+		return nil, nil, fmt.Errorf("read process token user: %w", err)
 	}
-	return user.User.Sid, nil
+	buffer := make([]byte, 1024)
+	var returned uint32
+	if err := windows.GetTokenInformation(token, windows.TokenOwner, &buffer[0], uint32(len(buffer)), &returned); err != nil {
+		return nil, nil, fmt.Errorf("read process token owner: %w", err)
+	}
+	if returned < uint32(unsafe.Sizeof(windowsTokenOwner{})) {
+		return nil, nil, fmt.Errorf("process token owner information is truncated")
+	}
+	owner := (*windowsTokenOwner)(unsafe.Pointer(&buffer[0])).Owner
+	runtime.KeepAlive(buffer)
+	if owner == nil {
+		return nil, nil, fmt.Errorf("process token owner SID is missing")
+	}
+	return user.User.Sid, owner, nil
 }
 
 func verifyWindowsACL(handle windows.Handle) error {
@@ -31,12 +51,12 @@ func verifyWindowsACL(handle windows.Handle) error {
 	if err != nil {
 		return fmt.Errorf("read state owner: %w", err)
 	}
-	current, err := currentWindowsSID()
+	userSID, tokenOwnerSID, err := currentWindowsSIDs()
 	if err != nil {
 		return err
 	}
-	if owner == nil || !owner.Equals(current) {
-		return fmt.Errorf("state path is not owned by the current Windows user")
+	if owner == nil || (!owner.Equals(userSID) && !owner.Equals(tokenOwnerSID)) {
+		return fmt.Errorf("state path owner SID %v matches neither process token user nor token owner", owner)
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil {
@@ -51,7 +71,12 @@ func verifyWindowsACL(handle windows.Handle) error {
 	if end := strings.Index(aclText, "S:"); end >= 0 {
 		aclText = aclText[:end]
 	}
-	ownerSID := current.String()
+	approved := map[string]bool{
+		userSID.String():       true,
+		tokenOwnerSID.String(): true,
+		"SY":                   true,
+		"BA":                   true,
+	}
 	aceCount := 0
 	for len(aclText) > 0 {
 		open := strings.IndexByte(aclText, '(')
@@ -68,7 +93,7 @@ func verifyWindowsACL(handle windows.Handle) error {
 		}
 		sid := ace[5]
 		aceCount++
-		if sid != ownerSID && sid != "SY" && sid != "BA" {
+		if !approved[sid] {
 			return fmt.Errorf("state DACL grants access to an unapproved principal")
 		}
 		aclText = aclText[open+2+close:]
@@ -98,11 +123,15 @@ func verifyWindowsDirectoryACL(handle windows.Handle) error {
 }
 
 func applyPrivateWindowsACL(handle windows.Handle) error {
-	current, err := currentWindowsSID()
+	userSID, tokenOwnerSID, err := currentWindowsSIDs()
 	if err != nil {
 		return err
 	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + current.String() + ")")
+	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID.String() + ")"
+	if !tokenOwnerSID.Equals(userSID) {
+		sddl += "(A;;FA;;;" + tokenOwnerSID.String() + ")"
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err
 	}
