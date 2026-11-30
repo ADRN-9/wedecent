@@ -1993,6 +1993,52 @@ public static class WeDecentIdentityProcess
         Console.WriteLine("Isolation probe privilege {0}: {1}; native error={2}", name, status, error);
     }
 
+    private static string GetPrivilegeInventory()
+    {
+        IntPtr handle;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x8, out handle))
+        {
+            int error = Marshal.GetLastWin32Error();
+            return "unavailable (OpenProcessToken error " + error + ")";
+        }
+        try
+        {
+            var values = new System.Collections.Generic.List<string>();
+            foreach (string name in ProbePrivileges)
+            {
+                LUID luid;
+                bool found = LookupPrivilegeValue(null, name, out luid);
+                int lookupError = Marshal.GetLastWin32Error();
+                if (!found) { values.Add(name + "=lookup-error:" + lookupError); continue; }
+                uint attributes;
+                bool present = ReadPrivilege(handle, luid, out attributes);
+                values.Add(name + "=" + ClassifyPrivilege(present, attributes));
+            }
+            return string.Join(", ", values.ToArray());
+        }
+        finally
+        {
+            bool closed = CloseHandle(handle);
+            int error = Marshal.GetLastWin32Error();
+            if (!closed) Console.WriteLine("Privilege inventory token close failed: " + error);
+        }
+    }
+
+    private sealed class IsolationProcessCreationException : Win32Exception
+    {
+        public readonly string ApiPhase;
+        public readonly int WithTokenError;
+        public readonly int AsUserError;
+        public IsolationProcessCreationException(string phase, int withTokenError, int asUserError)
+            : base(asUserError, phase + " process creation failed: CreateProcessWithTokenW=" +
+                withTokenError + "; CreateProcessAsUserW=" + asUserError)
+        {
+            ApiPhase = phase;
+            WithTokenError = withTokenError;
+            AsUserError = asUserError;
+        }
+    }
+
     private static string ClassifyPrivilege(bool present, uint attributes)
     {
         if (!present) return "absent";
@@ -2050,7 +2096,10 @@ public static class WeDecentIdentityProcess
         private readonly int creatingThreadId;
         private IntPtr token;
         private bool closeDispositionUncertain;
+        private bool ownsScope;
         private readonly System.Collections.Generic.List<TOKEN_PRIVILEGES> restore = new System.Collections.Generic.List<TOKEN_PRIVILEGES>();
+        private readonly RestoreOne restoreOne;
+        private readonly CloseOne closeOne;
         private delegate int RestoreOne(TOKEN_PRIVILEGES original);
         private delegate int CloseOne(IntPtr handle);
 
@@ -2058,15 +2107,20 @@ public static class WeDecentIdentityProcess
         {
             owner = lifetime;
             creatingThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
-            owner.RequireAdmission();
+            owner.EnterScope();
+            ownsScope = true;
             bool opened = OpenProcessToken(GetCurrentProcess(), 0x20 | 0x8, out token);
             int error = Marshal.GetLastWin32Error();
             if (!opened)
             {
                 token = IntPtr.Zero;
+                owner.ExitScope();
+                ownsScope = false;
                 foreach (string name in ProbePrivileges) ReportPrivilege(name, "token-acquisition-failed", error);
                 return;
             }
+            restoreOne = RestoreNativePrivilege;
+            closeOne = CloseNativeToken;
             try { foreach (string name in ProbePrivileges) Enable(name); }
             catch (Exception initializationFailure)
             {
@@ -2075,6 +2129,37 @@ public static class WeDecentIdentityProcess
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(initializationFailure).Throw();
                 throw;
             }
+        }
+
+        private ProbePrivilegeScope(LifetimeOwner lifetime, IntPtr ownedToken, RestoreOne restoreOperation, CloseOne closeOperation)
+        {
+            owner = lifetime;
+            creatingThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            owner.EnterScope();
+            ownsScope = true;
+            token = ownedToken;
+            restoreOne = restoreOperation;
+            closeOne = closeOperation;
+            restore.Add(new TOKEN_PRIVILEGES());
+        }
+
+        private int RestoreNativePrivilege(TOKEN_PRIVILEGES original)
+        {
+            TOKEN_PRIVILEGES requested = original;
+            requested.Privileges.Attributes &= 2;
+            bool ok = AdjustTokenPrivileges(token, false, ref requested, 0, IntPtr.Zero, IntPtr.Zero);
+            int error = Marshal.GetLastWin32Error();
+            if (!ok) return error == 0 ? -1 : error;
+            if (error != 0) return error;
+            uint actual;
+            if (!ReadPrivilege(token, original.Privileges.Luid, out actual) ||
+                (actual & 2) != (original.Privileges.Attributes & 2)) return -1;
+            return 0;
+        }
+
+        private int CloseNativeToken(IntPtr handle)
+        {
+            return CaptureNativeFailure(() => CloseHandle(handle), () => Marshal.GetLastWin32Error());
         }
 
         private void Enable(string name)
@@ -2109,7 +2194,7 @@ public static class WeDecentIdentityProcess
 
         private static System.Collections.Generic.List<Exception> RestorePrivilegeState(
             LifetimeOwner lifetime, IntPtr handle, System.Collections.Generic.List<TOKEN_PRIVILEGES> entries,
-            RestoreOne restoreOne, CloseOne closeOne, out bool closeAttempted, out bool closed)
+            RestoreOne restoreOperation, CloseOne closeOperation, out bool closeAttempted, out bool closed)
         {
             var failures = new System.Collections.Generic.List<Exception>();
             closeAttempted = false;
@@ -2117,14 +2202,14 @@ public static class WeDecentIdentityProcess
             for (int i = entries.Count - 1; i >= 0; i--)
             {
                 int error;
-                try { error = restoreOne(entries[i]); }
+                try { error = restoreOperation(entries[i]); }
                 catch (Exception ex) { failures.Add(ex); continue; }
                 if (error != 0) failures.Add(new Win32Exception(error < 0 ? 0 : error, "Privilege restoration could not be confirmed."));
             }
             if (failures.Count != 0) { lifetime.PoisonToken(handle); return failures; }
             closeAttempted = true;
             int closeError;
-            try { closeError = closeOne(handle); }
+            try { closeError = closeOperation(handle); }
             catch (Exception ex) { closeError = -1; failures.Add(ex); }
             if (closeError != 0)
             {
@@ -2139,94 +2224,119 @@ public static class WeDecentIdentityProcess
 
         public void Dispose()
         {
-            if (token == IntPtr.Zero) return;
+            if (!ownsScope) return;
             if (System.Threading.Thread.CurrentThread.ManagedThreadId != creatingThreadId)
             {
                 owner.PoisonToken(token);
-                throw new InvalidOperationException("Privilege scope must be restored on its creating thread.");
+                throw new InvalidOperationException("Privilege scope must be restored on its creating thread; owner lifetime poisoned.");
             }
-            if (closeDispositionUncertain) throw new InvalidOperationException("Privilege token close disposition is uncertain; scope cannot be retried.");
+            if (token == IntPtr.Zero)
+            {
+                owner.ExitScope();
+                ownsScope = false;
+                return;
+            }
+            if (closeDispositionUncertain) throw new InvalidOperationException("Privilege token close disposition is uncertain; owner lifetime remains poisoned.");
             bool closeAttempted, closed;
-            var failures = RestorePrivilegeState(owner, token, restore,
-                original =>
-                {
-                    TOKEN_PRIVILEGES requested = original;
-                    requested.Privileges.Attributes &= 2;
-                    bool ok = AdjustTokenPrivileges(token, false, ref requested, 0, IntPtr.Zero, IntPtr.Zero);
-                    int error = Marshal.GetLastWin32Error();
-                    if (!ok) return error == 0 ? -1 : error;
-                    if (error != 0) return error;
-                    uint actual;
-                    if (!ReadPrivilege(token, original.Privileges.Luid, out actual) ||
-                        (actual & 2) != (original.Privileges.Attributes & 2)) return -1;
-                    return 0;
-                },
-                handle =>
-                {
-                    return CaptureNativeFailure(() => CloseHandle(handle), () => Marshal.GetLastWin32Error());
-                }, out closeAttempted, out closed);
-            if (closed) token = IntPtr.Zero;
+            var failures = RestorePrivilegeState(owner, token, restore, restoreOne, closeOne,
+                out closeAttempted, out closed);
+            if (closed)
+            {
+                token = IntPtr.Zero;
+                owner.ExitScope();
+                ownsScope = false;
+            }
             if (closeAttempted && !closed) closeDispositionUncertain = true;
-            if (failures.Count != 0) throw new AggregateException("Isolation probe privilege restoration uncertain.", failures);
+            if (failures.Count != 0) throw new AggregateException("Isolation probe privilege restoration uncertain; owner lifetime poisoned.", failures);
             Console.WriteLine("Isolation probe privilege restoration confirmed.");
         }
 
         public static void TestFailureInjection()
         {
-            var entries = new System.Collections.Generic.List<TOKEN_PRIVILEGES>();
-            entries.Add(new TOKEN_PRIVILEGES());
-            IntPtr syntheticToken = new IntPtr(501);
-            var primary = new InvalidOperationException("synthetic initialization failure");
-            var cleanup = new InvalidOperationException("synthetic restoration failure");
-            Exception combined = PreserveInitializationFailure(primary, () => { throw cleanup; });
+            var primary = new InvalidOperationException("synthetic process-creation failure");
+            var restoration = new InvalidOperationException("synthetic privilege-restoration failure");
+            Exception combined = null;
+            try
+            {
+                ExecuteWithTemporaryPrivileges(
+                    () => new TestDisposable(() => { throw restoration; }),
+                    () => { throw primary; },
+                    () => { throw new InvalidOperationException("Wait must not run after failed cleanup."); });
+            }
+            catch (Exception ex) { combined = ex; }
             var aggregate = combined as AggregateException;
             if (aggregate == null || aggregate.InnerExceptions.Count != 2 ||
-                aggregate.InnerExceptions[0] != primary || aggregate.InnerExceptions[1] != cleanup)
-                throw new InvalidOperationException("Initialization failure was not preserved with restoration failure.");
+                aggregate.InnerExceptions[0] != primary || aggregate.InnerExceptions[1] != restoration ||
+                string.IsNullOrEmpty(primary.StackTrace))
+                throw new InvalidOperationException("Creation and restoration failures or original stack were not preserved.");
 
-            Exception operationFailure = new TimeoutException("synthetic operation failure");
-            Exception cleanupFailure = new InvalidOperationException("synthetic cleanup failure");
-            var both = CombineFailure(operationFailure, cleanupFailure) as AggregateException;
-            if (both == null || both.InnerExceptions[0] != operationFailure || both.InnerExceptions[1] != cleanupFailure)
-                throw new InvalidOperationException("Operation failure was not preserved with cleanup failure.");
-
-            var owner = new LifetimeOwner();
-            bool closeAttempted, closed;
-            var failed = RestorePrivilegeState(owner, syntheticToken, entries, entry => 5,
-                handle => { throw new InvalidOperationException("close must not run before restoration succeeds"); },
-                out closeAttempted, out closed);
-            if (failed.Count != 1 || closeAttempted || closed || !owner.Poisoned)
-                throw new InvalidOperationException("Uncertain restoration did not poison owner.");
+            var failedOwner = new LifetimeOwner();
+            var failedScope = new ProbePrivilegeScope(failedOwner, new IntPtr(501), entry => 5, handle => 0);
+            bool failed = false;
+            try { failedScope.Dispose(); } catch (AggregateException) { failed = true; }
+            if (!failed || !failedOwner.Poisoned || !failedOwner.ScopeActive)
+                throw new InvalidOperationException("Actual scope restoration failure did not poison and retain ownership.");
             bool rejected = false;
-            try { owner.RequireAdmission(); } catch (InvalidOperationException) { rejected = true; }
-            if (!rejected) throw new InvalidOperationException("Poisoned privilege owner admitted new work.");
-
-            var recovered = RestorePrivilegeState(owner, syntheticToken, entries, entry => 0,
-                handle => 0, out closeAttempted, out closed);
-            if (recovered.Count != 0 || !closeAttempted || !closed || owner.Poisoned)
-                throw new InvalidOperationException("Confirmed restoration and cleanup did not permit reuse.");
-            owner.RequireAdmission();
+            try { failedOwner.RequireAdmission(); } catch (InvalidOperationException) { rejected = true; }
+            if (!rejected) throw new InvalidOperationException("Admission succeeded after actual scope restoration failure.");
+            rejected = false;
+            try { new ProbePrivilegeScope(failedOwner, new IntPtr(503), entry => 0, handle => 0); }
+            catch (InvalidOperationException) { rejected = true; }
+            if (!rejected) throw new InvalidOperationException("Poisoned scope owner admitted a subsequent scope.");
 
             var closeOwner = new LifetimeOwner();
-            var closeFailure = RestorePrivilegeState(closeOwner, new IntPtr(502), entries, entry => 0,
-                handle => 5, out closeAttempted, out closed);
-            if (closeFailure.Count != 1 || !closeAttempted || closed || !closeOwner.Poisoned)
-                throw new InvalidOperationException("Native close failure was not retained fail-closed.");
-            rejected = false;
-            try { closeOwner.RequireAdmission(); } catch (InvalidOperationException) { rejected = true; }
-            if (!rejected) throw new InvalidOperationException("Owner admitted after uncertain native close.");
+            var closeScope = new ProbePrivilegeScope(closeOwner, new IntPtr(502), entry => 0, handle => 5);
+            failed = false;
+            try { closeScope.Dispose(); } catch (AggregateException) { failed = true; }
+            if (!failed || !closeOwner.Poisoned || !closeOwner.ScopeActive)
+                throw new InvalidOperationException("Actual token-close failure did not poison and retain ownership.");
 
-            int nativeOrder = 0;
-            int capturedNativeError = CaptureNativeFailure(
-                () => { nativeOrder = 1; return false; },
-                () => { if (nativeOrder != 1) throw new InvalidOperationException("Error capture was not immediate."); nativeOrder = 2; return 5; });
-            if (capturedNativeError != 5 || nativeOrder != 2)
-                throw new InvalidOperationException("Native error capture ordering regression.");
-            bool disposed = false, waited = false;
-            ExecuteWithTemporaryPrivileges(() => new TestDisposable(() => disposed = true),
-                () => { if (disposed) throw new InvalidOperationException("Scope disposed before create."); },
-                () => { if (!disposed) throw new InvalidOperationException("Wait ran before privilege restoration."); waited = true; });
-            if (!waited) throw new InvalidOperationException("Privilege-scope ordering test did not wait.");
+            var wrongThreadOwner = new LifetimeOwner();
+            var wrongThreadScope = new ProbePrivilegeScope(wrongThreadOwner, new IntPtr(504), entry => 0, handle => 0);
+            Exception wrongThreadFailure = null;
+            var thread = new System.Threading.Thread(() =>
+            {
+                try { wrongThreadScope.Dispose(); }
+                catch (Exception ex) { wrongThreadFailure = ex; }
+            });
+            thread.Start();
+            thread.Join();
+            if (wrongThreadFailure == null || !wrongThreadOwner.Poisoned || !wrongThreadOwner.ScopeActive)
+                throw new InvalidOperationException("Wrong-thread disposal did not poison and retain the scope owner.");
+
+            var overlapOwner = new LifetimeOwner();
+            var outer = new ProbePrivilegeScope(overlapOwner, new IntPtr(505), entry => 0, handle => 0);
+            rejected = false;
+            try { new ProbePrivilegeScope(overlapOwner, new IntPtr(506), entry => 0, handle => 0); }
+            catch (InvalidOperationException) { rejected = true; }
+            if (!rejected) throw new InvalidOperationException("Overlapping or reentrant privilege scope was admitted.");
+            outer.Dispose();
+            overlapOwner.RequireAdmission();
+
+            var recoveryOwner = new LifetimeOwner();
+            var recoverableScope = new ProbePrivilegeScope(recoveryOwner, new IntPtr(507), entry => 0, handle => 0);
+            recoverableScope.Dispose();
+            recoveryOwner.RequireAdmission();
+            var reusedScope = new ProbePrivilegeScope(recoveryOwner, new IntPtr(508), entry => 0, handle => 0);
+            reusedScope.Dispose();
+            recoveryOwner.RequireAdmission();
+
+            bool waited = false;
+            ExecuteWithTemporaryPrivileges(
+                () => new ProbePrivilegeScope(new LifetimeOwner(), new IntPtr(509), entry => 0, handle => 0),
+                () => { },
+                () => { waited = true; });
+            if (!waited) throw new InvalidOperationException("Child wait was not gated on confirmed scope restoration.");
+            waited = false;
+            try
+            {
+                ExecuteWithTemporaryPrivileges(
+                    () => new ProbePrivilegeScope(new LifetimeOwner(), new IntPtr(510), entry => 5, handle => 0),
+                    () => { },
+                    () => { waited = true; });
+            }
+            catch (AggregateException) { }
+            if (waited) throw new InvalidOperationException("Child wait ran after uncertain scope restoration.");
             Console.WriteLine("TestPrivilegeRestoration deterministic-failure-injection PASS (synthetic)");
         }
     }
@@ -2237,7 +2347,6 @@ public static class WeDecentIdentityProcess
         public TestDisposable(Action callback) { onDispose = callback; }
         public void Dispose() { onDispose(); }
     }
-
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
@@ -2255,6 +2364,7 @@ public static class WeDecentIdentityProcess
     private sealed class LifetimeOwner
     {
         public bool Poisoned;
+        public bool ScopeActive;
         public readonly System.Collections.Generic.List<OwnedChild> Quarantine =
             new System.Collections.Generic.List<OwnedChild>();
         public readonly System.Collections.Generic.List<IntPtr> UncertainTokens =
@@ -2269,13 +2379,25 @@ public static class WeDecentIdentityProcess
         public void ConfirmTokenCleanup(IntPtr token)
         {
             UncertainTokens.Remove(token);
-            if (UncertainTokens.Count == 0 && Quarantine.Count == 0) Poisoned = false;
+        }
+
+        public void EnterScope()
+        {
+            RequireAdmission();
+            if (ScopeActive) throw new InvalidOperationException("Overlapping or reentrant privilege scopes are prohibited.");
+            ScopeActive = true;
+        }
+
+        public void ExitScope()
+        {
+            if (!ScopeActive) throw new InvalidOperationException("Privilege scope ownership was already released.");
+            ScopeActive = false;
         }
 
         public void RequireAdmission()
         {
             if (Poisoned || Quarantine.Count != 0 || UncertainTokens.Count != 0)
-                throw new InvalidOperationException("Test process cleanup uncertain; owner cannot be reused.");
+                throw new InvalidOperationException("Test process cleanup uncertain; owner lifetime is permanently poisoned.");
         }
     }
 
@@ -2339,7 +2461,22 @@ public static class WeDecentIdentityProcess
 
     private static void ExecuteWithTemporaryPrivileges(Func<IDisposable> scopeFactory, Action create, Action afterCreate)
     {
-        using (scopeFactory()) create();
+        IDisposable scope = scopeFactory();
+        Exception primary = null;
+        Exception cleanup = null;
+        try { create(); }
+        catch (Exception ex) { primary = ex; }
+        try { scope.Dispose(); }
+        catch (Exception ex) { cleanup = ex; }
+
+        if (primary != null && cleanup != null)
+            throw new AggregateException("Process creation and privilege restoration both failed.", primary, cleanup);
+        if (primary != null)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primary).Throw();
+            throw primary;
+        }
+        if (cleanup != null) throw cleanup;
         afterCreate();
     }
 
@@ -2640,7 +2777,7 @@ public static class WeDecentIdentityProcess
                         0x08000000, IntPtr.Zero, workingDirectory, ref startup, out target))
                     {
                         int userError = Marshal.GetLastWin32Error();
-                        throw new Win32Exception(userError, "First-session process creation failed; token error " + tokenError + "; user error " + userError + ".");
+                        throw new IsolationProcessCreationException("first-session", tokenError, userError);
                     }
                 }
             });
@@ -2661,7 +2798,7 @@ public static class WeDecentIdentityProcess
                         0x08000000, IntPtr.Zero, workingDirectory, ref startup, out probe))
                     {
                         int userError = Marshal.GetLastWin32Error();
-                        throw new Win32Exception(userError, "Second-session validator creation failed; token error " + tokenError + "; user error " + userError + ".");
+                        throw new IsolationProcessCreationException("second-session-validator", tokenError, userError);
                     }
                 }
             });
@@ -2803,10 +2940,21 @@ public static class WeDecentIdentityProcess
             throw 'Separate authenticated processes reused the same Windows logon session; cross-session isolation was not demonstrated.'
         }
     } catch [System.ComponentModel.Win32Exception] {
-        if ($_.Exception.NativeErrorCode -ne 1314) { throw }
+        $creationFailure = $_.Exception
+        if ($creationFailure.NativeErrorCode -ne 1314 -and
+            -not ($creationFailure -is [IsolationProcessCreationException] -and
+                ($creationFailure.WithTokenError -eq 1314 -or $creationFailure.AsUserError -eq 1314))) { throw }
         $identityIsolationAvailable = $false
-        Write-Warning ('Isolation process creation native error: ' + $_.Exception.NativeErrorCode)
-        Write-Warning 'Cross-user/session process isolation probe skipped: hosted Windows runner lacks the process-token privileges required to create a child under the authenticated service identity. Run this test on the persistent privileged Windows VM.'
+        if ($creationFailure -is [IsolationProcessCreationException]) {
+            Write-Warning ('Isolation process creation phase: ' + $creationFailure.ApiPhase)
+            Write-Warning ('CreateProcessWithTokenW native error: ' + $creationFailure.WithTokenError)
+            Write-Warning ('CreateProcessAsUserW native error: ' + $creationFailure.AsUserError)
+        } else {
+            Write-Warning ('Process creation native error: ' + $creationFailure.NativeErrorCode + '; API-specific error pair unavailable.')
+        }
+        Write-Warning ('Privilege inventory: ' + [WeDecentIdentityProcess]::GetPrivilegeInventory())
+        Write-Warning 'Skip classification: HOSTED_RUNNER_MISSING_PROCESS_TOKEN_PRIVILEGES (1314).'
+        Write-Warning 'Cross-user/session process isolation probe skipped: privileged Windows VM acceptance is required; no privilege expansion or runner elevation was attempted.'
     }
     $journalAfterIsolation = Get-Content -LiteralPath $writerJournalPath -Raw | ConvertFrom-Json
     if ($journalAfterIsolation.transaction_id -ne $writerTransactionId -or $journalAfterIsolation.phase -ne 'prepared') {
