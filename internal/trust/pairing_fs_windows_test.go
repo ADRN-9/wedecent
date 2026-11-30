@@ -141,3 +141,30 @@ func TestPairingRejectsWindowsSecretAndLockHardLinks(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowsStateOwnerAcceptsTokenUserAndDefaultOwner(t *testing.T) {
+	userSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	administratorSID, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelatedSID, err := windows.StringToSid("S-1-5-21-2000-2000-2000-2000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !windowsStateOwnerAllowed(userSID, userSID, administratorSID) {
+		t.Fatal("process token user ownership was rejected")
+	}
+	if !windowsStateOwnerAllowed(administratorSID, userSID, administratorSID) {
+		t.Fatal("elevated token default-owner ownership was rejected")
+	}
+	if windowsStateOwnerAllowed(unrelatedSID, userSID, administratorSID) {
+		t.Fatal("unrelated owner SID was accepted")
+	}
+	if windowsStateOwnerAllowed(nil, userSID, administratorSID) {
+		t.Fatal("missing owner SID was accepted")
+	}
+}
