@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -179,13 +178,5 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 }
 
 func unlinkStateEntry(dirfd int, name string) error {
-	path, err := unix.BytePtrFromString(name)
-	if err != nil {
-		return err
-	}
-	_, _, errno := unix.Syscall(unix.SYS_UNLINKAT, uintptr(dirfd), uintptr(unsafe.Pointer(path)), 0)
-	if errno != 0 {
-		return errno
-	}
-	return nil
+	return unix.Unlinkat(dirfd, name, 0)
 }
