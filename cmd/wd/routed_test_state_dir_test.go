@@ -2,7 +2,6 @@ package main
 
 import (
 	"testing"
-
 	"wedecent.com/wedecent/internal/testutil"
 )
 
