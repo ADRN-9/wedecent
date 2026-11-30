@@ -163,7 +163,7 @@ func lockWindowsFile(path string) (func(), error) {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 {
 		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("state lock is not a regular file")
 	}
@@ -284,7 +284,7 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 		_ = windows.CloseHandle(h)
 		return false, err
 	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 {
 		_ = windows.CloseHandle(h)
 		return false, fmt.Errorf("pairing secret state is not a regular file")
 	}
