@@ -163,34 +163,48 @@ try {
     Write-Host "SCM service $serviceName reached running state and opened the migrated state directory under SID $serviceSid."
 } finally {
     $env:WEDECENT_SERVICE_STATE_DIR = $oldStateDir
-    try {
-        if ($serviceInstalled) {
+    $serviceCleanupSucceeded = $true
+    if ($serviceInstalled) {
+        try {
             & $agentExe service stop "--service-name=$serviceName" 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Warning "SCM service stop returned exit code $LASTEXITCODE." }
+        } catch {
+            Write-Warning "SCM service stop failed: $($_.Exception.Message)"
+        }
+        try {
             & $agentExe service uninstall "--service-name=$serviceName" 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                $serviceCleanupSucceeded = $false
+                Write-Warning "SCM service uninstall returned exit code $LASTEXITCODE."
+            }
+        } catch {
+            $serviceCleanupSucceeded = $false
+            Write-Warning "SCM service uninstall failed: $($_.Exception.Message)"
         }
-    } catch {
-        Write-Warning "SCM service cleanup failed: $($_.Exception.Message)"
     }
-    try {
-        if ($null -ne $hadServiceLogonRight -and -not $hadServiceLogonRight -and $user) {
-            Set-ServiceLogonRight -Sid $user.SID.Value -Present $false
+    if ($serviceCleanupSucceeded) {
+        try {
+            if ($null -ne $hadServiceLogonRight -and -not $hadServiceLogonRight -and $user) {
+                Set-ServiceLogonRight -Sid $user.SID.Value -Present $false
+            }
+        } catch {
+            Write-Warning "Service-logon-right cleanup failed: $($_.Exception.Message)"
         }
-    } catch {
-        Write-Warning "Service-logon-right cleanup failed: $($_.Exception.Message)"
+        try {
+            Remove-Item -LiteralPath $testBinary, $wrapper, $agentExe, $stdout, $stderr -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $stateDir, $probeRoot, $probeAlias -Recurse -Force -ErrorAction SilentlyContinue
+        } catch {
+            Write-Warning "Temporary state cleanup failed: $($_.Exception.Message)"
+        }
+        try {
+            if ($user) { Remove-LocalUser -Name $name -ErrorAction SilentlyContinue }
+        } catch {
+            Write-Warning "Temporary service account cleanup failed: $($_.Exception.Message)"
+        }
+    } else {
+        Write-Warning "Preserving temporary service account $name and state $stateDir because SCM service removal failed."
     }
-    try {
-        Remove-Item -LiteralPath $testBinary, $agentExe, $stdout, $stderr -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $stateDir, $probeRoot, $probeAlias -Recurse -Force -ErrorAction SilentlyContinue
-    } catch {
-        Write-Warning "Temporary state cleanup failed: $($_.Exception.Message)"
-    }
-    try {
-        if ($user) { Remove-LocalUser -Name $name -ErrorAction SilentlyContinue }
-    } catch {
-        Write-Warning "Temporary service account cleanup failed: $($_.Exception.Message)"
-    } finally {
-        $passwordText = $null
-        $password = $null
-        $credential = $null
-    }
+    $passwordText = $null
+    $password = $null
+    $credential = $null
 }
