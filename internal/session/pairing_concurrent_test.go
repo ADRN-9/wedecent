@@ -40,6 +40,7 @@ func TestConcurrentTLSPairingRedeemsSecretOnce(t *testing.T) {
 
 	const attempts = 2
 	start := make(chan struct{})
+	handshakes := make(chan error, attempts)
 	var wg sync.WaitGroup
 	var successes atomic.Int32
 	var failures atomic.Int32
@@ -58,8 +59,10 @@ func TestConcurrentTLSPairingRedeemsSecretOnce(t *testing.T) {
 			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 			if err := conn.Handshake(); err != nil {
 				failures.Add(1)
+				handshakes <- err
 				return
 			}
+			handshakes <- nil
 			payload, err := protocol.JSON(protocol.PairRequest{
 				PairingSecret: secret,
 				ClientID: clientID.ID,
@@ -90,8 +93,17 @@ func TestConcurrentTLSPairingRedeemsSecretOnce(t *testing.T) {
 			<-done
 		}()
 	}
+	var handshakeErr error
+	for i := 0; i < attempts; i++ {
+		if err := <-handshakes; err != nil && handshakeErr == nil {
+			handshakeErr = err
+		}
+	}
 	close(start)
 	wg.Wait()
+	if handshakeErr != nil {
+		t.Fatalf("TLS handshake failed: %v", handshakeErr)
+	}
 	if got := successes.Load(); got != 1 {
 		t.Fatalf("successful TLS pairings = %d, want exactly 1", got)
 	}
