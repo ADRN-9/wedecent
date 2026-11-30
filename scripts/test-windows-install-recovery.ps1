@@ -2070,12 +2070,8 @@ public static class WeDecentIdentityProcess
             try { foreach (string name in ProbePrivileges) Enable(name); }
             catch (Exception initializationFailure)
             {
-                try { Dispose(); }
-                catch (Exception restorationFailure)
-                {
-                    throw new AggregateException("Privilege initialization and restoration both failed.",
-                        initializationFailure, restorationFailure);
-                }
+                Exception preserved = PreserveInitializationFailure(initializationFailure, Dispose);
+                if (preserved != initializationFailure) throw preserved;
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(initializationFailure).Throw();
                 throw;
             }
@@ -2167,9 +2163,7 @@ public static class WeDecentIdentityProcess
                 },
                 handle =>
                 {
-                    bool ok = CloseHandle(handle);
-                    int error = Marshal.GetLastWin32Error();
-                    return ok ? 0 : (error == 0 ? -1 : error);
+                    return CaptureNativeFailure(() => CloseHandle(handle), () => Marshal.GetLastWin32Error());
                 }, out closeAttempted, out closed);
             if (closed) token = IntPtr.Zero;
             if (closeAttempted && !closed) closeDispositionUncertain = true;
@@ -2184,21 +2178,7 @@ public static class WeDecentIdentityProcess
             IntPtr syntheticToken = new IntPtr(501);
             var primary = new InvalidOperationException("synthetic initialization failure");
             var cleanup = new InvalidOperationException("synthetic restoration failure");
-            Exception combined;
-            try
-            {
-                try { throw primary; }
-                catch (Exception initializationFailure)
-                {
-                    try { throw cleanup; }
-                    catch (Exception restorationFailure)
-                    {
-                        throw new AggregateException("Privilege initialization and restoration both failed.",
-                            initializationFailure, restorationFailure);
-                    }
-                }
-            }
-            catch (Exception ex) { combined = ex; }
+            Exception combined = PreserveInitializationFailure(primary, () => { throw cleanup; });
             var aggregate = combined as AggregateException;
             if (aggregate == null || aggregate.InnerExceptions.Count != 2 ||
                 aggregate.InnerExceptions[0] != primary || aggregate.InnerExceptions[1] != cleanup)
@@ -2236,6 +2216,12 @@ public static class WeDecentIdentityProcess
             try { closeOwner.RequireAdmission(); } catch (InvalidOperationException) { rejected = true; }
             if (!rejected) throw new InvalidOperationException("Owner admitted after uncertain native close.");
 
+            int nativeOrder = 0;
+            int capturedNativeError = CaptureNativeFailure(
+                () => { nativeOrder = 1; return false; },
+                () => { if (nativeOrder != 1) throw new InvalidOperationException("Error capture was not immediate."); nativeOrder = 2; return 5; });
+            if (capturedNativeError != 5 || nativeOrder != 2)
+                throw new InvalidOperationException("Native error capture ordering regression.");
             bool disposed = false, waited = false;
             ExecuteWithTemporaryPrivileges(() => new TestDisposable(() => disposed = true),
                 () => { if (disposed) throw new InvalidOperationException("Scope disposed before create."); },
@@ -2331,6 +2317,24 @@ public static class WeDecentIdentityProcess
     private static Exception CombineFailure(Exception primary, Exception cleanup)
     {
         return primary == null ? cleanup : new AggregateException("Test operation and cleanup failed.", primary, cleanup);
+    }
+
+    private static Exception PreserveInitializationFailure(Exception initializationFailure, Action cleanup)
+    {
+        try { cleanup(); }
+        catch (Exception cleanupFailure)
+        {
+            return new AggregateException("Privilege initialization and restoration both failed.",
+                initializationFailure, cleanupFailure);
+        }
+        return initializationFailure;
+    }
+
+    private static int CaptureNativeFailure(Func<bool> nativeCall, Func<int> getLastError)
+    {
+        bool succeeded = nativeCall();
+        int error = getLastError();
+        return succeeded ? 0 : (error == 0 ? -1 : error);
     }
 
     private static void ExecuteWithTemporaryPrivileges(Func<IDisposable> scopeFactory, Action create, Action afterCreate)
