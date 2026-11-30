@@ -23,7 +23,7 @@ const (
 func prepareRoutedCLITestState(t *testing.T, serverURL string) string {
 	t.Helper()
 
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 
 	store, err := trust.Open(filepath.Join(stateDir, "trusted-devices.json"))
 	if err != nil {
