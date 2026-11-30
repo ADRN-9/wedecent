@@ -95,6 +95,10 @@ func rotatePairingSecretFile(dir string, secret string) error {
 	}
 	defer unlock()
 
+	if err := validateExistingPairingSecretAt(dirfd); err != nil {
+		return err
+	}
+
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return err
@@ -184,4 +188,23 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 
 func unlinkStateEntry(dirfd int, name string) error {
 	return unix.Unlinkat(dirfd, name, 0)
+}
+
+func validateExistingPairingSecretAt(dirfd int) error {
+	fd, err := unix.Openat(dirfd, "pairing-secret.sha256", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err == unix.ENOENT {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uint32(os.Geteuid()) || st.Mode&0o077 != 0 || st.Nlink != 1 || st.Size <= 0 || st.Size > 128 {
+		return fmt.Errorf("existing pairing secret state must be a private regular file owned by the current user")
+	}
+	return nil
 }
