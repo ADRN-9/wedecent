@@ -155,7 +155,10 @@ func TestWindowsStateDACLDoesNotAuthorizeTokenDefaultOwnerGroup(t *testing.T) {
 	if !windowsStateACLPrincipalAllowed(userSID.String(), userSID) {
 		t.Fatal("token user was not authorized by the DACL policy")
 	}
-	if !windowsStateACLPrincipalAllowed("SY", userSID) || !windowsStateACLPrincipalAllowed("BA", userSID) {
+	if !windowsStateACLPrincipalAllowed("SY", userSID) ||
+		!windowsStateACLPrincipalAllowed("S-1-5-18", userSID) ||
+		!windowsStateACLPrincipalAllowed("BA", userSID) ||
+		!windowsStateACLPrincipalAllowed("S-1-5-32-544", userSID) {
 		t.Fatal("fixed SYSTEM/Administrators principals were not authorized")
 	}
 	if windowsStateACLPrincipalAllowed(defaultOwnerGroup.String(), userSID) {
