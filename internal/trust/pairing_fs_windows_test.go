@@ -5,7 +5,9 @@ package trust
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"wedecent.com/wedecent/internal/testutil"
@@ -196,5 +198,91 @@ func TestWindowsStateOwnerAcceptsOnlyProcessUserAndFixedPlatformOwners(t *testin
 		if windowsStateOwnerAllowed(owner, userSID) {
 			t.Fatalf("unapproved owner SID %v was accepted", owner)
 		}
+	}
+}
+
+type testGenericMapping struct {
+	GenericRead    uint32
+	GenericWrite   uint32
+	GenericExecute uint32
+	GenericAll     uint32
+}
+
+func windowsAccessCheck(token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR, desired uint32) (bool, error) {
+	proc := syscall.NewLazyDLL("advapi32.dll").NewProc("AccessCheck")
+	mapping := testGenericMapping{
+		GenericRead:    0x00120089,
+		GenericWrite:   0x00120116,
+		GenericExecute: 0x001200A0,
+		GenericAll:     0x001F01FF,
+	}
+	privileges := make([]byte, 1024)
+	privilegeLength := uint32(len(privileges))
+	var granted uint32
+	var accessStatus int32
+	result, _, callErr := proc.Call(
+		uintptr(unsafe.Pointer(descriptor)),
+		uintptr(token),
+		uintptr(desired),
+		uintptr(unsafe.Pointer(&mapping)),
+		uintptr(unsafe.Pointer(&privileges[0])),
+		uintptr(unsafe.Pointer(&privilegeLength)),
+		uintptr(unsafe.Pointer(&granted)),
+		uintptr(unsafe.Pointer(&accessStatus)),
+	)
+	runtime.KeepAlive(descriptor)
+	runtime.KeepAlive(token)
+	runtime.KeepAlive(mapping)
+	runtime.KeepAlive(privileges)
+	if result == 0 {
+		if callErr != syscall.Errno(0) {
+			return false, callErr
+		}
+		return false, syscall.EINVAL
+	}
+	return accessStatus != 0 && granted&desired == desired, nil
+}
+
+func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing.T) {
+	processToken := windows.GetCurrentProcessToken()
+	var token windows.Token
+	if err := windows.DuplicateTokenEx(
+		processToken,
+		windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE|windows.TOKEN_IMPERSONATE,
+		nil,
+		windows.SecurityImpersonation,
+		windows.TokenImpersonation,
+		&token,
+	); err != nil {
+		t.Fatal(err)
+	}
+	defer token.Close()
+
+	// BUILTIN\Users is a normal enabled group in an interactive token.
+	// If it becomes the object owner, Windows implicitly grants WRITE_DAC.
+	unconstrainedOwner, err := windows.SecurityDescriptorFromString("O:BU D:P(A;;FA;;;SY)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	granted, err := windowsAccessCheck(token, unconstrainedOwner, windows.WRITE_DAC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !granted {
+		t.Fatal("control case: BUILTIN Users owner did not receive implicit WRITE_DAC")
+	}
+
+	// The same token must not gain WRITE_DAC when the installer fixes the
+	// object owner to BUILTIN Administrators and does not grant Users access.
+	fixedOwner, err := windows.SecurityDescriptorFromString("O:BA D:P(A;;FA;;;SY)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	granted, err = windowsAccessCheck(token, fixedOwner, windows.WRITE_DAC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if granted {
+		t.Fatal("default-owner group retained effective WRITE_DAC with fixed administrator ownership")
 	}
 }
