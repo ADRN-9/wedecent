@@ -231,7 +231,7 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 
 			// Bind the impersonation token to the kernel-reported client process
 			// and the protected, installed executable role.
-			process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+			process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
 			if err != nil {
 				return false, fmt.Errorf("open pipe client process: %w", err)
 			}
@@ -243,14 +243,19 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			}
 			defer processToken.Close()
 
-			// Re-query the pipe PID after opening the process to close the
-			// PID-query/OpenProcess reuse window.
+			// Re-query the PID as a consistency check, not proof against PID reuse.
 			var confirmedPID uint32
 			result, _, callErr = procGetNamedPipeClientProcessID.Call(
 				uintptr(pipe), uintptr(unsafe.Pointer(&confirmedPID)),
 			)
 			if result == 0 || !sameClientPID(confirmedPID, pid) {
 				return false, errors.New("named-pipe client process identity changed during authentication")
+			}
+			if err := requireTokenType(clientToken, 2); err != nil {
+				return false, err
+			}
+			if err := requireTokenType(processToken, 1); err != nil {
+				return false, err
 			}
 			clientIdentity, err := readTokenIdentity(clientToken)
 			if err != nil {
@@ -260,7 +265,7 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			if err != nil {
 				return false, fmt.Errorf("read client process token identity: %w", err)
 			}
-			if !sameTokenIdentity(clientIdentity, processIdentity) {
+			if clientIdentity.SessionID == 0 || clientIdentity.AuthenticationID == 0 || !sameTokenIdentity(clientIdentity, processIdentity) {
 				return false, errors.New("pipe token user, logon session, or Windows session does not match client process token")
 			}
 			if err := validateAdministratorHighIntegrityToken(processToken); err != nil {
@@ -287,6 +292,10 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 				return false, errors.New("pipe client signer is not the provisioned WeDecent publisher")
 			}
 
+			if err := requireLiveProcess(process); err != nil {
+				return false, err
+			}
+			// The verified file is not proof of the mapped process image.
 			// The current policy authenticates only the executable publisher.
 			// Additional IPC-specific authorization remains intentionally denied.
 			return false, nil
@@ -384,6 +393,9 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 	user, err := tokenInformation(token, tokenUser)
 	if err != nil {
 		return identity, err
+	}
+	if len(user) < int(unsafe.Sizeof(sidAndAttributes{})) {
+		return identity, errors.New("token user record is truncated")
 	}
 	userRecord := (*sidAndAttributes)(unsafe.Pointer(&user[0]))
 	if userRecord.SID == 0 {
@@ -672,6 +684,16 @@ func verifyBrokerServiceSID(serviceSID string) error {
 		return fmt.Errorf("open broker process token: %w", callErr)
 	}
 	defer token.Close()
+	if err := requireTokenType(token, 1); err != nil {
+		return err
+	}
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return err
+	}
+	if user.User.Sid.String() != serviceSID {
+		return errors.New("broker token user is not the dedicated virtual account")
+	}
 	var member int32
 	ok, _, callErr = procCheckTokenMembership.Call(
 		uintptr(token),
@@ -694,6 +716,29 @@ func verifyBrokerServiceSID(serviceSID string) error {
 	}
 	if !present {
 		return errors.New("SCM broker restricted SID list does not contain its dedicated service SID")
+	}
+	return nil
+}
+
+func requireTokenType(token windows.Token, expected uint32) error {
+	data, err := tokenInformation(token, tokenStatistics)
+	if err != nil {
+		return err
+	}
+	if len(data) < int(unsafe.Sizeof(tokenStatisticsInfo{})) {
+		return errors.New("token statistics are truncated")
+	}
+	stats := (*tokenStatisticsInfo)(unsafe.Pointer(&data[0]))
+	if stats.TokenType != expected || (expected == 2 && stats.Impersonation != 2) {
+		return errors.New("unsupported token type or impersonation level")
+	}
+	return nil
+}
+
+func requireLiveProcess(process windows.Handle) error {
+	status, err := windows.WaitForSingleObject(process, 0)
+	if err != nil || status != 258 { // WAIT_TIMEOUT means the process is still running.
+		return errors.New("client process terminated or its lifetime is unverifiable")
 	}
 	return nil
 }
