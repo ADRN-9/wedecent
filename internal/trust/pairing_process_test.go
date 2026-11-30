@@ -1,6 +1,8 @@
 package trust
 
 import (
+	"bufio"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +18,9 @@ func TestPairingSecretConsumeSubprocessHelper(t *testing.T) {
 	}
 	secret := os.Getenv("WEDECENT_PAIRING_TEST_SECRET")
 	result := os.Getenv("WEDECENT_PAIRING_TEST_RESULT")
+	if _, err := fmt.Fprintln(os.Stdout, "READY"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Stdin.Read(make([]byte, 1)); err != nil {
 		t.Fatal(err)
 	}
@@ -43,6 +48,7 @@ func TestConsumePairingSecretConcurrentProcessesSingleUse(t *testing.T) {
 	type child struct {
 		cmd   *exec.Cmd
 		stdin interface{ Write([]byte) (int, error) }
+		ready *bufio.Reader
 		out   string
 	}
 	children := make([]child, 0, workers)
@@ -54,6 +60,10 @@ func TestConsumePairingSecretConcurrentProcessesSingleUse(t *testing.T) {
 			"WEDECENT_PAIRING_TEST_SECRET="+secret,
 			"WEDECENT_PAIRING_TEST_RESULT="+out,
 		)
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
 		stdin, err := cmd.StdinPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -61,7 +71,13 @@ func TestConsumePairingSecretConcurrentProcessesSingleUse(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
-		children = append(children, child{cmd: cmd, stdin: stdin, out: out})
+		children = append(children, child{cmd: cmd, stdin: stdin, ready: bufio.NewReader(stdout), out: out})
+	}
+	for _, child := range children {
+		line, err := child.ready.ReadString('\n')
+		if err != nil || line != "READY\n" {
+			t.Fatalf("subprocess readiness = %q, err=%v", line, err)
+		}
 	}
 	for _, child := range children {
 		if _, err := child.stdin.Write([]byte{1}); err != nil {
