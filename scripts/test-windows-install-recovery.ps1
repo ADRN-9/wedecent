@@ -2146,8 +2146,131 @@ public static class WeDecentIdentityProcess
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool TerminateProcess(IntPtr process, uint exitCode);
 
+    // Only handles returned by this test fixture's own process creation are used.
+    private static bool lifetimePoisoned;
+    private static void RequireLifetimeOwner()
+    {
+        if (lifetimePoisoned) throw new InvalidOperationException("Test process cleanup uncertain; owner cannot be reused.");
+    }
+
+    private static void ConfirmTermination(Func<uint, uint> wait, Func<bool> terminate)
+    {
+        uint initial = wait(0);
+        if (initial == 0) return;
+        if (initial != 258) throw new InvalidOperationException("Initial process wait failed: " + initial);
+        bool requested = terminate();
+        uint final = wait(10000);
+        if (final != 0)
+            throw new InvalidOperationException("Test child termination unconfirmed; request=" + requested + "; wait=" + final);
+        if (!requested)
+            throw new InvalidOperationException("Test child termination request failed despite observed exit.");
+    }
+
+    private static uint WaitOwned(IntPtr process, uint milliseconds)
+    {
+        uint result = WaitForSingleObject(process, milliseconds);
+        int error = Marshal.GetLastWin32Error();
+        if (result == 0xffffffff) throw new Win32Exception(error, "Test child wait failed.");
+        return result;
+    }
+
+    private static void ConfirmOwnedTermination(IntPtr process)
+    {
+        ConfirmTermination(ms => WaitOwned(process, ms), () => {
+            bool ok = TerminateProcess(process, 124);
+            int error = Marshal.GetLastWin32Error();
+            if (!ok) Console.WriteLine("Test child termination request failed; native error=" + error);
+            return ok;
+        });
+    }
+
+    private static Exception CombineFailure(Exception primary, Exception cleanup)
+    {
+        return primary == null ? cleanup : new AggregateException("Test operation and cleanup failed.", primary, cleanup);
+    }
+
+    private static void CleanupOwned(ref PROCESS_INFORMATION process, ref Exception failure)
+    {
+        if (process.hProcess != IntPtr.Zero)
+        {
+            try { ConfirmOwnedTermination(process.hProcess); }
+            catch (Exception ex)
+            {
+                lifetimePoisoned = true;
+                failure = CombineFailure(failure, ex);
+            }
+        }
+        if (process.hThread != IntPtr.Zero && !CloseHandle(process.hThread))
+        {
+            int error = Marshal.GetLastWin32Error();
+            lifetimePoisoned = true;
+            failure = CombineFailure(failure, new Win32Exception(error, "Test child thread handle close failed."));
+        }
+        if (process.hProcess != IntPtr.Zero && !CloseHandle(process.hProcess))
+        {
+            int error = Marshal.GetLastWin32Error();
+            lifetimePoisoned = true;
+            failure = CombineFailure(failure, new Win32Exception(error, "Test child process handle close failed."));
+        }
+        process = new PROCESS_INFORMATION();
+    }
+
+    private static void TestInertChild(string arguments, int expected, bool timeout)
+    {
+        // Fixed executable and caller-internal constant arguments only.
+        var start = new System.Diagnostics.ProcessStartInfo();
+        start.FileName = System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        start.Arguments = "-NoProfile -NonInteractive -Command " + arguments;
+        start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        using (var child = System.Diagnostics.Process.Start(start))
+        {
+            if (child == null) throw new InvalidOperationException("Inert child creation failed.");
+            IntPtr handle = child.Handle;
+            try
+            {
+                uint result = WaitOwned(handle, timeout ? 0u : 20000u);
+                if (timeout && result != 258) throw new InvalidOperationException("Inert timeout control did not remain active.");
+                if (!timeout && (result != 0 || child.ExitCode != expected))
+                    throw new InvalidOperationException("Inert child exit mismatch.");
+            }
+            finally { ConfirmOwnedTermination(handle); }
+            if (WaitOwned(handle, 0) != 0) throw new InvalidOperationException("Inert child exit not confirmed.");
+        }
+    }
+
+    public static void TestChildLifetime()
+    {
+        TestInertChild("\"exit 0\"", 0, false);
+        Console.WriteLine("TestChildLifetime ordinary-exit PASS");
+        TestInertChild("\"Start-Sleep -Seconds 30\"", 0, true);
+        Console.WriteLine("TestChildLifetime timeout-confirmed PASS");
+        TestInertChild("\"exit 23\"", 23, false);
+        Console.WriteLine("TestChildLifetime unexpected-exit PASS");
+        int requests = 0;
+        try
+        {
+            ConfirmTermination(ms => 258, () => { requests++; return false; });
+            throw new Exception("Unconfirmed termination accepted.");
+        }
+        catch (InvalidOperationException ex)
+        {
+            if (!ex.Message.StartsWith("Test child termination unconfirmed") || requests != 1) throw;
+            var primary = new TimeoutException("Synthetic primary failure.");
+            var combined = CombineFailure(primary, ex) as AggregateException;
+            if (combined == null || combined.InnerExceptions.Count != 2 ||
+                combined.InnerExceptions[0] != primary || combined.InnerExceptions[1] != ex) throw;
+        }
+        Console.WriteLine("TestChildLifetime synthetic-unconfirmed-and-dual-failure PASS");
+        TestInertChild("\"exit 0\"", 0, false);
+        Console.WriteLine("TestChildLifetime subsequent-exit PASS");
+    }
+
     public static int Run(string user, string domain, string password, string executable, string arguments, string workingDirectory)
     {
+        RequireLifetimeOwner();
+        PROCESS_INFORMATION process = new PROCESS_INFORMATION();
+        Exception failure = null;
         IntPtr token;
         if (!LogonUser(user, domain, password, 2, 0, out token))
             throw new Win32Exception(Marshal.GetLastWin32Error(), "LogonUser failed for the isolated test identity.");
@@ -2156,7 +2279,6 @@ public static class WeDecentIdentityProcess
         {
             STARTUPINFO startup = new STARTUPINFO();
             startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
-            PROCESS_INFORMATION process;
             StringBuilder commandLine = new StringBuilder("\"" + executable + "\" " + arguments);
             const uint CREATE_NO_WINDOW = 0x08000000;
             using (new ProbePrivilegeScope())
@@ -2176,10 +2298,9 @@ public static class WeDecentIdentityProcess
 
             try
             {
-                uint wait = WaitForSingleObject(process.hProcess, 120000);
+                uint wait = WaitOwned(process.hProcess, 120000);
                 if (wait != 0)
                 {
-                    TerminateProcess(process.hProcess, 124);
                     throw new TimeoutException("Isolated identity process did not exit within 120 seconds.");
                 }
                 uint exitCode;
@@ -2187,16 +2308,28 @@ public static class WeDecentIdentityProcess
                     throw new Win32Exception(Marshal.GetLastWin32Error(), "GetExitCodeProcess failed for the isolated test identity.");
                 return checked((int)exitCode);
             }
-            finally
+            catch (Exception ex)
             {
-                if (process.hThread != IntPtr.Zero) CloseHandle(process.hThread);
-                if (process.hProcess != IntPtr.Zero) CloseHandle(process.hProcess);
+                failure = ex;
+                throw;
             }
             }
         }
+        catch (Exception ex)
+        {
+            failure = ex;
+            throw;
+        }
         finally
         {
-            if (token != IntPtr.Zero) CloseHandle(token);
+            Exception cleanup = null;
+            CleanupOwned(ref process, ref cleanup);
+            if (token != IntPtr.Zero && !CloseHandle(token))
+            {
+                lifetimePoisoned = true;
+                cleanup = CombineFailure(cleanup, new Win32Exception(Marshal.GetLastWin32Error(), "Test token close failed."));
+            }
+            if (cleanup != null) throw CombineFailure(failure, cleanup);
         }
     }
 
@@ -2204,6 +2337,8 @@ public static class WeDecentIdentityProcess
         string targetExecutable, string targetArguments, string probeExecutable, string probeArguments,
         string workingDirectory, string evidencePath)
     {
+        RequireLifetimeOwner();
+        Exception failure = null;
         IntPtr firstToken = IntPtr.Zero, secondToken = IntPtr.Zero;
         PROCESS_INFORMATION target = new PROCESS_INFORMATION();
         PROCESS_INFORMATION probe = new PROCESS_INFORMATION();
@@ -2246,7 +2381,7 @@ public static class WeDecentIdentityProcess
                     throw new Win32Exception(userError, "Second-session validator creation failed; token error " + tokenError + "; user error " + userError + ".");
                 }
             }
-            uint wait = WaitForSingleObject(probe.hProcess, 120000);
+            uint wait = WaitOwned(probe.hProcess, 120000);
             if (wait != 0) throw new TimeoutException("Second-session wd-agent validator timed out.");
             uint exitCode;
             if (!GetExitCodeProcess(probe.hProcess, out exitCode))
@@ -2254,25 +2389,38 @@ public static class WeDecentIdentityProcess
             return checked((int)exitCode);
             }
         }
+        catch (Exception ex)
+        {
+            failure = ex;
+            throw;
+        }
         finally
         {
+            Exception cleanup = null;
+            CleanupOwned(ref probe, ref cleanup);
+            CleanupOwned(ref target, ref cleanup);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE", null);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_TARGET_PID", null);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_EXPECTED_IMAGE", null);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_EVIDENCE", null);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_BOUNDARY", null);
-            if (target.hProcess != IntPtr.Zero) { TerminateProcess(target.hProcess, 0); CloseHandle(target.hProcess); }
-            if (target.hThread != IntPtr.Zero) CloseHandle(target.hThread);
-            if (probe.hProcess != IntPtr.Zero) CloseHandle(probe.hProcess);
-            if (probe.hThread != IntPtr.Zero) CloseHandle(probe.hThread);
-            if (firstToken != IntPtr.Zero) CloseHandle(firstToken);
-            if (secondToken != IntPtr.Zero) CloseHandle(secondToken);
+            foreach (IntPtr token in new IntPtr[] { firstToken, secondToken })
+            {
+                if (token != IntPtr.Zero && !CloseHandle(token))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    lifetimePoisoned = true;
+                    cleanup = CombineFailure(cleanup, new Win32Exception(error, "Test token close failed."));
+                }
+            }
+            if (cleanup != null) throw CombineFailure(failure, cleanup);
         }
     }
 }
 '@
     }
     [WeDecentIdentityProcess]::TestPrivilegeClassifications()
+    [WeDecentIdentityProcess]::TestChildLifetime()
     function Invoke-ServiceIdentityIsolationProbe {
         param([string]$EvidencePath, [string]$JournalPath, [string]$ExpectedSid)
         [IO.File]::WriteAllText($EvidencePath, '')
