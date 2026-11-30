@@ -64,7 +64,7 @@ func lockFileAt(dirfd int, name string) (func(), error) {
 		_ = unix.Close(fd)
 		return nil, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uint32(os.Geteuid()) || st.Mode&0o077 != 0 {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uint32(os.Geteuid()) || st.Mode&0o077 != 0 || st.Nlink != 1 {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("state lock must be a private regular file owned by the current user")
 	}
@@ -151,7 +151,7 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 		_ = unix.Close(fd)
 		return false, err
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uint32(os.Geteuid()) || st.Mode&0o077 != 0 || st.Size <= 0 || st.Size > 128 {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uint32(os.Geteuid()) || st.Mode&0o077 != 0 || st.Nlink != 1 || st.Size <= 0 || st.Size > 128 {
 		_ = unix.Close(fd)
 		return false, fmt.Errorf("pairing secret state must be a private regular file owned by the current user")
 	}
