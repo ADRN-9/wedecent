@@ -147,11 +147,37 @@ public static class WeDecentInstallerNative {
             return info.NumberOfLinks;
         }
     }
+
+    public static string GetFileIdentity(string path) {
+        const uint FILE_READ_ATTRIBUTES = 0x80;
+        const uint SHARE_ALL = 0x1 | 0x2 | 0x4;
+        const uint OPEN_EXISTING = 3;
+        const uint OPEN_REPARSE_POINT = 0x00200000;
+        const uint BACKUP_SEMANTICS = 0x02000000;
+        using (SafeFileHandle handle = CreateFile(
+            path, FILE_READ_ATTRIBUTES, SHARE_ALL, IntPtr.Zero,
+            OPEN_EXISTING, OPEN_REPARSE_POINT | BACKUP_SEMANTICS, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(handle, out info))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if ((info.Attributes & 0x400) != 0)
+                throw new InvalidOperationException("Refusing reparse-point state entry: " + path);
+            return info.VolumeSerialNumber.ToString("X8") + ":" +
+                info.FileIndexHigh.ToString("X8") + info.FileIndexLow.ToString("X8");
+        }
+    }
 }
 '@ -ErrorAction Stop
     }
 
     return [WeDecentInstallerNative]::GetHardLinkCount($Path)
+}
+
+function Get-WeDecentFileIdentity {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $null = Get-WeDecentHardLinkCount -Path $Path
+    return [WeDecentInstallerNative]::GetFileIdentity($Path)
 }
 
 function Restore-WeDecentServiceStateAclJournal {
@@ -166,6 +192,9 @@ function Restore-WeDecentServiceStateAclJournal {
         [Security.AccessControl.AccessControlSections]::Group -bor
         [Security.AccessControl.AccessControlSections]::Access
     foreach ($entry in @($journal.entries) | Sort-Object { $_.path.Length } -Descending) {
+        if ((Get-WeDecentFileIdentity -Path $entry.path) -ne [string]$entry.identity) {
+            throw "Service-state recovery target identity changed; refusing path-based rollback: $($entry.path)"
+        }
         $acl = Get-Acl -LiteralPath $entry.path -ErrorAction Stop
         $acl.SetSecurityDescriptorSddlForm([string]$entry.sddl, $sections)
         Set-Acl -LiteralPath $entry.path -AclObject $acl -ErrorAction Stop
@@ -210,6 +239,7 @@ function Initialize-WeDecentServiceState {
             }
         }
 
+        $identity = Get-WeDecentFileIdentity -Path $target.FullName
         $currentAcl = Get-Acl -LiteralPath $target.FullName -ErrorAction Stop
         $originalSddl = $currentAcl.GetSecurityDescriptorSddlForm($sections)
         $nextAcl = Get-Acl -LiteralPath $target.FullName -ErrorAction Stop
@@ -237,6 +267,7 @@ function Initialize-WeDecentServiceState {
             Path = $target.FullName
             OriginalSddl = $originalSddl
             ExpectedSddl = $nextAcl.GetSecurityDescriptorSddlForm($sections)
+            Identity = $identity
             IsDirectory = [bool]$target.PSIsContainer
         })
     }
@@ -244,7 +275,7 @@ function Initialize-WeDecentServiceState {
     $journal = [pscustomobject]@{
         version = 1
         entries = @($plans | ForEach-Object {
-            [pscustomobject]@{ path = $_.Path; sddl = $_.OriginalSddl }
+            [pscustomobject]@{ path = $_.Path; sddl = $_.OriginalSddl; identity = $_.Identity }
         })
     }
     $journal | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journalTemp -Encoding UTF8
@@ -253,12 +284,21 @@ function Initialize-WeDecentServiceState {
 
     try {
         foreach ($plan in $plans) {
+            if ((Get-WeDecentFileIdentity -Path $plan.Path) -ne $plan.Identity) {
+                throw "State entry identity changed after preflight: $($plan.Path)"
+            }
+            if (-not $plan.IsDirectory -and (Get-WeDecentHardLinkCount -Path $plan.Path) -ne 1) {
+                throw "State file gained a hard-link alias after preflight: $($plan.Path)"
+            }
             $acl = Get-Acl -LiteralPath $plan.Path -ErrorAction Stop
             $acl.SetSecurityDescriptorSddlForm($plan.ExpectedSddl, $sections)
             Set-Acl -LiteralPath $plan.Path -AclObject $acl -ErrorAction Stop
         }
 
         foreach ($plan in $plans) {
+            if ((Get-WeDecentFileIdentity -Path $plan.Path) -ne $plan.Identity) {
+                throw "State entry identity changed during ACL migration: $($plan.Path)"
+            }
             $actual = Get-Acl -LiteralPath $plan.Path -ErrorAction Stop
             if (-not $actual.AreAccessRulesProtected) {
                 throw "State ACL is not protected after migration: $($plan.Path)"
