@@ -79,11 +79,12 @@ func verifyWindowsACL(handle windows.Handle) error {
 	if end := strings.Index(aclText, "S:"); end >= 0 {
 		aclText = aclText[:end]
 	}
+	// Ownership is checked separately. A token's default-owner group is
+	// not automatically authorized for full control by this DACL.
 	approved := map[string]bool{
-		userSID.String():       true,
-		tokenOwnerSID.String(): true,
-		"SY":                   true,
-		"BA":                   true,
+		userSID.String(): true,
+		"SY":             true,
+		"BA":             true,
 	}
 	aceCount := 0
 	for len(aclText) > 0 {
@@ -136,9 +137,6 @@ func applyPrivateWindowsACL(handle windows.Handle) error {
 		return err
 	}
 	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID.String() + ")"
-	if !tokenOwnerSID.Equals(userSID) {
-		sddl += "(A;;FA;;;" + tokenOwnerSID.String() + ")"
-	}
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err
