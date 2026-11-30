@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -114,17 +115,30 @@ func RunContext(ctx context.Context) error {
 // Retain the first pipe instance across sessions, with at most one client
 // being processed. Never release the namespace between ordinary rejections.
 func runPipeSessions(ctx context.Context, pipe windows.Handle) error {
+	diagnostics := pipeDiagnostics{}
+	return runPipeSessionLoop(ctx, func() error {
+		return connectPipe(ctx, pipe)
+	}, func() error {
+		return servePipeWithDiagnostics(ctx, pipe, diagnostics.record)
+	}, func() error {
+		return disconnectPipe(pipe)
+	})
+}
+
+func runPipeSessionLoop(ctx context.Context, connect, serve, disconnect func() error) error {
 	for ctx.Err() == nil {
-		if err := connectPipe(ctx, pipe); err != nil {
-			if ctx.Err() != nil {
+		if err := connect(); err != nil {
+			// Only our own cancellation result is benign. Never discard a
+			// native failure just because cancellation happened concurrently.
+			if err == ctx.Err() {
 				return nil
 			}
 			return err
 		}
 		if ctx.Err() != nil {
-			return nil
+			return disconnect()
 		}
-		if err := servePipe(pipe); err != nil {
+		if err := serve(); err != nil {
 			return err
 		}
 		if err := waitPipeRetry(ctx); err != nil {
@@ -132,6 +146,21 @@ func runPipeSessions(ctx context.Context, pipe windows.Handle) error {
 		}
 	}
 	return nil
+}
+
+// One fixed-size diagnostic budget per broker instance. No client-derived
+// identity, error text, or token material is written to logs.
+type pipeDiagnostics struct {
+	next time.Time
+}
+
+func (d *pipeDiagnostics) record(reason string) {
+	now := time.Now()
+	if now.Before(d.next) {
+		return
+	}
+	d.next = now.Add(time.Minute)
+	log.Printf("SCM broker: %s", reason)
 }
 
 const pipeRetryDelay = 100 * time.Millisecond
@@ -167,7 +196,7 @@ func pollPipeConnection(ctx context.Context, connect func() (bool, error), disco
 			// In PIPE_NOWAIT, success can mean listening has begun, not
 			// that a client is connected. Require ERROR_PIPE_CONNECTED.
 		case errors.Is(err, windows.ERROR_PIPE_CONNECTED):
-			return ctx.Err()
+			return nil
 		case errors.Is(err, syscall.Errno(536)): // ERROR_PIPE_LISTENING
 		case errors.Is(err, windows.ERROR_NO_DATA), errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED):
 			if err := disconnect(); err != nil {
@@ -191,7 +220,11 @@ func disconnectPipe(pipe windows.Handle) error {
 }
 
 func servePipe(pipe windows.Handle) error {
-	return servePipeSession(func() (uint32, error) {
+	return servePipeWithDiagnostics(context.Background(), pipe, func(string) {})
+}
+
+func servePipeWithDiagnostics(ctx context.Context, pipe windows.Handle, report func(string)) error {
+	return servePipeSessionWithDiagnostics(ctx,func() (uint32, error) {
 		var pid uint32
 		ok, _, err := procGetNamedPipeClientProcessID.Call(
 			uintptr(pipe), uintptr(unsafe.Pointer(&pid)),
@@ -201,28 +234,60 @@ func servePipe(pipe windows.Handle) error {
 		}
 		return pid, nil
 	}, func(pid uint32) (bool, error) {
-		return authenticateClient(pipe, pid)
+		return authenticateClientContext(ctx, pipe, pid)
 	}, func() error {
 		return disconnectPipe(pipe)
-	})
+	}, report)
 }
 
 // PID lookup and authentication failures are scoped to the client. Failure
 // to reset the server instance is fatal; impersonation cleanup retains its
 // process-exit containment. No IPC operation is dispatched on any outcome.
-func servePipeSession(clientPID func() (uint32, error), authenticate func(uint32) (bool, error), disconnect func() error) (err error) {
+func servePipeSession(clientPID func() (uint32, error), authenticate func(uint32) (bool, error), disconnect func() error) error {
+	return servePipeSessionWithDiagnostics(context.Background(), clientPID, authenticate, disconnect, func(string) {})
+}
+
+func servePipeSessionWithDiagnostics(ctx context.Context, clientPID func() (uint32, error), authenticate func(uint32) (bool, error), disconnect func() error, report func(string)) (err error) {
 	defer func() {
 		err = disconnect()
+		if err != nil {
+			report("unsafe pipe reset")
+		}
 	}()
-	pid, err := clientPID()
-	if err != nil || pid == 0 {
+	if ctx.Err() != nil {
 		return nil
 	}
-	_, _ = authenticate(pid)
+	pid, err := clientPID()
+	if err != nil || pid == 0 {
+		if errors.Is(err, windows.ERROR_NO_DATA) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) || errors.Is(err, windows.ERROR_BROKEN_PIPE) {
+			report("client disconnected")
+		} else {
+			report("client PID unavailable")
+		}
+		return nil
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	authorized, err := authenticate(pid)
+	if err != nil {
+		report("client authentication failed")
+	} else if !authorized {
+		report("client authorization denied")
+	}
 	return nil
 }
 
 func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
+	return authenticateClientContext(context.Background(), pipe, pid)
+}
+
+// Cancellation is cooperative at safe boundaries only. Native trust-provider
+// and filesystem calls may block; never abandon an impersonating OS thread.
+func authenticateClientContext(ctx context.Context, pipe windows.Handle, pid uint32) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	return withImpersonation(
 		requireUnimpersonatedThread,
 		func() error {
@@ -240,6 +305,9 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			return nil
 		},
 		func() (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			var clientToken windows.Token
 			thread, threadErr := windows.GetCurrentThread()
 			if threadErr != nil {
@@ -269,6 +337,9 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 
 			// Bind the impersonation token to the kernel-reported client process
 			// and the protected, installed executable role.
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
 			if err != nil {
 				return false, fmt.Errorf("open pipe client process: %w", err)
@@ -309,6 +380,9 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			if err := validateAdministratorHighIntegrityToken(processToken, 1); err != nil {
 				return false, fmt.Errorf("client process token is not an eligible elevated administrator token: %w", err)
 			}
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			imagePath, err := processImagePath(process)
 			if err != nil {
 				return false, err
@@ -318,9 +392,15 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 				return false, err
 			}
 			defer imageFile.Close()
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			publisherSHA256, err := verifyAuthenticodePublisherHandle(imagePath, imageFile.handle)
 			if err != nil {
 				return false, fmt.Errorf("pipe client executable failed Authenticode verification: %w", err)
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
 			}
 			policy, err := loadPublisherPolicy()
 			if err != nil {
@@ -330,6 +410,9 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 				return false, errors.New("pipe client signer is not the provisioned WeDecent publisher")
 			}
 
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			if err := requireLiveProcess(process); err != nil {
 				return false, err
 			}
