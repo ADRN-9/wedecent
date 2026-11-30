@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
