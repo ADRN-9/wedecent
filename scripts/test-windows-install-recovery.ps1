@@ -2367,6 +2367,9 @@ public static class WeDecentIdentityProcess
             var recoveryOwner = new LifetimeOwner();
             var recoverableScope = new ProbePrivilegeScope(recoveryOwner, new IntPtr(507), entry => 0, handle => 0);
             recoverableScope.Dispose();
+            retryRejected = false;
+            try { recoverableScope.Dispose(); } catch (InvalidOperationException) { retryRejected = true; }
+            if (!retryRejected) throw new InvalidOperationException("Successfully disposed scope accepted a second disposal attempt.");
             recoveryOwner.RequireAdmission();
             var reusedScope = new ProbePrivilegeScope(recoveryOwner, new IntPtr(508), entry => 0, handle => 0);
             reusedScope.Dispose();
