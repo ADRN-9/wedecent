@@ -54,7 +54,7 @@ func openSecureStateDir(path string, create bool) (int, error) {
 	}
 	if st.Uid != uint32(os.Geteuid()) || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0o077 != 0 {
 		_ = unix.Close(fd)
-		return -1, fmt.Errorf("state directory must be owned by the current user and have no group/other permissions")
+		return -1, fmt.Errorf("state directory security check failed (uid=%d euid=%d mode=%#o type=%#o)", st.Uid, os.Geteuid(), st.Mode&0o777, st.Mode&unix.S_IFMT)
 	}
 	return fd, nil
 }
