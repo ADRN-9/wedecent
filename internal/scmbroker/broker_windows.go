@@ -54,13 +54,7 @@ var (
 	procOpenProcessToken            = advapi32.NewProc("OpenProcessToken")
 	procIsTokenRestricted           = advapi32.NewProc("IsTokenRestricted")
 	procEqualSid                    = advapi32.NewProc("EqualSid")
-	procGetSidSubAuthorityCount     = advapi32.NewProc("GetSidSubAuthorityCount")
-	procGetSidSubAuthority          = advapi32.NewProc("GetSidSubAuthority")
 )
-
-type tokenElevationInfo struct {
-	TokenIsElevated uint32
-}
 
 // Run owns the broker pipe. It deliberately dispatches no requests until
 // publisher and complete token authorization have been independently reviewed.
@@ -211,19 +205,11 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 			}
 			defer clientToken.Close()
 
-			var elevation tokenElevationInfo
-			var returned uint32
-			result, _, callErr = procGetTokenInformation.Call(
-				uintptr(clientToken),
-				tokenElevation,
-				uintptr(unsafe.Pointer(&elevation)),
-				unsafe.Sizeof(elevation),
-				uintptr(unsafe.Pointer(&returned)),
-			)
-			if result == 0 {
-				return false, fmt.Errorf("query token elevation: %w", callErr)
+			elevation, err := queryTokenDWORD(clientToken, tokenElevation)
+			if err != nil {
+				return false, err
 			}
-			if elevation.TokenIsElevated != 1 {
+			if elevation != 1 {
 				return false, nil
 			}
 			if err := validateAdministratorHighIntegrityToken(clientToken, 2); err != nil {
@@ -319,17 +305,12 @@ func sameTokenIdentity(a, b tokenIdentity) bool {
 	return a == b
 }
 
-type tokenStatisticsInfo struct {
-	TokenID          uint64
-	AuthenticationID uint64
-	ExpirationTime   int64
-	TokenType        uint32
-	Impersonation    uint32
-	DynamicCharged   uint32
-	DynamicAvailable uint32
-	GroupCount       uint32
-	PrivilegeCount   uint32
-	ModifiedID       uint64
+// TOKEN_STATISTICS has a fixed 56-byte Windows ABI (LUID fields are two DWORDs).
+func tokenStats(data []byte) (uint64, uint32, uint32, error) {
+	if len(data) != 56 {
+		return 0, 0, 0, errors.New("invalid token statistics length")
+	}
+	return binary.LittleEndian.Uint64(data[8:16]), binary.LittleEndian.Uint32(data[24:28]), binary.LittleEndian.Uint32(data[28:32]), nil
 }
 
 type sidAndAttributes struct {
@@ -348,13 +329,57 @@ func tokenGroupMembership(token windows.Token, class uint32, expectedSID string)
 	return inspectTokenGroups(groups, class, expectedSID)
 }
 
-func inspectTokenGroups(groups []byte, class uint32, expectedSID string) (bool, error) {
-	if (class != tokenGroups && class != tokenRestrictedSids) || expectedSID == "" || len(groups) < 4 {
-		return false, errors.New("invalid token group query or truncated group list")
+type parsedTokenGroup struct {
+	sid        string
+	attributes uint32
+}
+
+// Resolve the native pointer only as an offset into the retained Go buffer.
+// Never dereference a pointer supplied by the token record directly.
+func tokenSIDBytes(data []byte, pointer, minimum uintptr) ([]byte, error) {
+	if len(data) < 8 {
+		return nil, errors.New("truncated SID buffer")
 	}
-	count := *(*uint32)(unsafe.Pointer(&groups[0]))
+	base := uintptr(unsafe.Pointer(&data[0]))
+	if pointer < base || pointer-base < minimum || pointer-base > uintptr(len(data))-8 || pointer%4 != 0 {
+		return nil, errors.New("SID pointer outside aligned token payload")
+	}
+	raw := data[pointer-base:]
+	if raw[0] != 1 || raw[1] > 15 || len(raw) < 8+4*int(raw[1]) {
+		return nil, errors.New("malformed token SID")
+	}
+	return raw[:8+4*int(raw[1])], nil
+}
+
+func tokenSIDString(raw []byte) string {
+	authority := uint64(0)
+	for _, value := range raw[2:8] {
+		authority = authority<<8 | uint64(value)
+	}
+	sid := fmt.Sprintf("S-1-%d", authority)
+	for i := 8; i < len(raw); i += 4 {
+		sid += fmt.Sprintf("-%d", binary.LittleEndian.Uint32(raw[i:i+4]))
+	}
+	return sid
+}
+
+func tokenSIDRecord(data []byte) ([]byte, uint32, error) {
+	size := unsafe.Sizeof(sidAndAttributes{})
+	if uintptr(len(data)) < size || uintptr(unsafe.Pointer(&data[0]))%unsafe.Alignof(sidAndAttributes{}) != 0 {
+		return nil, 0, errors.New("truncated or unaligned SID record")
+	}
+	entry := (*sidAndAttributes)(unsafe.Pointer(&data[0]))
+	raw, err := tokenSIDBytes(data, entry.SID, size)
+	return raw, entry.Attributes, err
+}
+
+func parseTokenGroups(groups []byte) ([]parsedTokenGroup, error) {
+	if len(groups) < 4 {
+		return nil, errors.New("truncated token group list")
+	}
+	count := binary.LittleEndian.Uint32(groups[:4])
 	if count == 0 {
-		return false, nil
+		return nil, nil
 	}
 	var header struct {
 		Count uint32
@@ -362,38 +387,88 @@ func inspectTokenGroups(groups []byte, class uint32, expectedSID string) (bool, 
 	}
 	offset := unsafe.Offsetof(header.First)
 	entrySize := unsafe.Sizeof(sidAndAttributes{})
-	if uintptr(len(groups)) < offset || uint64(count)*uint64(entrySize) > uint64(len(groups))-uint64(offset) {
-		return false, errors.New("token group count exceeds returned buffer")
+	if uintptr(len(groups)) < offset || uintptr(unsafe.Pointer(&groups[0]))%unsafe.Alignof(sidAndAttributes{}) != 0 || uint64(count)*uint64(entrySize) > uint64(len(groups))-uint64(offset) {
+		return nil, errors.New("invalid token group layout")
 	}
-	base := uintptr(unsafe.Pointer(&groups[0]))
 	entriesEnd := offset + uintptr(count)*entrySize
-	found := false
+	seen := make(map[string]bool)
+	parsed := make([]parsedTokenGroup, 0, count)
 	for i := uint32(0); i < count; i++ {
 		entry := (*sidAndAttributes)(unsafe.Pointer(&groups[offset+uintptr(i)*entrySize]))
-		if entry.SID < base || entry.SID-base < entriesEnd || entry.SID-base > uintptr(len(groups))-8 {
-			return false, errors.New("token group SID is outside returned buffer")
+		raw, err := tokenSIDBytes(groups, entry.SID, entriesEnd)
+		if err != nil {
+			return nil, err
 		}
-		sidOffset := entry.SID - base
-		sidBytes := groups[sidOffset:]
-		if sidBytes[0] != 1 || sidBytes[1] > 15 || len(sidBytes) < 8+4*int(sidBytes[1]) {
-			return false, errors.New("malformed token group SID")
+		value := tokenSIDString(raw)
+		if seen[value] {
+			return nil, errors.New("duplicate token group SID")
 		}
-		value := (*windows.SID)(unsafe.Pointer(&sidBytes[0])).String()
-		if value == "" {
-			return false, errors.New("unreadable token group SID")
+		seen[value] = true
+		parsed = append(parsed, parsedTokenGroup{value, entry.Attributes})
+	}
+	return parsed, nil
+}
+
+func inspectTokenGroups(groups []byte, class uint32, expectedSID string) (bool, error) {
+	if (class != tokenGroups && class != tokenRestrictedSids) || expectedSID == "" {
+		return false, errors.New("invalid token group query")
+	}
+	parsed, err := parseTokenGroups(groups)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range parsed {
+		if entry.sid == expectedSID {
+			if class == tokenGroups && !enabledGroupAttributes(entry.attributes) {
+				return false, errors.New("expected token group is disabled or deny-only")
+			}
+			return true, nil
 		}
-		if value != expectedSID {
+	}
+	return false, nil
+}
+
+func tokenLogonSID(groups []parsedTokenGroup) (string, error) {
+	found := ""
+	for _, entry := range groups {
+		if entry.attributes&seGroupLogonID != seGroupLogonID {
 			continue
 		}
-		if found {
-			return false, errors.New("duplicate expected token group SID")
+		if found != "" || !enabledGroupAttributes(entry.attributes) || !strings.HasPrefix(entry.sid, "S-1-5-5-") || strings.Count(entry.sid, "-") != 5 {
+			return "", errors.New("invalid or ambiguous logon SID")
 		}
-		if class == tokenGroups && !enabledGroupAttributes(entry.Attributes) {
-			return false, errors.New("expected token group is disabled or deny-only")
-		}
-		found = true
+		found = entry.sid
+	}
+	if found == "" {
+		return "", errors.New("missing logon SID")
 	}
 	return found, nil
+}
+
+func tokenIntegrityRID(data []byte) (uint32, error) {
+	raw, attributes, err := tokenSIDRecord(data)
+	if err != nil {
+		return 0, err
+	}
+	if len(raw) != 12 || raw[1] != 1 || tokenSIDString(raw[:8]) != "S-1-16" || attributes&0x20 == 0 {
+		return 0, errors.New("invalid mandatory integrity SID")
+	}
+	return binary.LittleEndian.Uint32(raw[8:]), nil
+}
+
+func tokenDWORD(data []byte) (uint32, error) {
+	if len(data) != 4 {
+		return 0, errors.New("invalid token DWORD length")
+	}
+	return binary.LittleEndian.Uint32(data), nil
+}
+
+func queryTokenDWORD(token windows.Token, class uint32) (uint32, error) {
+	data, err := tokenInformation(token, class)
+	if err != nil {
+		return 0, err
+	}
+	return tokenDWORD(data)
 }
 
 func enabledGroupAttributes(attributes uint32) bool {
@@ -423,26 +498,30 @@ func requireUnimpersonatedThread() error {
 	return fmt.Errorf("query thread security context: %w", callErr)
 }
 
+func validTokenReturnedLength(needed uint32, capacity int) bool {
+	return needed > 0 && uint64(needed) <= uint64(capacity)
+}
+
 func tokenInformation(token windows.Token, class uint32) ([]byte, error) {
 	var needed uint32
 	result, _, callErr := procGetTokenInformation.Call(
 		uintptr(token), uintptr(class), 0, 0, uintptr(unsafe.Pointer(&needed)),
 	)
-	if result != 0 || needed == 0 || needed > 1<<20 {
-		if result != 0 {
-			return nil, errors.New("unexpected empty token information")
-		}
-		return nil, fmt.Errorf("query token information size: %w", callErr)
+	if result != 0 || !errors.Is(callErr, syscall.Errno(122)) || needed == 0 || needed > 1<<20 {
+		return nil, fmt.Errorf("invalid token information size response: %v", callErr)
 	}
+	// Heap-backed storage retains the native pointer targets until parsing ends.
 	buffer := make([]byte, needed)
+	returned := uint32(0)
 	result, _, callErr = procGetTokenInformation.Call(
 		uintptr(token), uintptr(class), uintptr(unsafe.Pointer(&buffer[0])),
-		uintptr(len(buffer)), uintptr(unsafe.Pointer(&needed)),
+		uintptr(len(buffer)), uintptr(unsafe.Pointer(&returned)),
 	)
-	if result == 0 || needed > uint32(len(buffer)) {
-		return nil, fmt.Errorf("read token information: %w", callErr)
+	runtime.KeepAlive(buffer)
+	if result != 1 || !validTokenReturnedLength(returned, len(buffer)) {
+		return nil, fmt.Errorf("invalid token information response: %v", callErr)
 	}
-	return buffer[:needed], nil
+	return buffer[:returned], nil
 }
 
 func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
@@ -451,65 +530,34 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 	if err != nil {
 		return identity, err
 	}
-	if len(user) < int(unsafe.Sizeof(sidAndAttributes{})) {
-		return identity, errors.New("token user record is truncated")
+	raw, _, err := tokenSIDRecord(user)
+	if err != nil {
+		return identity, err
 	}
-	userRecord := (*sidAndAttributes)(unsafe.Pointer(&user[0]))
-	if userRecord.SID == 0 {
-		return identity, errors.New("token user SID is missing")
-	}
-	identity.UserSID = (*windows.SID)(unsafe.Pointer(userRecord.SID)).String()
-	if identity.UserSID == "" {
-		return tokenIdentity{}, errors.New("format token user SID failed")
-	}
-
+	identity.UserSID = tokenSIDString(raw)
 	stats, err := tokenInformation(token, tokenStatistics)
 	if err != nil {
 		return tokenIdentity{}, err
 	}
-	if len(stats) < int(unsafe.Sizeof(tokenStatisticsInfo{})) {
-		return tokenIdentity{}, errors.New("token statistics are truncated")
-	}
-	identity.AuthenticationID = (*tokenStatisticsInfo)(unsafe.Pointer(&stats[0])).AuthenticationID
-
-	session, err := tokenInformation(token, tokenSessionID)
+	identity.AuthenticationID, _, _, err = tokenStats(stats)
 	if err != nil {
 		return tokenIdentity{}, err
 	}
-	if len(session) < 4 {
-		return tokenIdentity{}, errors.New("token session ID is truncated")
+	identity.SessionID, err = queryTokenDWORD(token, tokenSessionID)
+	if err != nil {
+		return tokenIdentity{}, err
 	}
-	identity.SessionID = *(*uint32)(unsafe.Pointer(&session[0]))
-
 	groups, err := tokenInformation(token, tokenGroups)
 	if err != nil {
 		return tokenIdentity{}, err
 	}
-	if len(groups) < 4 {
-		return tokenIdentity{}, errors.New("token groups are truncated")
+	parsed, err := parseTokenGroups(groups)
+	if err != nil {
+		return tokenIdentity{}, err
 	}
-	count := *(*uint32)(unsafe.Pointer(&groups[0]))
-	var groupsHeader struct {
-		Count uint32
-		First sidAndAttributes
-	}
-	offset := unsafe.Offsetof(groupsHeader.First)
-	entrySize := unsafe.Sizeof(sidAndAttributes{})
-	if uintptr(len(groups)) < offset || uint64(count)*uint64(entrySize) > uint64(len(groups))-uint64(offset) {
-		return tokenIdentity{}, errors.New("token group count exceeds returned buffer")
-	}
-	for i := uint32(0); i < count; i++ {
-		entry := (*sidAndAttributes)(unsafe.Pointer(&groups[offset+uintptr(i)*entrySize]))
-		if entry.SID != 0 && entry.Attributes&seGroupLogonID == seGroupLogonID {
-			identity.LogonSID = (*windows.SID)(unsafe.Pointer(entry.SID)).String()
-			if identity.LogonSID == "" {
-				return tokenIdentity{}, errors.New("format token logon SID failed")
-			}
-			break
-		}
-	}
-	if identity.LogonSID == "" {
-		return tokenIdentity{}, errors.New("token has no logon SID")
+	identity.LogonSID, err = tokenLogonSID(parsed)
+	if err != nil {
+		return tokenIdentity{}, err
 	}
 	return identity, nil
 }
@@ -643,66 +691,34 @@ func validateAdministratorHighIntegrityToken(token windows.Token, expectedType u
 	if err != nil {
 		return err
 	}
-	if len(restrictedGroups) < 4 || *(*uint32)(unsafe.Pointer(&restrictedGroups[0])) != 0 {
+	parsedRestricted, err := parseTokenGroups(restrictedGroups)
+	if err != nil || len(parsedRestricted) != 0 {
 		return errors.New("restricted or malformed client token")
 	}
 
-	var elevationType uint32
-	var returned uint32
-	result, _, callErr = procGetTokenInformation.Call(
-		uintptr(token),
-		tokenElevationType,
-		uintptr(unsafe.Pointer(&elevationType)),
-		unsafe.Sizeof(elevationType),
-		uintptr(unsafe.Pointer(&returned)),
-	)
-	if result == 0 {
-		return fmt.Errorf("query token elevation type: %w", callErr)
+	elevationType, err := queryTokenDWORD(token, tokenElevationType)
+	if err != nil {
+		return err
 	}
-	if elevationType != 2 { // TokenElevationTypeFull
+	if elevationType != 2 {
 		return errors.New("client token is not fully elevated")
 	}
-
-	var appContainer uint32
-	result, _, callErr = procGetTokenInformation.Call(
-		uintptr(token),
-		tokenIsAppContainer,
-		uintptr(unsafe.Pointer(&appContainer)),
-		unsafe.Sizeof(appContainer),
-		uintptr(unsafe.Pointer(&returned)),
-	)
-	if result == 0 {
-		return fmt.Errorf("query AppContainer token state: %w", callErr)
+	appContainer, err := queryTokenDWORD(token, tokenIsAppContainer)
+	if err != nil {
+		return err
 	}
 	if appContainer != 0 {
 		return errors.New("AppContainer clients are not authorized")
 	}
-
-	var integrity [256]byte
-	result, _, callErr = procGetTokenInformation.Call(
-		uintptr(token),
-		tokenIntegrityLevel,
-		uintptr(unsafe.Pointer(&integrity[0])),
-		uintptr(len(integrity)),
-		uintptr(unsafe.Pointer(&returned)),
-	)
-	if result == 0 {
-		return fmt.Errorf("query token integrity level: %w", callErr)
+	integrity, err := tokenInformation(token, tokenIntegrityLevel)
+	if err != nil {
+		return err
 	}
-	type sidAndAttributes struct {
-		SID        uintptr
-		Attributes uint32
+	rid, err := tokenIntegrityRID(integrity)
+	if err != nil {
+		return err
 	}
-	label := (*sidAndAttributes)(unsafe.Pointer(&integrity[0]))
-	if label.SID == 0 {
-		return errors.New("client token has no integrity SID")
-	}
-	count, _, _ := procGetSidSubAuthorityCount.Call(label.SID)
-	if count == 0 || *(*byte)(unsafe.Pointer(count)) == 0 {
-		return errors.New("client token integrity SID is malformed")
-	}
-	rid, _, _ := procGetSidSubAuthority.Call(label.SID, uintptr(*(*byte)(unsafe.Pointer(count))-1))
-	if rid == 0 || *(*uint32)(unsafe.Pointer(rid)) < 0x3000 { // SECURITY_MANDATORY_HIGH_RID
+	if rid < 0x3000 {
 		return errors.New("client token integrity is below High")
 	}
 	return nil
@@ -751,11 +767,15 @@ func verifyBrokerServiceSID(serviceSID string) error {
 	if err := requireTokenType(token, 1); err != nil {
 		return err
 	}
-	user, err := token.GetTokenUser()
+	user, err := tokenInformation(token, tokenUser)
 	if err != nil {
 		return err
 	}
-	if user.User.Sid == nil || user.User.Sid.String() != serviceSID {
+	raw, _, err := tokenSIDRecord(user)
+	if err != nil {
+		return err
+	}
+	if tokenSIDString(raw) != serviceSID {
 		return errors.New("broker token user is not the dedicated virtual account")
 	}
 	member, err := tokenGroupMembership(token, tokenGroups, serviceSID)
@@ -784,11 +804,11 @@ func requireTokenType(token windows.Token, expected uint32) error {
 	if err != nil {
 		return err
 	}
-	if len(data) < int(unsafe.Sizeof(tokenStatisticsInfo{})) {
-		return errors.New("token statistics are truncated")
+	_, actual, level, err := tokenStats(data)
+	if err != nil {
+		return err
 	}
-	stats := (*tokenStatisticsInfo)(unsafe.Pointer(&data[0]))
-	if !validTokenType(stats.TokenType, stats.Impersonation, expected) {
+	if !validTokenType(actual, level, expected) {
 		return errors.New("unsupported token type or impersonation level")
 	}
 	return nil

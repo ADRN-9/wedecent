@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"runtime"
 	"testing"
 )
 
@@ -93,6 +94,12 @@ func TestImpersonationFatalContexts(t *testing.T) {
 		checks := 0
 		check := func() error {
 			checks++
+			if mode == "initial-panic" || (mode == "post-panic" && checks == 2) {
+				panic("verification panic")
+			}
+			if mode == "check-goexit" || (mode == "post-goexit" && checks == 2) {
+				runtime.Goexit()
+			}
 			if mode == "preexisting" || (mode == "postcheck" && checks == 2) {
 				return errors.New("unexpected impersonation")
 			}
@@ -104,6 +111,9 @@ func TestImpersonationFatalContexts(t *testing.T) {
 			}
 			return nil
 		}, func() error {
+			if mode == "revert-goexit" {
+				runtime.Goexit()
+			}
 			if mode == "revert-panic" {
 				panic("revert panic")
 			}
@@ -114,7 +124,7 @@ func TestImpersonationFatalContexts(t *testing.T) {
 		}, func() (bool, error) { return false, nil })
 		os.Exit(99)
 	}
-	for _, mode := range []string{"preexisting", "postcheck", "revert-panic", "partial"} {
+	for _, mode := range []string{"preexisting", "postcheck", "revert-panic", "partial", "initial-panic", "post-panic", "check-goexit", "post-goexit", "revert-goexit"} {
 		t.Run(mode, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestImpersonationFatalContexts$")
 			cmd.Env = append(os.Environ(), "WD_TEST_FATAL_CONTEXT="+mode)
@@ -123,5 +133,25 @@ func TestImpersonationFatalContexts(t *testing.T) {
 				t.Fatalf("expected fatal containment exit 70, got %v", err)
 			}
 		})
+	}
+}
+
+func TestImpersonationSetupPanicCleansUp(t *testing.T) {
+	reverted := false
+	func() {
+		defer func() {
+			if recover() != "setup panic" {
+				t.Error("expected setup panic")
+			}
+		}()
+		_, _ = withImpersonation(func() error { return nil }, func() error {
+			panic("setup panic")
+		}, func() error {
+			reverted = true
+			return nil
+		}, func() (bool, error) { return false, nil })
+	}()
+	if !reverted {
+		t.Fatal("setup panic bypassed cleanup")
 	}
 }

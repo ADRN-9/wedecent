@@ -3,6 +3,7 @@
 package scmbroker
 
 import (
+	"encoding/binary"
 	"os"
 	"strings"
 	"testing"
@@ -178,5 +179,61 @@ func TestPrimaryTokenGroupQuery(t *testing.T) {
 	}
 	if present, err := tokenHasRestrictedSID(token, "S-1-5-21-111-222-333-999999"); err != nil || present {
 		t.Fatalf("unexpected restricted group result: present=%v err=%v", present, err)
+	}
+}
+
+func TestTokenNativeBufferValidation(t *testing.T) {
+	for _, n := range []uint32{0, 9} {
+		if validTokenReturnedLength(n, 8) {
+			t.Fatal("invalid returned length accepted")
+		}
+	}
+	if _, err := tokenDWORD([]byte{1}); err == nil {
+		t.Fatal("truncated DWORD accepted")
+	}
+	if _, _, _, err := tokenStats(make([]byte, 55)); err == nil {
+		t.Fatal("truncated statistics accepted")
+	}
+	if _, err := parseTokenGroups([]byte{255, 255, 255, 255}); err == nil {
+		t.Fatal("oversized group count accepted")
+	}
+	size := unsafe.Sizeof(sidAndAttributes{})
+	data := make([]byte, size+12)
+	entry := (*sidAndAttributes)(unsafe.Pointer(&data[0]))
+	entry.SID = uintptr(unsafe.Pointer(&data[0])) + size
+	entry.Attributes = 0x20
+	raw := data[size:]
+	raw[0], raw[1], raw[7] = 1, 1, 16
+	binary.LittleEndian.PutUint32(raw[8:], 0x3000)
+	if got, err := tokenIntegrityRID(data); err != nil || got != 0x3000 {
+		t.Fatalf("valid integrity SID rejected: %x %v", got, err)
+	}
+	raw[0] = 2
+	if _, err := tokenIntegrityRID(data); err == nil {
+		t.Fatal("invalid revision accepted")
+	}
+	raw[0], raw[1] = 1, 2
+	if _, err := tokenIntegrityRID(data); err == nil {
+		t.Fatal("truncated subauthority accepted")
+	}
+	entry.SID = 1
+	if _, _, err := tokenSIDRecord(data); err == nil {
+		t.Fatal("out-of-buffer SID accepted")
+	}
+	if _, _, err := tokenSIDRecord(data[:size-1]); err == nil {
+		t.Fatal("truncated SID record accepted")
+	}
+}
+
+func TestDuplicateLogonSIDRejected(t *testing.T) {
+	entries := []parsedTokenGroup{
+		{"S-1-5-5-1-2", seGroupLogonID | 4},
+		{"S-1-5-5-3-4", seGroupLogonID | 4},
+	}
+	if _, err := tokenLogonSID(entries); err == nil {
+		t.Fatal("ambiguous logon SID accepted")
+	}
+	if _, err := tokenLogonSID(entries[:1]); err != nil {
+		t.Fatal(err)
 	}
 }
