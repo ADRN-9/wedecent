@@ -1,6 +1,7 @@
 package coreprocess
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"context"
 	"encoding/json"
 	"net"
@@ -46,7 +47,7 @@ func (b processConnectionBackend) Open(context.Context, string) (coreapi.OpenedC
 }
 
 func TestOpenRuntimeComposesConnectionCapabilityAndOwnsShutdown(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	if _, err := identity.Ensure(dir, "core-connect-test"); err != nil {
 		t.Fatal(err)
 	}
