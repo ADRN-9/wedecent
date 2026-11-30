@@ -121,6 +121,14 @@ public static class WeDecentInstallerNative {
     private static extern bool GetFileInformationByHandle(
         SafeFileHandle handle, out BY_HANDLE_FILE_INFORMATION info);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateHardLink(string newName, string existingName, IntPtr securityAttributes);
+
+    public static void CreateHardLinkForTest(string newName, string existingName) {
+        if (!CreateHardLink(newName, existingName, IntPtr.Zero))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+
     public static uint GetHardLinkCount(string path) {
         const uint FILE_READ_ATTRIBUTES = 0x80;
         const uint SHARE_ALL = 0x1 | 0x2 | 0x4;
