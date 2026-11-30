@@ -1,0 +1,331 @@
+//go:build windows
+
+package trust
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/windows"
+)
+
+func currentWindowsSID() (*windows.SID, error) {
+	user, err := windows.GetTokenUser(windows.GetCurrentProcessToken())
+	if err != nil {
+		return nil, err
+	}
+	return user.User.Sid, nil
+}
+
+func verifyWindowsACL(handle windows.Handle) error {
+	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("read state ACL: %w", err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return fmt.Errorf("read state owner: %w", err)
+	}
+	current, err := currentWindowsSID()
+	if err != nil {
+		return err
+	}
+	if owner == nil || !owner.Equals(current) {
+		return fmt.Errorf("state path is not owned by the current Windows user")
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return fmt.Errorf("state path must have an explicit restrictive DACL")
+	}
+	sddl := sd.String()
+	start := strings.Index(sddl, "D:")
+	if start < 0 {
+		return fmt.Errorf("state path DACL is missing")
+	}
+	aclText := sddl[start+2:]
+	if end := strings.Index(aclText, "S:"); end >= 0 {
+		aclText = aclText[:end]
+	}
+	ownerSID := current.String()
+	for len(aclText) > 0 {
+		open := strings.IndexByte(aclText, '(')
+		if open < 0 {
+			break
+		}
+		close := strings.IndexByte(aclText[open+1:], ')')
+		if close < 0 {
+			return fmt.Errorf("malformed state DACL")
+		}
+		ace := strings.Split(aclText[open+1:open+1+close], ";")
+		if len(ace) != 6 || ace[0] != "A" {
+			return fmt.Errorf("state DACL contains an unsupported or deny ACE")
+		}
+		sid := ace[5]
+		if sid != ownerSID && sid != "SY" && sid != "BA" {
+			return fmt.Errorf("state DACL grants access to an unapproved principal")
+		}
+		aclText = aclText[open+2+close:]
+	}
+	return nil
+}
+
+func applyPrivateWindowsACL(handle windows.Handle) error {
+	current, err := currentWindowsSID()
+	if err != nil {
+		return err
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + current.String() + ")")
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
+		return fmt.Errorf("apply private state DACL: %w", err)
+	}
+	return verifyWindowsACL(handle)
+}
+
+func openWindowsPath(path string, access uint32, creation uint32, flags uint32) (windows.Handle, bool, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return windows.InvalidHandle, false, err
+	}
+	handle, err := windows.CreateFile(name, access|windows.READ_CONTROL|windows.WRITE_DAC, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, creation, flags|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return windows.InvalidHandle, false, err
+	}
+	info := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		_ = windows.CloseHandle(handle)
+		return windows.InvalidHandle, false, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		_ = windows.CloseHandle(handle)
+		return windows.InvalidHandle, false, fmt.Errorf("state path must not be a reparse point")
+	}
+	return handle, false, nil
+}
+
+func openSecureStateDir(path string, create bool) (windows.Handle, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	created := false
+	if create {
+		if err := os.Mkdir(abs, 0o700); err == nil {
+			created = true
+		} else if !os.IsExist(err) {
+			return windows.InvalidHandle, err
+		}
+	}
+	h, _, err := openWindowsPath(abs, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	info := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return windows.InvalidHandle, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		_ = windows.CloseHandle(h)
+		return windows.InvalidHandle, fmt.Errorf("state path is not a directory")
+	}
+	if created {
+		if err := applyPrivateWindowsACL(h); err != nil {
+			_ = windows.CloseHandle(h)
+			return windows.InvalidHandle, err
+		}
+	}
+	if err := verifyWindowsACL(h); err != nil {
+		_ = windows.CloseHandle(h)
+		return windows.InvalidHandle, err
+	}
+	return h, nil
+}
+
+func lockWindowsFile(path string) (func(), error) {
+	h, _, err := openWindowsPath(path, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL)
+	if err != nil {
+		return nil, err
+	}
+	info := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("state lock is not a regular file")
+	}
+	if err := verifyWindowsACL(h); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	var overlapped windows.Overlapped
+	if err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("lock state file: %w", err)
+	}
+	return func() {
+		_ = windows.UnlockFileEx(h, 0, 1, 0, &overlapped)
+		_ = windows.CloseHandle(h)
+	}, nil
+}
+
+func lockStoreFile(path string) (func(), error) {
+	dir := filepath.Dir(path)
+	h, err := openSecureStateDir(dir, true)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := lockWindowsFile(path + ".lock")
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	return func() {
+		unlock()
+		_ = windows.CloseHandle(h)
+	}, nil
+}
+
+func rotatePairingSecretFile(dir string, secret string) error {
+	dirHandle, err := openSecureStateDir(dir, true)
+	if err != nil {
+		return err
+	}
+	_ = windows.CloseHandle(dirHandle)
+	unlock, err := lockWindowsFile(filepath.Join(dir, "pairing-secret.sha256.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, ".pairing-secret-"+hex.EncodeToString(nonce[:]))
+	h, _, err := openWindowsPath(tmp, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL)
+	if err != nil {
+		return err
+	}
+	if err := applyPrivateWindowsACL(h); err != nil {
+		_ = windows.CloseHandle(h)
+		_ = os.Remove(tmp)
+		return err
+	}
+	data := []byte(HashSecret(secret) + "\n")
+	n, err := windows.Write(h, data)
+	if err == nil && n != len(data) {
+		err = fmt.Errorf("short pairing secret write")
+	}
+	if err == nil {
+		err = windows.FlushFileBuffers(h)
+	}
+	closeErr := windows.CloseHandle(h)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmp)
+		return closeErr
+	}
+	dst, err := windows.UTF16PtrFromString(filepath.Join(dir, "pairing-secret.sha256"))
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	src, err := windows.UTF16PtrFromString(tmp)
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := windows.MoveFileEx(src, dst, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func consumePairingSecretFile(dir string, secret string) (bool, error) {
+	dirHandle, err := openSecureStateDir(dir, false)
+	if err != nil {
+		return false, err
+	}
+	defer windows.CloseHandle(dirHandle)
+	unlock, err := lockWindowsFile(filepath.Join(dir, "pairing-secret.sha256.lock"))
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+
+	path := filepath.Join(dir, "pairing-secret.sha256")
+	h, _, err := openWindowsPath(path, windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
+	if err == windows.ERROR_FILE_NOT_FOUND || err == windows.ERROR_PATH_NOT_FOUND {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	info := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		_ = windows.CloseHandle(h)
+		return false, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+		_ = windows.CloseHandle(h)
+		return false, fmt.Errorf("pairing secret state is not a regular file")
+	}
+	if err := verifyWindowsACL(h); err != nil {
+		_ = windows.CloseHandle(h)
+		return false, err
+	}
+	size := uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow)
+	if size == 0 || size > 128 {
+		_ = windows.CloseHandle(h)
+		return false, fmt.Errorf("pairing secret state has invalid size")
+	}
+	f := os.NewFile(uintptr(h), path)
+	data, readErr := io.ReadAll(io.LimitReader(f, 129))
+	_ = f.Close()
+	if readErr != nil {
+		return false, readErr
+	}
+	if len(data) > 128 {
+		return false, fmt.Errorf("pairing secret state has invalid size")
+	}
+	if !SecretMatches(strings.TrimSpace(string(data)), secret) {
+		return false, nil
+	}
+
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return false, err
+	}
+	tombstone := filepath.Join(dir, ".pairing-consumed-"+hex.EncodeToString(nonce[:]))
+	src, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	dst, err := windows.UTF16PtrFromString(tombstone)
+	if err != nil {
+		return false, err
+	}
+	if err := windows.MoveFileEx(src, dst, windows.MOVEFILE_WRITE_THROUGH); err != nil {
+		return false, fmt.Errorf("consume pairing secret: %w", err)
+	}
+	_ = os.Remove(tombstone)
+	return true, nil
+}
