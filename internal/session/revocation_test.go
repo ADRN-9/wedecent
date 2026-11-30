@@ -1,6 +1,7 @@
 package session
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"crypto/tls"
 	"net"
 	"path/filepath"
@@ -13,11 +14,11 @@ import (
 )
 
 func TestServerObservesExternalClientRevocationForNewSession(t *testing.T) {
-	serverID, err := identity.Ensure(t.TempDir(), "server")
+	serverID, err := identity.Ensure(testutil.PrivateStateDir(t), "server")
 	if err != nil {
 		t.Fatal(err)
 	}
-	clientID, err := identity.Ensure(t.TempDir(), "client")
+	clientID, err := identity.Ensure(testutil.PrivateStateDir(t), "client")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +31,7 @@ func TestServerObservesExternalClientRevocationForNewSession(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	trustPath := filepath.Join(stateDir, "trusted-clients.json")
 	store, err := trust.Open(trustPath)
 	if err != nil {
