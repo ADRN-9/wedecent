@@ -1,7 +1,6 @@
 package session
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"crypto/tls"
 	"net"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 
 	"wedecent.com/wedecent/internal/identity"
 	"wedecent.com/wedecent/internal/protocol"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
