@@ -14,9 +14,10 @@ $passwordText = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGen
 $password = ConvertTo-SecureString $passwordText -AsPlainText -Force
 $credential = $null
 $stateDir = Join-Path (Join-Path $env:ProgramData 'WeDecent') ('service-state-test-' + [Guid]::NewGuid().ToString('N'))
-$wrapper = Join-Path $env:TEMP ('wedecent-service-state-' + [Guid]::NewGuid().ToString('N') + '.ps1')
-$stdout = "$wrapper.out"
-$stderr = "$wrapper.err"
+$wrapper = Join-Path $stateDir 'service-state-test.ps1'
+$stdout = Join-Path $stateDir 'service-state-test.out'
+$stderr = Join-Path $stateDir 'service-state-test.err'
+$testBinary = Join-Path $stateDir 'service-state.test.exe'
 $user = $null
 
 try {
@@ -37,12 +38,29 @@ try {
     . ([scriptblock]::Create($stateAclFunction.Extent.Text))
     Initialize-WeDecentServiceState -Path $stateDir -ServiceSid $serviceSid.Value
 
-    $quotedRoot = $repoRoot.Replace("'", "''")
-    $quotedGo = $go.Replace("'", "''")
+    & $go test -c -o $testBinary ./internal/trust
+    if ($LASTEXITCODE -ne 0) { throw 'Failed to build the service-account pairing integration test binary.' }
+
     $quotedState = $stateDir.Replace("'", "''")
-    $wrapperBody = "Set-Location -LiteralPath '$quotedRoot'" + [Environment]::NewLine +
-        '$env:WEDECENT_SERVICE_STATE_DIR = ' + "'$quotedState'" + [Environment]::NewLine +
-        "& '$quotedGo' test ./internal/trust -run '^TestPairingTrustLifecycleAsServiceAccount$' -count=1" + [Environment]::NewLine +
+    $quotedTestBinary = $testBinary.Replace("'", "''")
+    $wrapperBody = '$env:WEDECENT_SERVICE_STATE_DIR = ' + "'$quotedState'" + [Environment]::NewLine +
+        "& '$quotedTestBinary' -test.run '^TestPairingTrustLifecycleAsServiceAccount
+
+    $process = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Credential $credential -LoadUserProfile -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $wrapper) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+    if (Test-Path -LiteralPath $stdout) { Get-Content -LiteralPath $stdout }
+    if (Test-Path -LiteralPath $stderr) { Get-Content -LiteralPath $stderr | Write-Error }
+    if ($process.ExitCode -ne 0) { throw "Service-account pairing/trust lifecycle test failed with exit code $($process.ExitCode)." }
+    Write-Host "Service-account pairing redemption, trust persistence, and revocation passed for SID $($serviceSid.Value)."
+    Write-Warning 'The test uses a process token for the dedicated local account; SCM service-logon integration is not exercised by this harness.'
+} finally {
+    Remove-Item -LiteralPath $wrapper, $stdout, $stderr, $testBinary -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stateDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($user) { Remove-LocalUser -Name $name -ErrorAction SilentlyContinue }
+    $passwordText = $null
+    $password = $null
+    $credential = $null
+}
+ -test.count=1" + [Environment]::NewLine +
         'exit $LASTEXITCODE'
     Set-Content -LiteralPath $wrapper -Value $wrapperBody -Encoding UTF8
 
