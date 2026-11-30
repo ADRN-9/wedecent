@@ -1,6 +1,7 @@
 package main
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"bufio"
 	"encoding/json"
 	"os"
@@ -11,7 +12,7 @@ import (
 )
 
 func TestRouterControllerTrustAndRevokeAreAudited(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	controller := controllerTestIdentity(t, "controller")
 	fingerprint := controllerTestFingerprint(t, controller)
 
