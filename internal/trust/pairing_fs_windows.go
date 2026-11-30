@@ -200,6 +200,26 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 			_ = windows.CloseHandle(final)
 			return windows.InvalidHandle, err
 		}
+	} else if err := verifyWindowsACL(final); err != nil {
+		_ = windows.CloseHandle(final)
+		return windows.InvalidHandle, err
+	}
+	sd, err := windows.GetSecurityInfo(final, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		_ = windows.CloseHandle(final)
+		return windows.InvalidHandle, err
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		_ = windows.CloseHandle(final)
+		return windows.InvalidHandle, err
+	}
+	if control&windows.SE_DACL_PROTECTED == 0 {
+		// Tighten only an already verified current-user/SYSTEM/Administrators ACL.
+		if err := applyPrivateWindowsACL(final); err != nil {
+			_ = windows.CloseHandle(final)
+			return windows.InvalidHandle, err
+		}
 	}
 	if err := verifyWindowsDirectoryACL(final); err != nil {
 		_ = windows.CloseHandle(final)
