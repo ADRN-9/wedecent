@@ -163,15 +163,47 @@ func openWindowsPath(path string, access uint32, creation uint32, flags uint32) 
 }
 
 func resolveWindowsStateDir(path string) (string, error) {
+	// Keep the lexical absolute path. Do not resolve parents by name: the
+	// traversal below opens each child relative to its already-open parent.
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	return filepath.Clean(abs), nil
+}
+
+func openWindowsRelativeDirectory(parent windows.Handle, name string, access uint32) (windows.Handle, error) {
+	name16, err := windows.UTF16PtrFromString(name)
 	if err != nil {
-		return "", fmt.Errorf("resolve state directory parent: %w", err)
+		return windows.InvalidHandle, err
 	}
-	return filepath.Join(parent, filepath.Base(abs)), nil
+	var objectName windows.NTUnicodeString
+	windows.RtlInitUnicodeString(&objectName, name16)
+	attributes := windows.OBJECT_ATTRIBUTES{
+		RootDirectory: parent,
+		ObjectName:    &objectName,
+		Attributes:    windows.OBJ_CASE_INSENSITIVE,
+	}
+	attributes.Length = uint32(unsafe.Sizeof(attributes))
+	var ioStatus windows.IO_STATUS_BLOCK
+	var handle windows.Handle
+	err = windows.NtCreateFile(
+		&handle,
+		access|windows.SYNCHRONIZE,
+		&attributes,
+		&ioStatus,
+		nil,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		windows.FILE_OPEN,
+		windows.FILE_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT,
+		0,
+		0,
+	)
+	if err != nil {
+		return windows.InvalidHandle, fmt.Errorf("open state path component relative to parent handle: %w", err)
+	}
+	return handle, nil
 }
 
 func openSecureStateDir(path string, create bool) (windows.Handle, error) {
@@ -185,19 +217,25 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 	}
 	rest := strings.TrimLeft(strings.TrimPrefix(abs, volume), `\\/`)
 	parts := strings.Split(rest, string(filepath.Separator))
-	current := volume + string(filepath.Separator)
+	rootPath := volume + string(filepath.Separator)
+	parent, err := openWindowsPath(rootPath, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
+	if err != nil {
+		return windows.InvalidHandle, fmt.Errorf("open state volume root: %w", err)
+	}
+	current := rootPath
 	var final windows.Handle = windows.InvalidHandle
 	created := false
 	for i, part := range parts {
 		if part == "" || part == "." {
 			continue
 		}
-		current = filepath.Join(current, part)
+		nextPath := filepath.Join(current, part)
 		isFinal := i == len(parts)-1
 		if isFinal && create {
-			if err := os.Mkdir(current, 0o700); err == nil {
+			if err := os.Mkdir(nextPath, 0o700); err == nil {
 				created = true
 			} else if !os.IsExist(err) {
+				_ = windows.CloseHandle(parent)
 				return windows.InvalidHandle, err
 			}
 		}
@@ -205,26 +243,33 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 		if isFinal {
 			access |= windows.WRITE_DAC
 		}
-		h, err := openWindowsPath(current, access, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
+		child, err := openWindowsRelativeDirectory(parent, part, access)
 		if err != nil {
+			_ = windows.CloseHandle(parent)
 			return windows.InvalidHandle, err
 		}
 		info := windows.ByHandleFileInformation{}
-		if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-			_ = windows.CloseHandle(h)
+		if err := windows.GetFileInformationByHandle(child, &info); err != nil {
+			_ = windows.CloseHandle(child)
+			_ = windows.CloseHandle(parent)
 			return windows.InvalidHandle, err
 		}
-		if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-			_ = windows.CloseHandle(h)
-			return windows.InvalidHandle, fmt.Errorf("state path component is not a directory")
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+			info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			_ = windows.CloseHandle(child)
+			_ = windows.CloseHandle(parent)
+			return windows.InvalidHandle, fmt.Errorf("state path component is not a plain directory")
 		}
+		_ = windows.CloseHandle(parent)
+		parent = child
+		current = nextPath
 		if isFinal {
-			final = h
+			final = child
 			break
 		}
-		_ = windows.CloseHandle(h)
 	}
 	if final == windows.InvalidHandle {
+		_ = windows.CloseHandle(parent)
 		return windows.InvalidHandle, fmt.Errorf("state directory path is empty")
 	}
 	if created {
