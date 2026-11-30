@@ -1,7 +1,6 @@
 package trust
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"bufio"
 	"fmt"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"wedecent.com/wedecent/internal/testutil"
 )
 
 func TestPairingSecretConsumeSubprocessHelper(t *testing.T) {
