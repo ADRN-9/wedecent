@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -103,7 +104,7 @@ func rotatePairingSecretFile(dir string, secret string) error {
 	defer func() {
 		_ = unix.Close(fd)
 		if !ok {
-			_ = unix.Unlinkat(dirfd, tmpName, 0)
+			_ = unlinkStateEntry(dirfd, tmpName)
 		}
 	}()
 	data := []byte(HashSecret(secret) + "\n")
@@ -164,11 +165,23 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 	if !SecretMatches(strings.TrimSpace(string(data)), secret) {
 		return false, nil
 	}
-	if err := unix.Unlinkat(dirfd, "pairing-secret.sha256", 0); err != nil {
+	if err := unlinkStateEntry(dirfd, "pairing-secret.sha256"); err != nil {
 		return false, fmt.Errorf("consume pairing secret: %w", err)
 	}
 	if err := unix.Fsync(dirfd); err != nil {
 		return false, fmt.Errorf("sync state directory after secret consumption: %w", err)
 	}
 	return true, nil
+}
+
+func unlinkStateEntry(dirfd int, name string) error {
+	path, err := unix.BytePtrFromString(name)
+	if err != nil {
+		return err
+	}
+	_, _, errno := unix.Syscall(unix.SYS_UNLINKAT, uintptr(dirfd), uintptr(unsafe.Pointer(path)), 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
 }
