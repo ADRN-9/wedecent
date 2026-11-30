@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,8 +109,12 @@ func rotatePairingSecretFile(dir string, secret string) error {
 		}
 	}()
 	data := []byte(HashSecret(secret) + "\n")
-	if _, err := unix.Write(fd, data); err != nil {
-		return err
+	n, writeErr := unix.Write(fd, data)
+	if writeErr != nil {
+		return writeErr
+	}
+	if n != len(data) {
+		return io.ErrShortWrite
 	}
 	if err := unix.Fsync(fd); err != nil {
 		return err
