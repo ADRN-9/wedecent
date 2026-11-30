@@ -47,7 +47,20 @@ func currentWindowsSIDs() (*windows.SID, *windows.SID, error) {
 }
 
 func windowsStateOwnerAllowed(owner, userSID, tokenOwnerSID *windows.SID) bool {
-	return owner != nil && ((userSID != nil && owner.Equals(userSID)) || (tokenOwnerSID != nil && owner.Equals(tokenOwnerSID)))
+	if owner == nil {
+		return false
+	}
+	if userSID != nil && owner.Equals(userSID) {
+		return true
+	}
+	if tokenOwnerSID != nil && owner.Equals(tokenOwnerSID) {
+		return true
+	}
+	// Fixed platform principals may own state, but ownership never grants
+	// access: the DACL is independently restricted below.
+	administrators, _ := windows.StringToSid("S-1-5-32-544")
+	system, _ := windows.StringToSid("S-1-5-18")
+	return owner.Equals(administrators) || owner.Equals(system)
 }
 
 func verifyWindowsACL(handle windows.Handle) error {
