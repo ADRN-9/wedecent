@@ -1,7 +1,6 @@
 package main
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"bufio"
 	"encoding/json"
 	"os"
@@ -9,6 +8,7 @@ import (
 	"testing"
 
 	"wedecent.com/wedecent/internal/audit"
+	"wedecent.com/wedecent/internal/testutil"
 )
 
 func TestRouterControllerTrustAndRevokeAreAudited(t *testing.T) {
