@@ -2131,11 +2131,18 @@ public static class WeDecentIdentityProcess
         ProcessArguments spaced = NewIsolationArguments("C:\\Program Files\\Fixture\\probe.exe", "--fixture");
         if (!spaced.CommandLine.ToString().StartsWith("\"C:\\Program Files\\Fixture\\probe.exe\" ", StringComparison.Ordinal))
             throw new InvalidOperationException("Executable path with spaces was not quoted.");
-        string boundary = new string('a', CreateProcessWithTokenCommandLimit - 1);
-        ValidateIsolationCommandLine(boundary);
+        string quotedExecutable = QuoteWindowsArgument("fixture.exe");
+        int maximumArgumentLength = CreateProcessWithTokenCommandLimit - 1 - quotedExecutable.Length - 1;
+        ProcessArguments boundary = NewIsolationArguments("fixture.exe", new string('a', maximumArgumentLength));
+        if (boundary.CommandLine.Length + 1 != CreateProcessWithTokenCommandLimit)
+            throw new InvalidOperationException("Assembled command line did not accept the exact terminating-null boundary.");
         rejected = false;
-        try { ValidateIsolationCommandLine(boundary + "a"); } catch (ArgumentOutOfRangeException) { rejected = true; }
-        if (!rejected) throw new InvalidOperationException("Terminating-null boundary was not enforced.");
+        try { NewIsolationArguments("fixture.exe", new string('a', maximumArgumentLength + 1)); }
+        catch (ArgumentOutOfRangeException) { rejected = true; }
+        if (!rejected) throw new InvalidOperationException("Assembled command line exceeded the terminating-null boundary.");
+        if (QuoteWindowsArgument("value\\") != "\"value\\\\\"" ||
+            QuoteWindowsArgument("a\"b") != "\"a\\\"b\"")
+            throw new InvalidOperationException("Windows argument quote/backslash escaping regression.");
         int nativeAttempts = 0;
         bool acquisitionRejected = false;
         try
