@@ -169,10 +169,13 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 		return false, fmt.Errorf("pairing secret state must be a private regular file owned by the current user")
 	}
 	f := os.NewFile(uintptr(fd), "pairing-secret.sha256")
-	data, readErr := io.ReadAll(f)
+	data, readErr := io.ReadAll(io.LimitReader(f, 129))
 	_ = f.Close()
 	if readErr != nil {
 		return false, readErr
+	}
+	if len(data) > 128 {
+		return false, fmt.Errorf("pairing secret state exceeds maximum size")
 	}
 	if !SecretMatches(strings.TrimSpace(string(data)), secret) {
 		return false, nil
