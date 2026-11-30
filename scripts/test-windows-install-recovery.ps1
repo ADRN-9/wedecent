@@ -2211,10 +2211,9 @@ public static class WeDecentIdentityProcess
 
         private static System.Collections.Generic.List<Exception> RestorePrivilegeState(
             LifetimeOwner lifetime, IntPtr handle, System.Collections.Generic.List<TOKEN_PRIVILEGES> entries,
-            RestoreOne restoreOperation, CloseOne closeOperation, out bool closeAttempted, out bool closed)
+            RestoreOne restoreOperation, CloseOne closeOperation, out bool closed)
         {
             var failures = new System.Collections.Generic.List<Exception>();
-            closeAttempted = false;
             closed = false;
             for (int i = entries.Count - 1; i >= 0; i--)
             {
@@ -2224,7 +2223,6 @@ public static class WeDecentIdentityProcess
                 if (error != 0) failures.Add(new Win32Exception(error < 0 ? 0 : error, "Privilege restoration could not be confirmed."));
             }
             if (failures.Count != 0) { lifetime.PoisonToken(handle); return failures; }
-            closeAttempted = true;
             int closeError;
             try { closeError = closeOperation(handle); }
             catch (Exception ex) { closeError = -1; failures.Add(ex); }
@@ -2256,9 +2254,8 @@ public static class WeDecentIdentityProcess
                 disposalState = DisposalState.Disposed;
                 return;
             }
-            bool closeAttempted, closed;
-            var failures = RestorePrivilegeState(owner, token, restore, restoreOne, closeOne,
-                out closeAttempted, out closed);
+            bool closed;
+            var failures = RestorePrivilegeState(owner, token, restore, restoreOne, closeOne, out closed);
             if (closed)
             {
                 token = IntPtr.Zero;
