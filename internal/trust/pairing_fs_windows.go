@@ -119,38 +119,61 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 	if err != nil {
 		return windows.InvalidHandle, err
 	}
+	volume := filepath.VolumeName(abs)
+	if volume == "" || strings.HasPrefix(volume, `\\`) {
+		return windows.InvalidHandle, fmt.Errorf("unsupported or network state-directory path")
+	}
+	rest := strings.TrimLeft(strings.TrimPrefix(abs, volume), `\\/`)
+	parts := strings.Split(rest, string(filepath.Separator))
+	current := volume + string(filepath.Separator)
+	var final windows.Handle = windows.InvalidHandle
 	created := false
-	if create {
-		if err := os.Mkdir(abs, 0o700); err == nil {
-			created = true
-		} else if !os.IsExist(err) {
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		current = filepath.Join(current, part)
+		isFinal := i == len(parts)-1
+		if isFinal && create {
+			if err := os.Mkdir(current, 0o700); err == nil {
+				created = true
+			} else if !os.IsExist(err) {
+				return windows.InvalidHandle, err
+			}
+		}
+		h, _, err := openWindowsPath(current, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
+		if err != nil {
 			return windows.InvalidHandle, err
 		}
-	}
-	h, _, err := openWindowsPath(abs, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
-	if err != nil {
-		return windows.InvalidHandle, err
-	}
-	info := windows.ByHandleFileInformation{}
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		_ = windows.CloseHandle(h)
-		return windows.InvalidHandle, err
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-		_ = windows.CloseHandle(h)
-		return windows.InvalidHandle, fmt.Errorf("state path is not a directory")
-	}
-	if created {
-		if err := applyPrivateWindowsACL(h); err != nil {
+		info := windows.ByHandleFileInformation{}
+		if err := windows.GetFileInformationByHandle(h, &info); err != nil {
 			_ = windows.CloseHandle(h)
 			return windows.InvalidHandle, err
 		}
-	}
-	if err := verifyWindowsACL(h); err != nil {
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			_ = windows.CloseHandle(h)
+			return windows.InvalidHandle, fmt.Errorf("state path component is not a directory")
+		}
+		if isFinal {
+			final = h
+			break
+		}
 		_ = windows.CloseHandle(h)
+	}
+	if final == windows.InvalidHandle {
+		return windows.InvalidHandle, fmt.Errorf("state directory path is empty")
+	}
+	if created {
+		if err := applyPrivateWindowsACL(final); err != nil {
+			_ = windows.CloseHandle(final)
+			return windows.InvalidHandle, err
+		}
+	}
+	if err := verifyWindowsACL(final); err != nil {
+		_ = windows.CloseHandle(final)
 		return windows.InvalidHandle, err
 	}
-	return h, nil
+	return final, nil
 }
 
 func lockWindowsFile(path string) (func(), error) {
