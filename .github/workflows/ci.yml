@@ -194,6 +194,17 @@ jobs:
           "WEDECENT_C228_ACCOUNT_CREATED=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Test native Windows agent
         run: go test ./...
+      - name: C396 temporary native broker verification
+        run: |
+          git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test ./internal/scmbroker -count=1 -v -timeout=2m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -trimpath -buildvcs=false -o "$env:RUNNER_TEMP/wd-scm-broker.exe" ./cmd/wd-scm-broker
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash -Algorithm SHA256 "$env:RUNNER_TEMP/wd-scm-broker.exe" -ErrorAction Stop
       - name: Verify actual Windows service-state ancestor ACLs
         run: |
           go test ./cmd/wd-agent -run TestWindowsServiceStateDefaultLocationUsesProtectedProgramFilesAncestors -count=1 -v
