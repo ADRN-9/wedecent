@@ -9,8 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"runtime"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -35,11 +35,15 @@ func currentWindowsSIDs() (*windows.SID, *windows.SID, error) {
 		return nil, nil, fmt.Errorf("process token owner information is truncated")
 	}
 	owner := (*windowsTokenOwner)(unsafe.Pointer(&buffer[0])).Owner
-	runtime.KeepAlive(buffer)
 	if owner == nil {
 		return nil, nil, fmt.Errorf("process token owner SID is missing")
 	}
-	return user.User.Sid, owner, nil
+	ownerSID, err := windows.StringToSid(owner.String())
+	runtime.KeepAlive(buffer)
+	if err != nil {
+		return nil, nil, fmt.Errorf("copy process token owner SID: %w", err)
+	}
+	return user.User.Sid, ownerSID, nil
 }
 
 func verifyWindowsACL(handle windows.Handle) error {
