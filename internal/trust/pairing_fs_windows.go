@@ -239,7 +239,7 @@ func rotatePairingSecretFile(dir string, secret string) error {
 		return err
 	}
 	tmp := filepath.Join(dir, ".pairing-secret-"+hex.EncodeToString(nonce[:]))
-	h, _, err := openWindowsPath(tmp, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL)
+	h, err := openWindowsPath(tmp, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL)
 	if err != nil {
 		return err
 	}
