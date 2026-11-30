@@ -12,6 +12,7 @@ import (
 
 	"wedecent.com/wedecent/internal/account"
 	"wedecent.com/wedecent/internal/meshnet"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
