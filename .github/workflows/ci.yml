@@ -194,6 +194,14 @@ jobs:
           "WEDECENT_C228_ACCOUNT_CREATED=1" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Test native Windows agent
         run: go test ./...
+      - name: C379 temporary native broker regression evidence
+        run: |
+          git rev-parse HEAD
+          git rev-parse HEAD^{tree}
+          go test ./internal/scmbroker -count=1 -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -trimpath -buildvcs=false -o "$env:RUNNER_TEMP/wd-scm-broker.exe" ./cmd/wd-scm-broker
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify actual Windows service-state ancestor ACLs
         run: |
           go test ./cmd/wd-agent -run TestWindowsServiceStateDefaultLocationUsesProtectedProgramFilesAncestors -count=1 -v
