@@ -67,7 +67,6 @@ func TestConsumePairingSecretConcurrentProcessesSingleUse(t *testing.T) {
 		if _, err := child.stdin.Write([]byte{1}); err != nil {
 			t.Fatal(err)
 		}
-		_ = child.cmd.Process.Release()
 	}
 	successes := 0
 	for _, child := range children {
