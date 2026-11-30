@@ -166,12 +166,20 @@ func TestWindowsStateDACLDoesNotAuthorizeTokenDefaultOwnerGroup(t *testing.T) {
 	}
 }
 
-func TestWindowsStateOwnerAcceptsTokenUserAndDefaultOwner(t *testing.T) {
+func TestWindowsStateOwnerAcceptsOnlyProcessUserAndFixedPlatformOwners(t *testing.T) {
 	userSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
 	if err != nil {
 		t.Fatal(err)
 	}
-	administratorSID, err := windows.StringToSid("S-1-5-32-544")
+	administrators, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		t.Fatal(err)
+	}
+	system, err := windows.StringToSid("S-1-5-18")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultOwnerGroup, err := windows.StringToSid("S-1-5-32-545")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,19 +187,14 @@ func TestWindowsStateOwnerAcceptsTokenUserAndDefaultOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !windowsStateOwnerAllowed(userSID, userSID, administratorSID) {
-		t.Fatal("process token user ownership was rejected")
+	for _, owner := range []*windows.SID{userSID, administrators, system} {
+		if !windowsStateOwnerAllowed(owner, userSID) {
+			t.Fatalf("approved owner SID %v was rejected", owner)
+		}
 	}
-	if !windowsStateOwnerAllowed(administratorSID, userSID, administratorSID) {
-		t.Fatal("elevated token default-owner ownership was rejected")
-	}
-	if windowsStateOwnerAllowed(unrelatedSID, userSID, administratorSID) {
-		t.Fatal("unrelated owner SID was accepted")
-	}
-	if !windowsStateOwnerAllowed(administratorSID, userSID, unrelatedSID) {
-		t.Fatal("fixed BUILTIN Administrators ownership was rejected")
-	}
-	if windowsStateOwnerAllowed(nil, userSID, administratorSID) {
-		t.Fatal("missing owner SID was accepted")
+	for _, owner := range []*windows.SID{defaultOwnerGroup, unrelatedSID, nil} {
+		if windowsStateOwnerAllowed(owner, userSID) {
+			t.Fatalf("unapproved owner SID %v was accepted", owner)
+		}
 	}
 }
