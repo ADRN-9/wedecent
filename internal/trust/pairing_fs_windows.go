@@ -102,7 +102,7 @@ func verifyWindowsACL(handle windows.Handle) error {
 		sid := ace[5]
 		aceCount++
 		if !approved[sid] {
-			return fmt.Errorf("state DACL grants access to an unapproved principal")
+			return fmt.Errorf("state DACL grants access to unapproved principal SID %q (token user=%q token owner=%q)", sid, userSID.String(), tokenOwnerSID.String())
 		}
 		aclText = aclText[open+2+close:]
 	}
