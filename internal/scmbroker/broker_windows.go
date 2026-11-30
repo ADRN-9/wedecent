@@ -279,6 +279,9 @@ func authenticateClient(pipe windows.Handle, pid uint32) (bool, error) {
 				return false, errors.New("pipe client signer is not the provisioned WeDecent publisher")
 			}
 
+			if err := imageFile.revalidate(); err != nil {
+				return false, err
+			}
 			if err := requireLiveProcess(process); err != nil {
 				return false, err
 			}
@@ -565,8 +568,9 @@ func readTokenIdentity(token windows.Token) (tokenIdentity, error) {
 // protectedExecutable retains the image and every protected ancestor handle
 // until publisher verification has completed.
 type protectedExecutable struct {
-	handle    windows.Handle
-	ancestors []windows.Handle
+	handle       windows.Handle
+	ancestors    []windows.Handle
+	observations []protectedObservation
 }
 
 func (p *protectedExecutable) Close() error {

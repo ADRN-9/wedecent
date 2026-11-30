@@ -45,9 +45,9 @@ func protectedPathComponents(path string) ([]string, error) {
 
 type protectedIdentity struct {
 	volume, high, low uint32
-	attributes uint32
+	attributes        uint32
 	sizeHigh, sizeLow uint32
-	writeTime windows.Filetime
+	writeTime         windows.Filetime
 }
 
 func protectedIdentityFromInfo(kind uintptr, info windows.ByHandleFileInformation, directory bool) (protectedIdentity, error) {
@@ -66,15 +66,88 @@ func protectedFileIdentity(handle windows.Handle, directory bool) (protectedIden
 	return protectedIdentityFromInfo(kind, info, directory)
 }
 
-func verifyProtectedHandlePath(path string, handle windows.Handle) error {
+func normalizedProtectedHandlePath(handle windows.Handle) (string, error) {
 	buffer := make([]uint16, 32768)
 	n, _, callErr := procProtectedGetFinalPath.Call(uintptr(handle), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)), 0)
 	if n == 0 || n >= uintptr(len(buffer)) {
-		return fmt.Errorf("resolve protected handle path: %w", callErr)
+		return "", fmt.Errorf("resolve protected handle path: %w", callErr)
 	}
 	actual := windows.UTF16ToString(buffer[:n])
-	if !strings.EqualFold(actual, `\\?\`+path) {
+	if !strings.HasPrefix(actual, `\\?\`) {
+		return "", errors.New("unsupported normalized handle namespace")
+	}
+	return strings.TrimPrefix(actual, `\\?\`), nil
+}
+
+func verifyProtectedHandlePath(path string, handle windows.Handle) error {
+	actual, err := normalizedProtectedHandlePath(handle)
+	if err != nil {
+		return err
+	}
+	// Require exact component case, including on case-sensitive directories.
+	// Drive letters are case-insensitive in the DOS namespace.
+	if len(actual) < 3 || len(path) < 3 || !strings.EqualFold(actual[:2], path[:2]) || actual[2:] != path[2:] {
 		return errors.New("protected path differs from normalized handle path")
+	}
+	return nil
+}
+
+type protectedObservation struct {
+	path       string
+	handle     windows.Handle
+	directory  bool
+	identity   protectedIdentity
+	descriptor string
+}
+
+func (p *protectedExecutable) revalidate() error {
+	for _, item := range p.observations {
+		if err := item.revalidate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (item protectedObservation) revalidate() error {
+	identity, err := protectedFileIdentity(item.handle, item.directory)
+	if err != nil {
+		return err
+	}
+	if err := sameProtectedIdentity(item.identity, identity); err != nil {
+		return err
+	}
+	if err := verifyProtectedHandlePath(item.path, item.handle); err != nil {
+		return err
+	}
+	descriptor, err := securityDescriptorStringForHandle(item.handle)
+	if err != nil {
+		return err
+	}
+	if descriptor != item.descriptor {
+		return errors.New("protected object security metadata changed")
+	}
+	second, err := openProtectedObject(item.path, item.directory)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(second)
+	observed, err := protectedFileIdentity(second, item.directory)
+	if err != nil {
+		return err
+	}
+	if err := sameProtectedIdentity(item.identity, observed); err != nil {
+		return err
+	}
+	if err := verifyProtectedHandlePath(item.path, second); err != nil {
+		return err
+	}
+	secondDescriptor, err := securityDescriptorStringForHandle(second)
+	if err != nil {
+		return err
+	}
+	if secondDescriptor != item.descriptor {
+		return errors.New("reopened protected object security metadata differs")
 	}
 	return nil
 }
@@ -121,14 +194,22 @@ func openProtectedPath(path, policyRoot string) (*protectedExecutable, error) {
 		if err := verifyProtectedHandlePath(item, handle); err != nil {
 			return cleanup(err)
 		}
+		descriptor, err := securityDescriptorStringForHandle(handle)
+		if err != nil {
+			return cleanup(err)
+		}
 		if policyRoot != "" && (strings.EqualFold(item, policyRoot) || !dir) {
-			err = verifyPublisherPolicyHandleACL(handle, dir)
+			err = validatePublisherPolicySDDL(descriptor, dir)
 		} else {
-			err = verifyProtectedExecutablePathACL(handle)
+			err = validateProtectedExecutablePathSDDL(descriptor)
 		}
 		if err != nil {
 			return cleanup(err)
 		}
+		protected.observations = append(protected.observations, protectedObservation{item, handle, dir, identity, descriptor})
+	}
+	if err := protected.revalidate(); err != nil {
+		return cleanup(err)
 	}
 	return protected, nil
 }
@@ -184,4 +265,3 @@ func verifyFileIdentityAtPath(path string, handle windows.Handle, expected prote
 	}
 	return sameProtectedIdentity(expected, observed)
 }
-

@@ -47,6 +47,9 @@ func InstallService(executable string) error {
 		return errors.New("broker service executable is not signed by the provisioned WeDecent publisher")
 	}
 
+	if err := imageFile.revalidate(); err != nil {
+		return err
+	}
 	if err := winservice.Install(winservice.InstallOptions{
 		Name:        brokerServiceName,
 		DisplayName: "WeDecent SCM Broker",

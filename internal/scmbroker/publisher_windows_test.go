@@ -3,6 +3,7 @@
 package scmbroker
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -191,10 +192,95 @@ func TestProtectedNativeHandlePathMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyFileIdentityAtPath(first, handle, identity); err != nil {
+	canonical, err := normalizedProtectedHandlePath(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyFileIdentityAtPath(canonical, handle, identity); err != nil {
 		t.Fatal(err)
 	}
 	if err := verifyFileIdentityAtPath(second, handle, identity); err == nil {
 		t.Fatal("accepted mismatched path and file handle")
+	}
+}
+
+func TestFileSDDLMaskEquivalence(t *testing.T) {
+	cases := []struct {
+		symbol string
+		bits   uint32
+		write  bool
+	}{
+		{"CC", 1, false}, {"DC", 2, true}, {"LC", 4, true}, {"SW", 8, false},
+		{"RP", 16, true}, {"WP", 32, false}, {"DT", 64, true}, {"LO", 128, false}, {"CR", 256, true},
+		{"SD", 0x10000, true}, {"RC", 0x20000, false}, {"WD", 0x40000, true}, {"WO", 0x80000, true},
+		{"GA", 0x10000000, true}, {"GX", 0x20000000, false}, {"GW", 0x40000000, true}, {"GR", 0x80000000, false},
+		{"FA", 0x1f01ff, true}, {"FR", 0x120089, false}, {"FW", 0x120116, true}, {"FX", 0x1200a0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.symbol, func(t *testing.T) {
+			for _, value := range []string{tc.symbol, fmt.Sprintf("0X%X", tc.bits)} {
+				bits, err := parseFileAccessMask(value)
+				if err != nil || bits != tc.bits || sddlMaskHasWrite(value) != tc.write {
+					t.Fatalf("wrong file access interpretation: %s %x %v", value, bits, err)
+				}
+			}
+			if _, err := windows.SecurityDescriptorFromString("D:(A;;" + tc.symbol + ";;;BU)"); err != nil {
+				t.Fatalf("native SDDL conversion rejected supported right: %v", err)
+			}
+		})
+	}
+}
+
+func TestMalformedProtectedDescriptor(t *testing.T) {
+	for _, descriptor := range []string{
+		"O:SYD:PP(A;;GR;;;BU)", "O:SYD:P(A;IO;GR;;;BU)",
+		"O:SYD:P(A;NP;GR;;;BU)", "O:SYD:P(A;;GR;;;INVALID)",
+		"O:SYG:INVALIDD:P(A;;GR;;;BU)", "O:SYD:P(A;;GR;;;S-1-5-)",
+		"O:SYD:P(A;;GR;;;BU)junk", "O:SYD:P(OA;;GR;;;BU)",
+	} {
+		if validateProtectedExecutablePathSDDL(descriptor) == nil {
+			t.Fatalf("accepted malformed descriptor %q", descriptor)
+		}
+	}
+}
+
+func TestProtectedObservationRejectsChangedMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fixture.exe")
+	if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := openProtectedObject(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+	canonical, err := normalizedProtectedHandlePath(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := protectedFileIdentity(handle, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor, err := securityDescriptorStringForHandle(handle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observation := protectedObservation{canonical, handle, false, identity, descriptor}
+	if err := observation.revalidate(); err != nil {
+		t.Fatal(err)
+	}
+	observation.descriptor += "changed"
+	if observation.revalidate() == nil {
+		t.Fatal("accepted inconsistent security metadata")
+	}
+	observation.descriptor = descriptor
+	observation.identity.low++
+	if observation.revalidate() == nil {
+		t.Fatal("accepted inconsistent identity")
+	}
+	observation.handle = windows.InvalidHandle
+	if observation.revalidate() == nil {
+		t.Fatal("accepted unavailable object metadata")
 	}
 }
