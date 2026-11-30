@@ -81,6 +81,44 @@ function Protect-WeDecentMetadataAcl {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
+function Initialize-WeDecentServiceState {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ServiceSid
+    )
+
+    $service = [Security.Principal.SecurityIdentifier]::new($ServiceSid)
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $owner = $administrators
+    $root = [IO.Directory]::CreateDirectory($Path)
+    $items = @(Get-ChildItem -LiteralPath $Path -Force -Recurse -ErrorAction Stop)
+    foreach ($item in $items) {
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing service state ACL migration across reparse point: $($item.FullName)"
+        }
+    }
+
+    $targets = @($root) + @($items | Sort-Object { $_.FullName.Length })
+    foreach ($target in $targets) {
+        $acl = Get-Acl -LiteralPath $target.FullName
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($existing in @($acl.Access)) {
+            [void]$acl.RemoveAccessRuleSpecific($existing)
+        }
+        foreach ($sid in @($service, $system, $administrators)) {
+            $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+                $sid,
+                [Security.AccessControl.FileSystemRights]::FullControl,
+                [Security.AccessControl.AccessControlType]::Allow
+            )
+            [void]$acl.AddAccessRule($rule)
+        }
+        $acl.SetOwner($owner)
+        Set-Acl -LiteralPath $target.FullName -AclObject $acl
+    }
+}
+
 function Test-WeDecentMetadataTrusted {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
@@ -764,6 +802,10 @@ if ($service) {
         Assert-StandardLocalAccount $localUser
         $hadLogonRight = Test-ServiceLogonRight -Sid $localUser.SID.Value
         if (-not $hadLogonRight) { Set-ServiceLogonRight -Sid $localUser.SID.Value -Present $true }
+
+        # Provision or migrate state before the service starts, using a fixed
+        # owner and an explicit DACL for the dedicated service identity.
+        Initialize-WeDecentServiceState -Path $StateDir -ServiceSid $localUser.SID.Value
 
         Install-Binaries -SourceDirectory $BundlePath -Destinations $binaryDestinations -AttemptedNames $attemptedBinaryNames -OriginalState $binaryOriginalState
         Assert-InstalledBinaries -Destinations $binaryDestinations
