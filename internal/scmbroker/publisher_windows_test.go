@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"runtime"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -410,7 +410,9 @@ func TestProtectedIntermediateReparsePoint(t *testing.T) {
 }
 
 func TestProtectedACLMetadataUnavailable(t *testing.T) {
-	if _, err := securityDescriptorStringForHandle(windows.InvalidHandle); err == nil {
-		t.Fatal("accepted unavailable native ACL metadata")
+	for _, handle := range []windows.Handle{0, windows.InvalidHandle} {
+		if _, err := securityDescriptorStringForHandle(handle); err == nil {
+			t.Fatalf("accepted unavailable native ACL metadata for handle %v", handle)
+		}
 	}
 }

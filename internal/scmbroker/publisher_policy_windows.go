@@ -104,6 +104,9 @@ func decodePublisherPolicy(data []byte) (publisherPolicy, error) {
 }
 
 func securityDescriptorStringForHandle(handle windows.Handle) (string, error) {
+	if handle == 0 || handle == windows.InvalidHandle {
+		return "", errors.New("invalid filesystem security metadata handle")
+	}
 	var owner, dacl, descriptor uintptr
 	result, _, _ := procGetSecurityInfo.Call(
 		uintptr(handle), seFileObject, ownerSecurityInformation|daclSecurityInformation,
