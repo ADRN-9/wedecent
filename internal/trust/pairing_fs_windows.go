@@ -67,7 +67,7 @@ func windowsStateACLPrincipalAllowed(sid string, userSID *windows.SID) bool {
 	if userSID != nil && sid == userSID.String() {
 		return true
 	}
-	return sid == "SY" || sid == "BA"
+	return sid == "SY" || sid == "S-1-5-18" || sid == "BA" || sid == "S-1-5-32-544"
 }
 
 func verifyWindowsACL(handle windows.Handle) error {
