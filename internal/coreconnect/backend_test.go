@@ -1,7 +1,6 @@
 package coreconnect
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"context"
 	"errors"
 	"sync"
@@ -15,6 +14,7 @@ import (
 	"wedecent.com/wedecent/internal/identity"
 	"wedecent.com/wedecent/internal/mesh"
 	"wedecent.com/wedecent/internal/meshnet"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/transport"
 	"wedecent.com/wedecent/internal/trust"
 )
