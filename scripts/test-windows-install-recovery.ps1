@@ -2027,6 +2027,30 @@ public static class WeDecentIdentityProcess
         return string.Join(", ", values.ToArray());
     }
 
+    // Each native call receives a fresh mutable command line and startup structure.
+    private static StringBuilder NewIsolationCommand(string executable, string arguments, out STARTUPINFO startup)
+    {
+        startup = new STARTUPINFO();
+        startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        return new StringBuilder("\"" + executable + "\" " + arguments);
+    }
+
+    public static void TestIsolationArguments()
+    {
+        STARTUPINFO first, second;
+        StringBuilder original = NewIsolationCommand("fixture.exe", "--fixture", out first);
+        string expected = original.ToString();
+        original.Clear();
+        first.cb = 0;
+        first.dwFlags = 1;
+        StringBuilder fallback = NewIsolationCommand("fixture.exe", "--fixture", out second);
+        if (Object.ReferenceEquals(original, fallback) || fallback.ToString() != expected ||
+            second.cb != Marshal.SizeOf(typeof(STARTUPINFO)) || second.dwFlags != 0 ||
+            second.lpReserved != null || second.lpReserved2 != IntPtr.Zero)
+            throw new InvalidOperationException("Isolation process arguments were not independently initialized.");
+        Console.WriteLine("TestIsolationArguments fresh-native-arguments PASS (synthetic)");
+    }
+
     private sealed class IsolationProcessCreationException : Win32Exception
     {
         public readonly string ApiPhase;
@@ -2034,7 +2058,8 @@ public static class WeDecentIdentityProcess
         public readonly int AsUserError;
         public IsolationProcessCreationException(string phase, int withTokenError, int asUserError)
             : base(asUserError, phase + " process creation failed: CreateProcessWithTokenW=" +
-                withTokenError + "; CreateProcessAsUserW=" + asUserError)
+                withTokenError + " (0x" + unchecked((uint)withTokenError).ToString("X8") +
+                "); CreateProcessAsUserW=" + asUserError + " (0x" + unchecked((uint)asUserError).ToString("X8") + ")")
         {
             ApiPhase = phase;
             WithTokenError = withTokenError;
@@ -2766,9 +2791,8 @@ public static class WeDecentIdentityProcess
         }
         try
         {
-            STARTUPINFO startup = new STARTUPINFO();
-            startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
-            StringBuilder commandLine = new StringBuilder("\"" + executable + "\" " + arguments);
+            STARTUPINFO startup;
+            StringBuilder commandLine = NewIsolationCommand(executable, arguments, out startup);
             const uint CREATE_NO_WINDOW = 0x08000000;
             int exitCode = 0;
             ExecuteWithTemporaryPrivileges(() => new ProbePrivilegeScope(lifetimeOwner), () =>
@@ -2777,6 +2801,7 @@ public static class WeDecentIdentityProcess
                     IntPtr.Zero, workingDirectory, ref startup, out process))
                 {
                     int tokenError = Marshal.GetLastWin32Error();
+                    commandLine = NewIsolationCommand(executable, arguments, out startup);
                     if (!CreateProcessAsUserW(token, executable, commandLine, IntPtr.Zero, IntPtr.Zero, false,
                         CREATE_NO_WINDOW, IntPtr.Zero, workingDirectory, ref startup, out process))
                     {
@@ -2838,15 +2863,15 @@ public static class WeDecentIdentityProcess
                 int error = Marshal.GetLastWin32Error();
                 throw new Win32Exception(error, "Second service-account logon failed.");
             }
-            STARTUPINFO startup = new STARTUPINFO();
-            startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
-            StringBuilder targetCommand = new StringBuilder("\"" + targetExecutable + "\" " + targetArguments);
+            STARTUPINFO startup;
+            StringBuilder targetCommand = NewIsolationCommand(targetExecutable, targetArguments, out startup);
             CreateWithTemporaryPrivileges(lifetimeOwner, () =>
             {
                 if (!CreateProcessWithTokenW(firstToken, 0, targetExecutable, targetCommand, 0x08000000,
                     IntPtr.Zero, workingDirectory, ref startup, out target))
                 {
                     int tokenError = Marshal.GetLastWin32Error();
+                    targetCommand = NewIsolationCommand(targetExecutable, targetArguments, out startup);
                     if (!CreateProcessAsUserW(firstToken, targetExecutable, targetCommand, IntPtr.Zero, IntPtr.Zero, false,
                         0x08000000, IntPtr.Zero, workingDirectory, ref startup, out target))
                     {
@@ -2861,13 +2886,14 @@ public static class WeDecentIdentityProcess
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_EXPECTED_IMAGE", targetExecutable);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_EVIDENCE", evidencePath);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_BOUNDARY", "session");
-            StringBuilder probeCommand = new StringBuilder("\"" + probeExecutable + "\" " + probeArguments);
+            StringBuilder probeCommand = NewIsolationCommand(probeExecutable, probeArguments, out startup);
             CreateWithTemporaryPrivileges(lifetimeOwner, () =>
             {
                 if (!CreateProcessWithTokenW(secondToken, 0, probeExecutable, probeCommand, 0x08000000,
                     IntPtr.Zero, workingDirectory, ref startup, out probe))
                 {
                     int tokenError = Marshal.GetLastWin32Error();
+                    probeCommand = NewIsolationCommand(probeExecutable, probeArguments, out startup);
                     if (!CreateProcessAsUserW(secondToken, probeExecutable, probeCommand, IntPtr.Zero, IntPtr.Zero, false,
                         0x08000000, IntPtr.Zero, workingDirectory, ref startup, out probe))
                     {
@@ -2918,6 +2944,7 @@ public static class WeDecentIdentityProcess
 '@
     }
     [WeDecentIdentityProcess]::TestPrivilegeClassifications()
+    [WeDecentIdentityProcess]::TestIsolationArguments()
     [WeDecentIdentityProcess]::TestFailureInjection()
     [WeDecentIdentityProcess]::TestChildLifetime()
     function Invoke-ServiceIdentityIsolationProbe {
