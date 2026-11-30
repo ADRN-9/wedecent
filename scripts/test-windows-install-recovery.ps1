@@ -2146,25 +2146,34 @@ public static class WeDecentIdentityProcess
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool TerminateProcess(IntPtr process, uint exitCode);
 
-    // Only handles returned by this test fixture's own process creation are used.
-    private static bool lifetimePoisoned;
-    private static void RequireLifetimeOwner()
+    // Serial test owner only. Quarantine is terminal for this test host.
+    private sealed class LifetimeOwner
     {
-        if (lifetimePoisoned) throw new InvalidOperationException("Test process cleanup uncertain; owner cannot be reused.");
+        public bool Poisoned;
+        public readonly System.Collections.Generic.List<OwnedChild> Quarantine =
+            new System.Collections.Generic.List<OwnedChild>();
+        public readonly System.Collections.Generic.List<IntPtr> UncertainTokens =
+            new System.Collections.Generic.List<IntPtr>();
+
+        public void RequireAdmission()
+        {
+            if (Poisoned || Quarantine.Count != 0 || UncertainTokens.Count != 0)
+                throw new InvalidOperationException("Test process cleanup uncertain; owner cannot be reused.");
+        }
     }
 
-    private static void ConfirmTermination(Func<uint, uint> wait, Func<bool> terminate)
+    private sealed class OwnedChild
     {
-        uint initial = wait(0);
-        if (initial == 0) return;
-        if (initial != 258) throw new InvalidOperationException("Initial process wait failed: " + initial);
-        bool requested = terminate();
-        uint final = wait(10000);
-        if (final != 0)
-            throw new InvalidOperationException("Test child termination unconfirmed; request=" + requested + "; wait=" + final);
-        if (!requested)
-            throw new InvalidOperationException("Test child termination request failed despite observed exit.");
+        public PROCESS_INFORMATION Handles;
+        public bool TerminationConfirmed;
+        public bool ProcessCloseUncertain;
+        public bool ThreadCloseUncertain;
+        public bool Quarantined;
+
+        public OwnedChild(PROCESS_INFORMATION handles) { Handles = handles; }
     }
+
+    private static readonly LifetimeOwner lifetimeOwner = new LifetimeOwner();
 
     private static uint WaitOwned(IntPtr process, uint milliseconds)
     {
@@ -2174,14 +2183,18 @@ public static class WeDecentIdentityProcess
         return result;
     }
 
-    private static void ConfirmOwnedTermination(IntPtr process)
+    private static int TerminateOwned(IntPtr process)
     {
-        ConfirmTermination(ms => WaitOwned(process, ms), () => {
-            bool ok = TerminateProcess(process, 124);
-            int error = Marshal.GetLastWin32Error();
-            if (!ok) Console.WriteLine("Test child termination request failed; native error=" + error);
-            return ok;
-        });
+        bool ok = TerminateProcess(process, 124);
+        int error = Marshal.GetLastWin32Error();
+        return ok ? 0 : (error == 0 ? -1 : error);
+    }
+
+    private static void CloseOwned(IntPtr handle)
+    {
+        bool ok = CloseHandle(handle);
+        int error = Marshal.GetLastWin32Error();
+        if (!ok) throw new Win32Exception(error, "Test-owned handle close failed.");
     }
 
     private static Exception CombineFailure(Exception primary, Exception cleanup)
@@ -2189,86 +2202,197 @@ public static class WeDecentIdentityProcess
         return primary == null ? cleanup : new AggregateException("Test operation and cleanup failed.", primary, cleanup);
     }
 
-    private static void CleanupOwned(ref PROCESS_INFORMATION process, ref Exception failure)
+    private static void ConfirmTermination(OwnedChild child, Func<IntPtr, uint, uint> wait, Func<IntPtr, int> terminate)
     {
-        if (process.hProcess != IntPtr.Zero)
+        if (child.Handles.hProcess == IntPtr.Zero)
+            throw new InvalidOperationException("Missing owned process reference.");
+        uint initial = wait(child.Handles.hProcess, 0);
+        if (initial == 0) { child.TerminationConfirmed = true; return; }
+        if (initial != 258) throw new InvalidOperationException("Initial process wait failed: " + initial);
+        int requestError = terminate(child.Handles.hProcess);
+        if (requestError != 0)
+            Console.WriteLine("Test child termination request failed; native error=" + requestError);
+        uint final;
+        try { final = wait(child.Handles.hProcess, 10000); }
+        catch (Exception ex)
         {
-            try { ConfirmOwnedTermination(process.hProcess); }
-            catch (Exception ex)
+            if (requestError != 0) throw CombineFailure(new Win32Exception(requestError, "Test child termination request failed."), ex);
+            throw;
+        }
+        if (final != 0)
+            throw new InvalidOperationException("Test child termination unconfirmed; request error=" + requestError + "; wait=" + final);
+        child.TerminationConfirmed = true;
+        if (requestError != 0) Console.WriteLine("Test child exit independently confirmed despite termination request failure.");
+    }
+
+    private static void CleanupChild(LifetimeOwner owner, OwnedChild child, Func<IntPtr, uint, uint> wait,
+        Func<IntPtr, int> terminate, Action<IntPtr> close, ref Exception failure)
+    {
+        if (child.Quarantined)
+        {
+            failure = CombineFailure(failure, new InvalidOperationException("Quarantined child cannot be retried."));
+            return;
+        }
+        try
+        {
+            if (!child.TerminationConfirmed) ConfirmTermination(child, wait, terminate);
+            if (child.Handles.hThread != IntPtr.Zero)
             {
-                lifetimePoisoned = true;
-                failure = CombineFailure(failure, ex);
+                child.ThreadCloseUncertain = true;
+                close(child.Handles.hThread);
+                child.Handles.hThread = IntPtr.Zero;
+                child.ThreadCloseUncertain = false;
+            }
+            if (child.Handles.hProcess != IntPtr.Zero)
+            {
+                child.ProcessCloseUncertain = true;
+                close(child.Handles.hProcess);
+                child.Handles.hProcess = IntPtr.Zero;
+                child.ProcessCloseUncertain = false;
             }
         }
-        if (process.hThread != IntPtr.Zero && !CloseHandle(process.hThread))
+        catch (Exception ex)
         {
-            int error = Marshal.GetLastWin32Error();
-            lifetimePoisoned = true;
-            failure = CombineFailure(failure, new Win32Exception(error, "Test child thread handle close failed."));
+            // Never retry a close whose disposition is uncertain. Retain the
+            // reference and state for diagnosis, not for arbitrary PID recovery.
+            child.Quarantined = true;
+            owner.Poisoned = true;
+            owner.Quarantine.Add(child);
+            failure = CombineFailure(failure, ex);
         }
-        if (process.hProcess != IntPtr.Zero && !CloseHandle(process.hProcess))
-        {
-            int error = Marshal.GetLastWin32Error();
-            lifetimePoisoned = true;
-            failure = CombineFailure(failure, new Win32Exception(error, "Test child process handle close failed."));
-        }
+    }
+
+    private static void CleanupOwned(ref PROCESS_INFORMATION process, ref Exception failure)
+    {
+        if (process.hProcess == IntPtr.Zero && process.hThread == IntPtr.Zero) return;
+        var child = new OwnedChild(process);
+        CleanupChild(lifetimeOwner, child, WaitOwned, TerminateOwned, CloseOwned, ref failure);
+        // Ownership has moved to the child record, retained by quarantine on failure.
         process = new PROCESS_INFORMATION();
     }
 
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "CreateProcessW")]
+    private static extern bool CreateInertProcess(string application, StringBuilder command, IntPtr processAttributes,
+        IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string directory,
+        ref STARTUPINFO startup, out PROCESS_INFORMATION process);
+
     private static void TestInertChild(string arguments, int expected, bool timeout)
     {
-        // Fixed executable and caller-internal constant arguments only.
-        var start = new System.Diagnostics.ProcessStartInfo();
-        start.FileName = System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-        start.Arguments = "-NoProfile -NonInteractive -Command " + arguments;
-        start.UseShellExecute = false;
-        start.CreateNoWindow = true;
-        using (var child = System.Diagnostics.Process.Start(start))
+        lifetimeOwner.RequireAdmission();
+        string executable = System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        STARTUPINFO startup = new STARTUPINFO();
+        startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        PROCESS_INFORMATION process;
+        bool created = CreateInertProcess(executable, new StringBuilder("\"" + executable + "\" -NoProfile -NonInteractive -Command " + arguments),
+            IntPtr.Zero, IntPtr.Zero, false, 0x08000000, IntPtr.Zero, Environment.SystemDirectory, ref startup, out process);
+        int error = Marshal.GetLastWin32Error();
+        if (!created) throw new Win32Exception(error, "Inert child creation failed.");
+        Exception failure = null;
+        try
         {
-            if (child == null) throw new InvalidOperationException("Inert child creation failed.");
-            IntPtr handle = child.Handle;
-            try
+            uint result = WaitOwned(process.hProcess, timeout ? 0u : 20000u);
+            if (timeout && result != 258) throw new InvalidOperationException("Inert timeout control did not remain active.");
+            if (!timeout)
             {
-                uint result = WaitOwned(handle, timeout ? 0u : 20000u);
-                if (timeout && result != 258) throw new InvalidOperationException("Inert timeout control did not remain active.");
-                if (!timeout && (result != 0 || child.ExitCode != expected))
-                    throw new InvalidOperationException("Inert child exit mismatch.");
+                uint code;
+                if (result != 0) throw new InvalidOperationException("Inert child exit unconfirmed.");
+                if (!GetExitCodeProcess(process.hProcess, out code))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Inert exit code query failed.");
+                if (code != (uint)expected) throw new InvalidOperationException("Inert child exit mismatch.");
             }
-            finally { ConfirmOwnedTermination(handle); }
-            if (WaitOwned(handle, 0) != 0) throw new InvalidOperationException("Inert child exit not confirmed.");
         }
+        catch (Exception ex) { failure = ex; throw; }
+        finally
+        {
+            Exception cleanup = null;
+            CleanupOwned(ref process, ref cleanup);
+            if (cleanup != null) throw CombineFailure(failure, cleanup);
+        }
+    }
+
+    private static void TestOwnershipCase(string name, uint initial, uint final, int requestError, int failedClose, bool expectFailure)
+    {
+        var owner = new LifetimeOwner();
+        owner.RequireAdmission();
+        var handles = new PROCESS_INFORMATION();
+        handles.hProcess = new IntPtr(101);
+        handles.hThread = new IntPtr(102);
+        var child = new OwnedChild(handles);
+        int waits = 0, requests = 0, closes = 0;
+        Exception failure = null;
+        var primary = new TimeoutException("Synthetic primary failure.");
+        if (expectFailure) failure = primary;
+        CleanupChild(owner, child, (handle, ms) => {
+            if (handle != handles.hProcess) throw new Exception("Unexpected wait ownership.");
+            uint value = waits++ == 0 ? initial : final;
+            if (value == 0xffffffff) throw new Win32Exception(6, "Synthetic wait failure.");
+            return value;
+        }, handle => {
+            if (handle != handles.hProcess) throw new Exception("Unexpected termination ownership.");
+            requests++;
+            return requestError;
+        }, handle => {
+            closes++;
+            if (handle.ToInt64() == failedClose) throw new Win32Exception(6, "Synthetic close failure.");
+            if (handle != handles.hProcess && handle != handles.hThread) throw new Exception("Unexpected close ownership.");
+        }, ref failure);
+        if (expectFailure)
+        {
+            var combined = failure as AggregateException;
+            if (!owner.Poisoned || owner.Quarantine.Count != 1 || owner.Quarantine[0] != child ||
+                !child.Quarantined || child.Handles.hProcess != handles.hProcess ||
+                combined == null || combined.InnerExceptions[0] != primary)
+                throw new Exception("Quarantine or dual failure not preserved.");
+            if (!child.TerminationConfirmed && (closes != 0 || child.Handles.hThread != handles.hThread))
+                throw new Exception("Unconfirmed process lost ownership.");
+            if (failedClose == 102 && (!child.ThreadCloseUncertain || closes != 1))
+                throw new Exception("Thread close uncertainty not retained.");
+            if (failedClose == 101 && (!child.ProcessCloseUncertain || child.Handles.hThread != IntPtr.Zero || closes != 2))
+                throw new Exception("Process close uncertainty not retained.");
+            bool rejected = false;
+            try { owner.RequireAdmission(); }
+            catch (InvalidOperationException) { rejected = true; }
+            if (!rejected) throw new Exception("Poisoned owner admitted.");
+            int previousCloses = closes;
+            CleanupChild(owner, child, (handle, ms) => { throw new Exception("Unexpected retry."); },
+                handle => { throw new Exception("Unexpected retry."); }, handle => { closes++; }, ref failure);
+            if (closes != previousCloses) throw new Exception("Quarantined handle retried.");
+        }
+        else
+        {
+            if (failure != null || owner.Poisoned || !child.TerminationConfirmed ||
+                child.Handles.hProcess != IntPtr.Zero || child.Handles.hThread != IntPtr.Zero || closes != 2)
+                throw new Exception("Confirmed cleanup failed.");
+            owner.RequireAdmission();
+        }
+        if (requests != (initial == 258 ? 1 : 0)) throw new Exception("Termination request count mismatch.");
+        Console.WriteLine("TestChildOwnership " + name + " PASS (synthetic)");
     }
 
     public static void TestChildLifetime()
     {
+        TestOwnershipCase("already-exited", 0, 0, 0, 0, false);
+        TestOwnershipCase("natural-exit-race", 258, 0, 5, 0, false);
+        TestOwnershipCase("termination-confirmed", 258, 0, 0, 0, false);
+        TestOwnershipCase("termination-timeout", 258, 258, 0, 0, true);
+        TestOwnershipCase("request-failed-timeout", 258, 258, 5, 0, true);
+        TestOwnershipCase("initial-wait-failure", 0xffffffff, 0, 0, 0, true);
+        TestOwnershipCase("final-wait-failure", 258, 0xffffffff, 5, 0, true);
+        TestOwnershipCase("thread-close-failure", 0, 0, 0, 102, true);
+        TestOwnershipCase("process-close-failure", 0, 0, 0, 101, true);
         TestInertChild("\"exit 0\"", 0, false);
         Console.WriteLine("TestChildLifetime ordinary-exit PASS");
         TestInertChild("\"Start-Sleep -Seconds 30\"", 0, true);
         Console.WriteLine("TestChildLifetime timeout-confirmed PASS");
         TestInertChild("\"exit 23\"", 23, false);
         Console.WriteLine("TestChildLifetime unexpected-exit PASS");
-        int requests = 0;
-        try
-        {
-            ConfirmTermination(ms => 258, () => { requests++; return false; });
-            throw new Exception("Unconfirmed termination accepted.");
-        }
-        catch (InvalidOperationException ex)
-        {
-            if (!ex.Message.StartsWith("Test child termination unconfirmed") || requests != 1) throw;
-            var primary = new TimeoutException("Synthetic primary failure.");
-            var combined = CombineFailure(primary, ex) as AggregateException;
-            if (combined == null || combined.InnerExceptions.Count != 2 ||
-                combined.InnerExceptions[0] != primary || combined.InnerExceptions[1] != ex) throw;
-        }
-        Console.WriteLine("TestChildLifetime synthetic-unconfirmed-and-dual-failure PASS");
         TestInertChild("\"exit 0\"", 0, false);
         Console.WriteLine("TestChildLifetime subsequent-exit PASS");
     }
 
     public static int Run(string user, string domain, string password, string executable, string arguments, string workingDirectory)
     {
-        RequireLifetimeOwner();
+        lifetimeOwner.RequireAdmission();
         PROCESS_INFORMATION process = new PROCESS_INFORMATION();
         Exception failure = null;
         IntPtr token;
@@ -2326,7 +2450,8 @@ public static class WeDecentIdentityProcess
             CleanupOwned(ref process, ref cleanup);
             if (token != IntPtr.Zero && !CloseHandle(token))
             {
-                lifetimePoisoned = true;
+                lifetimeOwner.Poisoned = true;
+                    lifetimeOwner.UncertainTokens.Add(token);
                 cleanup = CombineFailure(cleanup, new Win32Exception(Marshal.GetLastWin32Error(), "Test token close failed."));
             }
             if (cleanup != null) throw CombineFailure(failure, cleanup);
@@ -2337,7 +2462,7 @@ public static class WeDecentIdentityProcess
         string targetExecutable, string targetArguments, string probeExecutable, string probeArguments,
         string workingDirectory, string evidencePath)
     {
-        RequireLifetimeOwner();
+        lifetimeOwner.RequireAdmission();
         Exception failure = null;
         IntPtr firstToken = IntPtr.Zero, secondToken = IntPtr.Zero;
         PROCESS_INFORMATION target = new PROCESS_INFORMATION();
@@ -2409,7 +2534,8 @@ public static class WeDecentIdentityProcess
                 if (token != IntPtr.Zero && !CloseHandle(token))
                 {
                     int error = Marshal.GetLastWin32Error();
-                    lifetimePoisoned = true;
+                    lifetimeOwner.Poisoned = true;
+                    lifetimeOwner.UncertainTokens.Add(token);
                     cleanup = CombineFailure(cleanup, new Win32Exception(error, "Test token close failed."));
                 }
             }
