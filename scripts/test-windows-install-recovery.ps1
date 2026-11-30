@@ -2038,7 +2038,7 @@ public static class WeDecentIdentityProcess
         int slashes = 0;
         foreach (char ch in value)
         {
-            if (ch == '\\\\') { slashes++; continue; }
+            if (ch == '\\') { slashes++; continue; }
             if (ch == '"') { output.Append('\\', slashes * 2 + 1); output.Append('"'); slashes = 0; continue; }
             output.Append('\\', slashes); slashes = 0; output.Append(ch);
         }
@@ -2158,6 +2158,18 @@ public static class WeDecentIdentityProcess
         catch (Win32Exception ex) { acquisitionRejected = ex.NativeErrorCode == 5; }
         if (!acquisitionRejected || nativeAttempts != 0)
             throw new InvalidOperationException("Failed privilege-scope acquisition invoked a process-creation delegate.");
+        int oversizedNativeCalls = 0;
+        rejected = false;
+        try
+        {
+            InvokeWithFallback("fixture.exe", new string('x', CreateProcessWithTokenCommandLimit),
+                args => { oversizedNativeCalls++; return false; },
+                args => { oversizedNativeCalls++; return false; },
+                () => 87, out firstError, out fallbackError);
+        }
+        catch (ArgumentOutOfRangeException) { rejected = true; }
+        if (!rejected || oversizedNativeCalls != 0)
+            throw new InvalidOperationException("Oversized assembled command line reached a native process delegate.");
         Console.WriteLine("TestIsolationArguments fallback, acquisition gate and bounded-command regressions PASS (synthetic)");
     }
 
@@ -2449,6 +2461,37 @@ public static class WeDecentIdentityProcess
             acquisitionOwner.EnterScope();
             acquisitionOwner.ExitScope();
             Console.WriteLine("TestPrivilegeScope token-acquisition-failure PASS (synthetic)");
+
+            var cleanupFailureOwner = new LifetimeOwner();
+            cleanupFailureOwner.EnterScope();
+            int cleanupProcessCreations = 0, cleanupPostCreation = 0;
+            var cleanupNativeError = new Win32Exception(5, "synthetic OpenProcessToken failure");
+            var cleanupError = new InvalidOperationException("synthetic scope ownership release failure");
+            Exception acquisitionCleanupFailure = null;
+            try
+            {
+                ExecuteWithTemporaryPrivileges(() =>
+                {
+                    RequireAcquiredToken(cleanupFailureOwner, false, IntPtr.Zero, cleanupNativeError.NativeErrorCode,
+                        () => { throw cleanupError; });
+                    throw new InvalidOperationException("Unreachable after failed acquisition cleanup.");
+                }, () => cleanupProcessCreations++, () => cleanupPostCreation++);
+            }
+            catch (Exception ex) { acquisitionCleanupFailure = ex; }
+            var cleanupAggregate = acquisitionCleanupFailure as AggregateException;
+            if (cleanupAggregate == null || cleanupAggregate.InnerExceptions.Count != 2 ||
+                !(cleanupAggregate.InnerExceptions[0] is Win32Exception) ||
+                ((Win32Exception)cleanupAggregate.InnerExceptions[0]).NativeErrorCode != 5 ||
+                cleanupAggregate.InnerExceptions[1] != cleanupError || !cleanupFailureOwner.Poisoned ||
+                !cleanupFailureOwner.ScopeActive || !cleanupFailureOwner.UncertainTokens.Contains(IntPtr.Zero) ||
+                cleanupProcessCreations != 0 || cleanupPostCreation != 0)
+                throw new InvalidOperationException("Acquisition cleanup failure lost either error, failed to poison ownership, or permitted process creation.");
+            bool cleanupAdmissionRejected = false;
+            try { cleanupFailureOwner.RequireAdmission(); }
+            catch (InvalidOperationException) { cleanupAdmissionRejected = true; }
+            if (!cleanupAdmissionRejected)
+                throw new InvalidOperationException("Owner admitted new work after uncertain acquisition cleanup.");
+            Console.WriteLine("TestPrivilegeScope token-acquisition-cleanup-failure PASS (synthetic)");
 
             var primary = new InvalidOperationException("synthetic process-creation failure");
             var restoration = new InvalidOperationException("synthetic privilege-restoration failure");
@@ -3089,21 +3132,6 @@ public static class WeDecentIdentityProcess
         $evidenceLiteral = $EvidencePath.Replace("'", "''")
         $journalLiteral = $JournalPath.Replace("'", "''")
         $sidLiteral = $ExpectedSid.Replace("'", "''")
-        $probe = @(
-            '$identity = [Security.Principal.WindowsIdentity]::GetCurrent()'
-            '$sid = $identity.User.Value'
-            '$logonSid = @($identity.Groups | ForEach-Object { $_.Value } | Where-Object { $_ -like ''S-1-5-5-*'' } | Select-Object -First 1)'
-            "if (`$sid -ne '$sidLiteral' -or `$logonSid.Count -ne 1) { exit 20 }"
-            "[IO.File]::WriteAllText('$evidenceLiteral', (`$sid + '|' + `$logonSid[0]))"
-            'try {'
-            "    [IO.File]::AppendAllText('$journalLiteral', 'unauthorized mutation')"
-            '    exit 0'
-            '} catch [UnauthorizedAccessException] {'
-            '    exit 42'
-            '} catch {'
-            '    exit 43'
-            '}'
-        ) -join [Environment]::NewLine
         $probe = @(
             '$i=[Security.Principal.WindowsIdentity]::GetCurrent();$s=$i.User.Value'
             '$l=@($i.Groups|%{$_.Value}|?{$_ -like ''S-1-5-5-*''}|select -First 1)'
