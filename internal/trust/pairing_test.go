@@ -93,3 +93,30 @@ func TestConsumePairingSecretRejectsMalformedState(t *testing.T) {
 		t.Fatalf("malformed state result = (%v, %v), want (false, nil)", ok, err)
 	}
 }
+
+func TestConsumedSecretStaysConsumedWhenTrustPersistenceFails(t *testing.T) {
+	dir := t.TempDir()
+	secret, err := RotatePairingSecret(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storePath := filepath.Join(dir, "trusted-clients.json")
+	store, err := Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(storePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	consumed, err := ConsumePairingSecret(dir, secret)
+	if err != nil || !consumed {
+		t.Fatalf("consume result = (%v, %v), want (true, nil)", consumed, err)
+	}
+	if err := store.Put(Peer{ID: "wd_aaaaaaaaaaaaaaaa", Name: "client", Fingerprint: "SHA256:test"}); err == nil {
+		t.Fatal("trust persistence unexpectedly succeeded")
+	}
+	if consumed, err := ConsumePairingSecret(dir, secret); err != nil || consumed {
+		t.Fatalf("secret after trust persistence failure = (%v, %v), want (false, nil)", consumed, err)
+	}
+}
