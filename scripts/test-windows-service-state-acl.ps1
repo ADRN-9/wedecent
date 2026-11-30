@@ -155,17 +155,34 @@ try {
     Write-Host "SCM service $serviceName reached running state and opened the migrated state directory under SID $serviceSid."
 } finally {
     $env:WEDECENT_SERVICE_STATE_DIR = $oldStateDir
-    if ($serviceInstalled) {
-        & $agentExe service stop "--service-name=$serviceName" 2>$null | Out-Null
-        & $agentExe service uninstall "--service-name=$serviceName" 2>$null | Out-Null
+    try {
+        if ($serviceInstalled) {
+            & $agentExe service stop "--service-name=$serviceName" 2>$null | Out-Null
+            & $agentExe service uninstall "--service-name=$serviceName" 2>$null | Out-Null
+        }
+    } catch {
+        Write-Warning "SCM service cleanup failed: $($_.Exception.Message)"
     }
-    if ($null -ne $hadServiceLogonRight -and -not $hadServiceLogonRight -and $user) {
-        Set-ServiceLogonRight -Sid $user.SID.Value -Present $false
+    try {
+        if ($null -ne $hadServiceLogonRight -and -not $hadServiceLogonRight -and $user) {
+            Set-ServiceLogonRight -Sid $user.SID.Value -Present $false
+        }
+    } catch {
+        Write-Warning "Service-logon-right cleanup failed: $($_.Exception.Message)"
     }
-    Remove-Item -LiteralPath $testBinary, $agentExe, $stdout, $stderr -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $stateDir, $probeRoot, $probeAlias -Recurse -Force -ErrorAction SilentlyContinue
-    if ($user) { Remove-LocalUser -Name $name -ErrorAction SilentlyContinue }
-    $passwordText = $null
-    $password = $null
-    $credential = $null
+    try {
+        Remove-Item -LiteralPath $testBinary, $agentExe, $stdout, $stderr -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $stateDir, $probeRoot, $probeAlias -Recurse -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-Warning "Temporary state cleanup failed: $($_.Exception.Message)"
+    }
+    try {
+        if ($user) { Remove-LocalUser -Name $name -ErrorAction SilentlyContinue }
+    } catch {
+        Write-Warning "Temporary service account cleanup failed: $($_.Exception.Message)"
+    } finally {
+        $passwordText = $null
+        $password = $null
+        $credential = $null
+    }
 }
