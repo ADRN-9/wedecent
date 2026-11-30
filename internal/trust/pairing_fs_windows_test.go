@@ -3,12 +3,12 @@
 package trust
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"golang.org/x/sys/windows"
+	"wedecent.com/wedecent/internal/testutil"
 )
 
 func TestPairingStateDirectoryHasRestrictedACL(t *testing.T) {
