@@ -100,7 +100,7 @@ func openWindowsPath(path string, access uint32, creation uint32, flags uint32) 
 	}
 	handle, err := windows.CreateFile(name, access|windows.READ_CONTROL|windows.WRITE_DAC, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, creation, flags|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
-		return windows.InvalidHandle, false, err
+		return windows.InvalidHandle, err
 	}
 	info := windows.ByHandleFileInformation{}
 	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
@@ -177,7 +177,7 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 }
 
 func lockWindowsFile(path string) (func(), error) {
-	h, _, err := openWindowsPath(path, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL)
+	h, err := openWindowsPath(path, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL)
 	if err != nil {
 		return nil, err
 	}
