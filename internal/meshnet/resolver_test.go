@@ -1,6 +1,7 @@
 package meshnet
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"context"
 	"errors"
 	"path/filepath"
@@ -17,7 +18,7 @@ const testFingerprint = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 func trustedResolverStore(t *testing.T, peer trust.Peer) *trust.Store {
 	t.Helper()
 
-	store, err := trust.Open(filepath.Join(t.TempDir(), "router-peers.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "router-peers.json"))
 	if err != nil {
 		t.Fatalf("trust.Open() error: %v", err)
 	}
@@ -30,7 +31,7 @@ func trustedResolverStore(t *testing.T, peer trust.Peer) *trust.Store {
 func TestTrustedPeerResolverRejectsUnknownPeer(t *testing.T) {
 	t.Parallel()
 
-	store, err := trust.Open(filepath.Join(t.TempDir(), "router-peers.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "router-peers.json"))
 	if err != nil {
 		t.Fatalf("trust.Open() error: %v", err)
 	}
