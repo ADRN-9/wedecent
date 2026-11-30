@@ -2046,12 +2046,19 @@ public static class WeDecentIdentityProcess
 
     private sealed class ProbePrivilegeScope : IDisposable
     {
+        private readonly LifetimeOwner owner;
+        private readonly int creatingThreadId;
         private IntPtr token;
-        private readonly System.Collections.Generic.List<TOKEN_PRIVILEGES> restore =
-            new System.Collections.Generic.List<TOKEN_PRIVILEGES>();
+        private bool closeDispositionUncertain;
+        private readonly System.Collections.Generic.List<TOKEN_PRIVILEGES> restore = new System.Collections.Generic.List<TOKEN_PRIVILEGES>();
+        private delegate int RestoreOne(TOKEN_PRIVILEGES original);
+        private delegate int CloseOne(IntPtr handle);
 
-        public ProbePrivilegeScope()
+        public ProbePrivilegeScope(LifetimeOwner lifetime)
         {
+            owner = lifetime;
+            creatingThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            owner.RequireAdmission();
             bool opened = OpenProcessToken(GetCurrentProcess(), 0x20 | 0x8, out token);
             int error = Marshal.GetLastWin32Error();
             if (!opened)
@@ -2060,13 +2067,16 @@ public static class WeDecentIdentityProcess
                 foreach (string name in ProbePrivileges) ReportPrivilege(name, "token-acquisition-failed", error);
                 return;
             }
-            try
+            try { foreach (string name in ProbePrivileges) Enable(name); }
+            catch (Exception initializationFailure)
             {
-                foreach (string name in ProbePrivileges) Enable(name);
-            }
-            catch
-            {
-                Dispose();
+                try { Dispose(); }
+                catch (Exception restorationFailure)
+                {
+                    throw new AggregateException("Privilege initialization and restoration both failed.",
+                        initializationFailure, restorationFailure);
+                }
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(initializationFailure).Throw();
                 throw;
             }
         }
@@ -2101,38 +2111,147 @@ public static class WeDecentIdentityProcess
             ReportPrivilege(name, "enabled-confirmed", 0);
         }
 
+        private static System.Collections.Generic.List<Exception> RestorePrivilegeState(
+            LifetimeOwner lifetime, IntPtr handle, System.Collections.Generic.List<TOKEN_PRIVILEGES> entries,
+            RestoreOne restoreOne, CloseOne closeOne, out bool closeAttempted, out bool closed)
+        {
+            var failures = new System.Collections.Generic.List<Exception>();
+            closeAttempted = false;
+            closed = false;
+            for (int i = entries.Count - 1; i >= 0; i--)
+            {
+                int error;
+                try { error = restoreOne(entries[i]); }
+                catch (Exception ex) { failures.Add(ex); continue; }
+                if (error != 0) failures.Add(new Win32Exception(error < 0 ? 0 : error, "Privilege restoration could not be confirmed."));
+            }
+            if (failures.Count != 0) { lifetime.PoisonToken(handle); return failures; }
+            closeAttempted = true;
+            int closeError;
+            try { closeError = closeOne(handle); }
+            catch (Exception ex) { closeError = -1; failures.Add(ex); }
+            if (closeError != 0)
+            {
+                if (failures.Count == 0) failures.Add(new Win32Exception(closeError < 0 ? 0 : closeError, "Privilege token close failed; handle disposition is uncertain."));
+                lifetime.PoisonToken(handle);
+                return failures;
+            }
+            closed = true;
+            lifetime.ConfirmTokenCleanup(handle);
+            return failures;
+        }
+
         public void Dispose()
         {
             if (token == IntPtr.Zero) return;
-            bool failed = false;
-            try
+            if (System.Threading.Thread.CurrentThread.ManagedThreadId != creatingThreadId)
             {
-                for (int i = restore.Count - 1; i >= 0; i--)
+                owner.PoisonToken(token);
+                throw new InvalidOperationException("Privilege scope must be restored on its creating thread.");
+            }
+            if (closeDispositionUncertain) throw new InvalidOperationException("Privilege token close disposition is uncertain; scope cannot be retried.");
+            bool closeAttempted, closed;
+            var failures = RestorePrivilegeState(owner, token, restore,
+                original =>
                 {
-                    TOKEN_PRIVILEGES original = restore[i];
                     TOKEN_PRIVILEGES requested = original;
                     requested.Privileges.Attributes &= 2;
                     bool ok = AdjustTokenPrivileges(token, false, ref requested, 0, IntPtr.Zero, IntPtr.Zero);
                     int error = Marshal.GetLastWin32Error();
-                    if (!ok || error != 0) { failed = true; continue; }
-                    try
-                    {
-                        uint actual;
-                        if (!ReadPrivilege(token, original.Privileges.Luid, out actual) ||
-                            (actual & 2) != (original.Privileges.Attributes & 2)) failed = true;
-                    }
-                    catch { failed = true; }
-                }
-            }
-            finally
-            {
-                if (!CloseHandle(token)) failed = true;
-                token = IntPtr.Zero;
-            }
-            if (failed) throw new InvalidOperationException("Isolation probe privilege restoration uncertain.");
+                    if (!ok) return error == 0 ? -1 : error;
+                    if (error != 0) return error;
+                    uint actual;
+                    if (!ReadPrivilege(token, original.Privileges.Luid, out actual) ||
+                        (actual & 2) != (original.Privileges.Attributes & 2)) return -1;
+                    return 0;
+                },
+                handle =>
+                {
+                    bool ok = CloseHandle(handle);
+                    int error = Marshal.GetLastWin32Error();
+                    return ok ? 0 : (error == 0 ? -1 : error);
+                }, out closeAttempted, out closed);
+            if (closed) token = IntPtr.Zero;
+            if (closeAttempted && !closed) closeDispositionUncertain = true;
+            if (failures.Count != 0) throw new AggregateException("Isolation probe privilege restoration uncertain.", failures);
             Console.WriteLine("Isolation probe privilege restoration confirmed.");
         }
+
+        public static void TestFailureInjection()
+        {
+            var entries = new System.Collections.Generic.List<TOKEN_PRIVILEGES>();
+            entries.Add(new TOKEN_PRIVILEGES());
+            IntPtr syntheticToken = new IntPtr(501);
+            var primary = new InvalidOperationException("synthetic initialization failure");
+            var cleanup = new InvalidOperationException("synthetic restoration failure");
+            Exception combined;
+            try
+            {
+                try { throw primary; }
+                catch (Exception initializationFailure)
+                {
+                    try { throw cleanup; }
+                    catch (Exception restorationFailure)
+                    {
+                        throw new AggregateException("Privilege initialization and restoration both failed.",
+                            initializationFailure, restorationFailure);
+                    }
+                }
+            }
+            catch (Exception ex) { combined = ex; }
+            var aggregate = combined as AggregateException;
+            if (aggregate == null || aggregate.InnerExceptions.Count != 2 ||
+                aggregate.InnerExceptions[0] != primary || aggregate.InnerExceptions[1] != cleanup)
+                throw new InvalidOperationException("Initialization failure was not preserved with restoration failure.");
+
+            Exception operationFailure = new TimeoutException("synthetic operation failure");
+            Exception cleanupFailure = new InvalidOperationException("synthetic cleanup failure");
+            var both = CombineFailure(operationFailure, cleanupFailure) as AggregateException;
+            if (both == null || both.InnerExceptions[0] != operationFailure || both.InnerExceptions[1] != cleanupFailure)
+                throw new InvalidOperationException("Operation failure was not preserved with cleanup failure.");
+
+            var owner = new LifetimeOwner();
+            bool closeAttempted, closed;
+            var failed = RestorePrivilegeState(owner, syntheticToken, entries, entry => 5,
+                handle => { throw new InvalidOperationException("close must not run before restoration succeeds"); },
+                out closeAttempted, out closed);
+            if (failed.Count != 1 || closeAttempted || closed || !owner.Poisoned)
+                throw new InvalidOperationException("Uncertain restoration did not poison owner.");
+            bool rejected = false;
+            try { owner.RequireAdmission(); } catch (InvalidOperationException) { rejected = true; }
+            if (!rejected) throw new InvalidOperationException("Poisoned privilege owner admitted new work.");
+
+            var recovered = RestorePrivilegeState(owner, syntheticToken, entries, entry => 0,
+                handle => 0, out closeAttempted, out closed);
+            if (recovered.Count != 0 || !closeAttempted || !closed || owner.Poisoned)
+                throw new InvalidOperationException("Confirmed restoration and cleanup did not permit reuse.");
+            owner.RequireAdmission();
+
+            var closeOwner = new LifetimeOwner();
+            var closeFailure = RestorePrivilegeState(closeOwner, new IntPtr(502), entries, entry => 0,
+                handle => 5, out closeAttempted, out closed);
+            if (closeFailure.Count != 1 || !closeAttempted || closed || !closeOwner.Poisoned)
+                throw new InvalidOperationException("Native close failure was not retained fail-closed.");
+            rejected = false;
+            try { closeOwner.RequireAdmission(); } catch (InvalidOperationException) { rejected = true; }
+            if (!rejected) throw new InvalidOperationException("Owner admitted after uncertain native close.");
+
+            bool disposed = false, waited = false;
+            ExecuteWithTemporaryPrivileges(() => new TestDisposable(() => disposed = true),
+                () => { if (disposed) throw new InvalidOperationException("Scope disposed before create."); },
+                () => { if (!disposed) throw new InvalidOperationException("Wait ran before privilege restoration."); waited = true; });
+            if (!waited) throw new InvalidOperationException("Privilege-scope ordering test did not wait.");
+            Console.WriteLine("TestPrivilegeRestoration deterministic-failure-injection PASS (synthetic)");
+        }
     }
+
+    private sealed class TestDisposable : IDisposable
+    {
+        private readonly Action onDispose;
+        public TestDisposable(Action callback) { onDispose = callback; }
+        public void Dispose() { onDispose(); }
+    }
+
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
@@ -2154,6 +2273,18 @@ public static class WeDecentIdentityProcess
             new System.Collections.Generic.List<OwnedChild>();
         public readonly System.Collections.Generic.List<IntPtr> UncertainTokens =
             new System.Collections.Generic.List<IntPtr>();
+
+        public void PoisonToken(IntPtr token)
+        {
+            Poisoned = true;
+            if (!UncertainTokens.Contains(token)) UncertainTokens.Add(token);
+        }
+
+        public void ConfirmTokenCleanup(IntPtr token)
+        {
+            UncertainTokens.Remove(token);
+            if (UncertainTokens.Count == 0 && Quarantine.Count == 0) Poisoned = false;
+        }
 
         public void RequireAdmission()
         {
@@ -2200,6 +2331,17 @@ public static class WeDecentIdentityProcess
     private static Exception CombineFailure(Exception primary, Exception cleanup)
     {
         return primary == null ? cleanup : new AggregateException("Test operation and cleanup failed.", primary, cleanup);
+    }
+
+    private static void ExecuteWithTemporaryPrivileges(Func<IDisposable> scopeFactory, Action create, Action afterCreate)
+    {
+        using (scopeFactory()) create();
+        afterCreate();
+    }
+
+    private static void CreateWithTemporaryPrivileges(LifetimeOwner owner, Action create)
+    {
+        ExecuteWithTemporaryPrivileges(() => new ProbePrivilegeScope(owner), create, () => { });
     }
 
     private static void ConfirmTermination(OwnedChild child, Func<IntPtr, uint, uint> wait, Func<IntPtr, int> terminate)
@@ -2369,6 +2511,11 @@ public static class WeDecentIdentityProcess
         Console.WriteLine("TestChildOwnership " + name + " PASS (synthetic)");
     }
 
+    public static void TestFailureInjection()
+    {
+        ProbePrivilegeScope.TestFailureInjection();
+    }
+
     public static void TestChildLifetime()
     {
         TestOwnershipCase("already-exited", 0, 0, 0, 0, false);
@@ -2397,62 +2544,59 @@ public static class WeDecentIdentityProcess
         Exception failure = null;
         IntPtr token;
         if (!LogonUser(user, domain, password, 2, 0, out token))
-            throw new Win32Exception(Marshal.GetLastWin32Error(), "LogonUser failed for the isolated test identity.");
-
+        {
+            int error = Marshal.GetLastWin32Error();
+            throw new Win32Exception(error, "LogonUser failed for the isolated test identity.");
+        }
         try
         {
             STARTUPINFO startup = new STARTUPINFO();
             startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
             StringBuilder commandLine = new StringBuilder("\"" + executable + "\" " + arguments);
             const uint CREATE_NO_WINDOW = 0x08000000;
-            using (new ProbePrivilegeScope())
+            int exitCode;
+            ExecuteWithTemporaryPrivileges(() => new ProbePrivilegeScope(lifetimeOwner), () =>
             {
-            if (!CreateProcessWithTokenW(token, 0, executable, commandLine, CREATE_NO_WINDOW,
-                IntPtr.Zero, workingDirectory, ref startup, out process))
-            {
-                int tokenError = Marshal.GetLastWin32Error();
-                if (!CreateProcessAsUserW(token, executable, commandLine, IntPtr.Zero, IntPtr.Zero, false,
-                    CREATE_NO_WINDOW, IntPtr.Zero, workingDirectory, ref startup, out process))
+                if (!CreateProcessWithTokenW(token, 0, executable, commandLine, CREATE_NO_WINDOW,
+                    IntPtr.Zero, workingDirectory, ref startup, out process))
                 {
-                    int userError = Marshal.GetLastWin32Error();
-                    throw new Win32Exception(userError, "CreateProcessWithTokenW failed with " + tokenError +
-                        " and CreateProcessAsUserW failed with " + userError + " for the isolated test identity.");
+                    int tokenError = Marshal.GetLastWin32Error();
+                    if (!CreateProcessAsUserW(token, executable, commandLine, IntPtr.Zero, IntPtr.Zero, false,
+                        CREATE_NO_WINDOW, IntPtr.Zero, workingDirectory, ref startup, out process))
+                    {
+                        int userError = Marshal.GetLastWin32Error();
+                        throw new Win32Exception(userError, "CreateProcessWithTokenW failed with " + tokenError +
+                            " and CreateProcessAsUserW failed with " + userError + " for the isolated test identity.");
+                    }
                 }
-            }
-
-            try
+            }, () =>
             {
                 uint wait = WaitOwned(process.hProcess, 120000);
-                if (wait != 0)
+                if (wait != 0) throw new TimeoutException("Isolated identity process did not exit within 120 seconds.");
+                uint code;
+                if (!GetExitCodeProcess(process.hProcess, out code))
                 {
-                    throw new TimeoutException("Isolated identity process did not exit within 120 seconds.");
+                    int error = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(error, "GetExitCodeProcess failed for the isolated test identity.");
                 }
-                uint exitCode;
-                if (!GetExitCodeProcess(process.hProcess, out exitCode))
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "GetExitCodeProcess failed for the isolated test identity.");
-                return checked((int)exitCode);
-            }
-            catch (Exception ex)
-            {
-                failure = ex;
-                throw;
-            }
-            }
+                exitCode = checked((int)code);
+            });
+            return exitCode;
         }
-        catch (Exception ex)
-        {
-            failure = ex;
-            throw;
-        }
+        catch (Exception ex) { failure = ex; throw; }
         finally
         {
             Exception cleanup = null;
             CleanupOwned(ref process, ref cleanup);
-            if (token != IntPtr.Zero && !CloseHandle(token))
+            if (token != IntPtr.Zero)
             {
-                lifetimeOwner.Poisoned = true;
-                    lifetimeOwner.UncertainTokens.Add(token);
-                cleanup = CombineFailure(cleanup, new Win32Exception(Marshal.GetLastWin32Error(), "Test token close failed."));
+                bool closed = CloseHandle(token);
+                int error = Marshal.GetLastWin32Error();
+                if (!closed)
+                {
+                    lifetimeOwner.PoisonToken(token);
+                    cleanup = CombineFailure(cleanup, new Win32Exception(error, "Test token close failed."));
+                }
             }
             if (cleanup != null) throw CombineFailure(failure, cleanup);
         }
@@ -2470,55 +2614,65 @@ public static class WeDecentIdentityProcess
         try
         {
             if (!LogonUser(user, domain, password, 2, 0, out firstToken))
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "First service-account logon failed.");
-            if (!LogonUser(user, domain, password, 2, 0, out secondToken))
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Second service-account logon failed.");
-            using (new ProbePrivilegeScope())
             {
+                int error = Marshal.GetLastWin32Error();
+                throw new Win32Exception(error, "First service-account logon failed.");
+            }
+            if (!LogonUser(user, domain, password, 2, 0, out secondToken))
+            {
+                int error = Marshal.GetLastWin32Error();
+                throw new Win32Exception(error, "Second service-account logon failed.");
+            }
             STARTUPINFO startup = new STARTUPINFO();
             startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
             StringBuilder targetCommand = new StringBuilder("\"" + targetExecutable + "\" " + targetArguments);
-            if (!CreateProcessWithTokenW(firstToken, 0, targetExecutable, targetCommand, 0x08000000,
-                IntPtr.Zero, workingDirectory, ref startup, out target))
+            CreateWithTemporaryPrivileges(lifetimeOwner, () =>
             {
-                int tokenError = Marshal.GetLastWin32Error();
-                if (!CreateProcessAsUserW(firstToken, targetExecutable, targetCommand, IntPtr.Zero, IntPtr.Zero, false,
-                    0x08000000, IntPtr.Zero, workingDirectory, ref startup, out target))
+                if (!CreateProcessWithTokenW(firstToken, 0, targetExecutable, targetCommand, 0x08000000,
+                    IntPtr.Zero, workingDirectory, ref startup, out target))
+                {
+                    int tokenError = Marshal.GetLastWin32Error();
+                    if (!CreateProcessAsUserW(firstToken, targetExecutable, targetCommand, IntPtr.Zero, IntPtr.Zero, false,
+                        0x08000000, IntPtr.Zero, workingDirectory, ref startup, out target))
                     {
-                    int userError = Marshal.GetLastWin32Error();
-                    throw new Win32Exception(userError, "First-session process creation failed; token error " + tokenError + "; user error " + userError + ".");
+                        int userError = Marshal.GetLastWin32Error();
+                        throw new Win32Exception(userError, "First-session process creation failed; token error " + tokenError + "; user error " + userError + ".");
+                    }
                 }
-            }
+            });
+
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE", "1");
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_TARGET_PID", target.dwProcessId.ToString());
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_EXPECTED_IMAGE", targetExecutable);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_EVIDENCE", evidencePath);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_BOUNDARY", "session");
             StringBuilder probeCommand = new StringBuilder("\"" + probeExecutable + "\" " + probeArguments);
-            if (!CreateProcessWithTokenW(secondToken, 0, probeExecutable, probeCommand, 0x08000000,
-                IntPtr.Zero, workingDirectory, ref startup, out probe))
+            CreateWithTemporaryPrivileges(lifetimeOwner, () =>
             {
-                int tokenError = Marshal.GetLastWin32Error();
-                if (!CreateProcessAsUserW(secondToken, probeExecutable, probeCommand, IntPtr.Zero, IntPtr.Zero, false,
-                    0x08000000, IntPtr.Zero, workingDirectory, ref startup, out probe))
+                if (!CreateProcessWithTokenW(secondToken, 0, probeExecutable, probeCommand, 0x08000000,
+                    IntPtr.Zero, workingDirectory, ref startup, out probe))
+                {
+                    int tokenError = Marshal.GetLastWin32Error();
+                    if (!CreateProcessAsUserW(secondToken, probeExecutable, probeCommand, IntPtr.Zero, IntPtr.Zero, false,
+                        0x08000000, IntPtr.Zero, workingDirectory, ref startup, out probe))
                     {
-                    int userError = Marshal.GetLastWin32Error();
-                    throw new Win32Exception(userError, "Second-session validator creation failed; token error " + tokenError + "; user error " + userError + ".");
+                        int userError = Marshal.GetLastWin32Error();
+                        throw new Win32Exception(userError, "Second-session validator creation failed; token error " + tokenError + "; user error " + userError + ".");
+                    }
                 }
-            }
+            });
+
             uint wait = WaitOwned(probe.hProcess, 120000);
             if (wait != 0) throw new TimeoutException("Second-session wd-agent validator timed out.");
             uint exitCode;
             if (!GetExitCodeProcess(probe.hProcess, out exitCode))
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not read second-session validator exit code.");
-            return checked((int)exitCode);
+            {
+                int error = Marshal.GetLastWin32Error();
+                throw new Win32Exception(error, "Could not read second-session validator exit code.");
             }
+            return checked((int)exitCode);
         }
-        catch (Exception ex)
-        {
-            failure = ex;
-            throw;
-        }
+        catch (Exception ex) { failure = ex; throw; }
         finally
         {
             Exception cleanup = null;
@@ -2529,14 +2683,17 @@ public static class WeDecentIdentityProcess
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_EXPECTED_IMAGE", null);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_EVIDENCE", null);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_BOUNDARY", null);
-            foreach (IntPtr token in new IntPtr[] { firstToken, secondToken })
+            foreach (IntPtr handle in new IntPtr[] { firstToken, secondToken })
             {
-                if (token != IntPtr.Zero && !CloseHandle(token))
+                if (handle != IntPtr.Zero)
                 {
+                    bool closed = CloseHandle(handle);
                     int error = Marshal.GetLastWin32Error();
-                    lifetimeOwner.Poisoned = true;
-                    lifetimeOwner.UncertainTokens.Add(token);
-                    cleanup = CombineFailure(cleanup, new Win32Exception(error, "Test token close failed."));
+                    if (!closed)
+                    {
+                        lifetimeOwner.PoisonToken(handle);
+                        cleanup = CombineFailure(cleanup, new Win32Exception(error, "Test token close failed."));
+                    }
                 }
             }
             if (cleanup != null) throw CombineFailure(failure, cleanup);
@@ -2546,6 +2703,7 @@ public static class WeDecentIdentityProcess
 '@
     }
     [WeDecentIdentityProcess]::TestPrivilegeClassifications()
+    [WeDecentIdentityProcess]::TestFailureInjection()
     [WeDecentIdentityProcess]::TestChildLifetime()
     function Invoke-ServiceIdentityIsolationProbe {
         param([string]$EvidencePath, [string]$JournalPath, [string]$ExpectedSid)
