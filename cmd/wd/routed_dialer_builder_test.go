@@ -11,7 +11,7 @@ import (
 )
 
 func TestBuildRoutedDialerUsesDedicatedRouterTrust(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	id, err := identity.Ensure(stateDir, "source")
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +65,7 @@ func TestBuildRoutedDialerUsesDedicatedRouterTrust(t *testing.T) {
 }
 
 func TestBuildRoutedDialerRejectsRouterMismatch(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	id, err := identity.Ensure(stateDir, "source")
 	if err != nil {
 		t.Fatal(err)
