@@ -68,3 +68,76 @@ func TestPairingRejectsBroadWindowsStateDACL(t *testing.T) {
 		t.Fatal("expected broad Windows state DACL rejection")
 	}
 }
+
+func TestPairingRejectsWindowsSecretAndLockReparsePoints(t *testing.T) {
+	t.Run("secret", func(t *testing.T) {
+		dir := t.TempDir()
+		secret, err := RotatePairingSecret(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "pairing-secret.sha256")
+		target := filepath.Join(dir, "secret-target")
+		if err := os.Rename(path, target); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Skipf("file symlink unavailable: %v", err)
+		}
+		if ok, err := ConsumePairingSecret(dir, secret); err == nil || ok {
+			t.Fatalf("secret reparse-point consume = (%v, %v), want error", ok, err)
+		}
+	})
+	t.Run("lock", func(t *testing.T) {
+		dir := t.TempDir()
+		secret, err := RotatePairingSecret(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "pairing-secret.sha256.lock")
+		target := filepath.Join(dir, "lock-target")
+		if err := os.WriteFile(target, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, path); err != nil {
+			t.Skipf("file symlink unavailable: %v", err)
+		}
+		if ok, err := ConsumePairingSecret(dir, secret); err == nil || ok {
+			t.Fatalf("lock reparse-point consume = (%v, %v), want error", ok, err)
+		}
+	})
+}
+
+func TestPairingRejectsWindowsSecretAndLockHardLinks(t *testing.T) {
+	t.Run("secret", func(t *testing.T) {
+		dir := t.TempDir()
+		secret, err := RotatePairingSecret(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "pairing-secret.sha256")
+		if err := os.Link(path, filepath.Join(dir, "secret-hardlink")); err != nil {
+			t.Skipf("hard links unavailable: %v", err)
+		}
+		if ok, err := ConsumePairingSecret(dir, secret); err == nil || ok {
+			t.Fatalf("secret hard-link consume = (%v, %v), want error", ok, err)
+		}
+	})
+	t.Run("lock", func(t *testing.T) {
+		dir := t.TempDir()
+		secret, err := RotatePairingSecret(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "pairing-secret.sha256.lock")
+		if err := os.Link(path, filepath.Join(dir, "lock-hardlink")); err != nil {
+			t.Skipf("hard links unavailable: %v", err)
+		}
+		if ok, err := ConsumePairingSecret(dir, secret); err == nil || ok {
+			t.Fatalf("lock hard-link consume = (%v, %v), want error", ok, err)
+		}
+	})
+}
