@@ -2558,7 +2558,7 @@ public static class WeDecentIdentityProcess
             startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
             StringBuilder commandLine = new StringBuilder("\"" + executable + "\" " + arguments);
             const uint CREATE_NO_WINDOW = 0x08000000;
-            int exitCode;
+            int exitCode = 0;
             ExecuteWithTemporaryPrivileges(() => new ProbePrivilegeScope(lifetimeOwner), () =>
             {
                 if (!CreateProcessWithTokenW(token, 0, executable, commandLine, CREATE_NO_WINDOW,
