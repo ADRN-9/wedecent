@@ -1981,21 +1981,157 @@ public static class WeDecentIdentityProcess
     private static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll, ref TOKEN_PRIVILEGES newState,
         uint bufferLength, IntPtr previousState, IntPtr returnLength);
 
-    private static void EnablePrivilege(string name)
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(IntPtr token, int informationClass, IntPtr buffer, int length, out int returned);
+
+    private static readonly string[] ProbePrivileges = {
+        "SeImpersonatePrivilege", "SeIncreaseQuotaPrivilege", "SeAssignPrimaryTokenPrivilege"
+    };
+
+    private static void ReportPrivilege(string name, string status, int error)
     {
-        IntPtr processToken;
-        if (!OpenProcessToken(GetCurrentProcess(), 0x20 | 0x8, out processToken)) return;
+        Console.WriteLine("Isolation probe privilege {0}: {1}; native error={2}", name, status, error);
+    }
+
+    private static string ClassifyPrivilege(bool present, uint attributes)
+    {
+        if (!present) return "absent";
+        return (attributes & 2) != 0 ? "enabled" : "disabled";
+    }
+
+    public static void TestPrivilegeClassifications()
+    {
+        if (ClassifyPrivilege(false, 0) != "absent" ||
+            ClassifyPrivilege(true, 0) != "disabled" ||
+            ClassifyPrivilege(true, 1) != "disabled" ||
+            ClassifyPrivilege(true, 2) != "enabled" ||
+            ClassifyPrivilege(true, 3) != "enabled")
+            throw new InvalidOperationException("Privilege classification regression.");
+        Console.WriteLine("Isolation probe privilege classification regression passed.");
+    }
+
+    private static bool ReadPrivilege(IntPtr token, LUID luid, out uint attributes)
+    {
+        attributes = 0;
+        int size;
+        bool sized = GetTokenInformation(token, 3, IntPtr.Zero, 0, out size);
+        int error = Marshal.GetLastWin32Error();
+        if (sized || error != 122 || size < 4 || size > 1048576)
+            throw new InvalidOperationException("Token privilege size query failed: " + error);
+        IntPtr buffer = Marshal.AllocHGlobal(size);
         try
         {
-            LUID luid;
-            if (!LookupPrivilegeValue(null, name, out luid)) return;
-            TOKEN_PRIVILEGES privileges = new TOKEN_PRIVILEGES();
-            privileges.PrivilegeCount = 1;
-            privileges.Privileges.Luid = luid;
-            privileges.Privileges.Attributes = 0x2;
-            AdjustTokenPrivileges(processToken, false, ref privileges, 0, IntPtr.Zero, IntPtr.Zero);
+            int returned;
+            bool ok = GetTokenInformation(token, 3, buffer, size, out returned);
+            error = Marshal.GetLastWin32Error();
+            if (!ok || returned < 4 || returned > size)
+                throw new InvalidOperationException("Token privilege query failed: " + error);
+            int count = Marshal.ReadInt32(buffer);
+            if (count < 0 || count > (returned - 4) / 12)
+                throw new InvalidOperationException("Invalid token privilege count.");
+            bool found = false;
+            for (int i = 0; i < count; i++)
+            {
+                int offset = 4 + 12 * i;
+                if (unchecked((uint)Marshal.ReadInt32(buffer, offset)) != luid.LowPart ||
+                    Marshal.ReadInt32(buffer, offset + 4) != luid.HighPart) continue;
+                if (found) throw new InvalidOperationException("Duplicate token privilege.");
+                found = true;
+                attributes = unchecked((uint)Marshal.ReadInt32(buffer, offset + 8));
+            }
+            return found;
         }
-        finally { CloseHandle(processToken); }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private sealed class ProbePrivilegeScope : IDisposable
+    {
+        private IntPtr token;
+        private readonly System.Collections.Generic.List<TOKEN_PRIVILEGES> restore =
+            new System.Collections.Generic.List<TOKEN_PRIVILEGES>();
+
+        public ProbePrivilegeScope()
+        {
+            bool opened = OpenProcessToken(GetCurrentProcess(), 0x20 | 0x8, out token);
+            int error = Marshal.GetLastWin32Error();
+            if (!opened)
+            {
+                token = IntPtr.Zero;
+                foreach (string name in ProbePrivileges) ReportPrivilege(name, "token-acquisition-failed", error);
+                return;
+            }
+            try
+            {
+                foreach (string name in ProbePrivileges) Enable(name);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        private void Enable(string name)
+        {
+            LUID luid;
+            bool lookedUp = LookupPrivilegeValue(null, name, out luid);
+            int error = Marshal.GetLastWin32Error();
+            if (!lookedUp) { ReportPrivilege(name, "lookup-failed", error); return; }
+            uint attributes;
+            bool present = ReadPrivilege(token, luid, out attributes);
+            string status = ClassifyPrivilege(present, attributes);
+            if (!present) { ReportPrivilege(name, status, 0); return; }
+            if (status == "enabled") { ReportPrivilege(name, "already-enabled", 0); return; }
+            ReportPrivilege(name, "present-disabled", 0);
+            TOKEN_PRIVILEGES original = new TOKEN_PRIVILEGES();
+            original.PrivilegeCount = 1;
+            original.Privileges.Luid = luid;
+            original.Privileges.Attributes = attributes;
+            restore.Add(original);
+            TOKEN_PRIVILEGES requested = original;
+            requested.Privileges.Attributes = 2;
+            bool adjusted = AdjustTokenPrivileges(token, false, ref requested, 0, IntPtr.Zero, IntPtr.Zero);
+            error = Marshal.GetLastWin32Error();
+            if (!adjusted) { ReportPrivilege(name, "adjustment-failed", error); return; }
+            if (error == 1300) { ReportPrivilege(name, "not-all-assigned", error); return; }
+            if (error != 0) { ReportPrivilege(name, "unexpected-adjustment-status", error); return; }
+            uint actual;
+            if (!ReadPrivilege(token, luid, out actual) || (actual & 2) == 0)
+                throw new InvalidOperationException("Privilege adjustment could not be confirmed: " + name);
+            ReportPrivilege(name, "enabled-confirmed", 0);
+        }
+
+        public void Dispose()
+        {
+            if (token == IntPtr.Zero) return;
+            bool failed = false;
+            try
+            {
+                for (int i = restore.Count - 1; i >= 0; i--)
+                {
+                    TOKEN_PRIVILEGES original = restore[i];
+                    TOKEN_PRIVILEGES requested = original;
+                    requested.Privileges.Attributes &= 2;
+                    bool ok = AdjustTokenPrivileges(token, false, ref requested, 0, IntPtr.Zero, IntPtr.Zero);
+                    int error = Marshal.GetLastWin32Error();
+                    if (!ok || error != 0) { failed = true; continue; }
+                    try
+                    {
+                        uint actual;
+                        if (!ReadPrivilege(token, original.Privileges.Luid, out actual) ||
+                            (actual & 2) != (original.Privileges.Attributes & 2)) failed = true;
+                    }
+                    catch { failed = true; }
+                }
+            }
+            finally
+            {
+                if (!CloseHandle(token)) failed = true;
+                token = IntPtr.Zero;
+            }
+            if (failed) throw new InvalidOperationException("Isolation probe privilege restoration uncertain.");
+            Console.WriteLine("Isolation probe privilege restoration confirmed.");
+        }
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -2023,9 +2159,8 @@ public static class WeDecentIdentityProcess
             PROCESS_INFORMATION process;
             StringBuilder commandLine = new StringBuilder("\"" + executable + "\" " + arguments);
             const uint CREATE_NO_WINDOW = 0x08000000;
-            EnablePrivilege("SeImpersonatePrivilege");
-            EnablePrivilege("SeIncreaseQuotaPrivilege");
-            EnablePrivilege("SeAssignPrimaryTokenPrivilege");
+            using (new ProbePrivilegeScope())
+            {
             if (!CreateProcessWithTokenW(token, 0, executable, commandLine, CREATE_NO_WINDOW,
                 IntPtr.Zero, workingDirectory, ref startup, out process))
             {
@@ -2057,6 +2192,7 @@ public static class WeDecentIdentityProcess
                 if (process.hThread != IntPtr.Zero) CloseHandle(process.hThread);
                 if (process.hProcess != IntPtr.Zero) CloseHandle(process.hProcess);
             }
+            }
         }
         finally
         {
@@ -2077,9 +2213,8 @@ public static class WeDecentIdentityProcess
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "First service-account logon failed.");
             if (!LogonUser(user, domain, password, 2, 0, out secondToken))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Second service-account logon failed.");
-            EnablePrivilege("SeImpersonatePrivilege");
-            EnablePrivilege("SeIncreaseQuotaPrivilege");
-            EnablePrivilege("SeAssignPrimaryTokenPrivilege");
+            using (new ProbePrivilegeScope())
+            {
             STARTUPINFO startup = new STARTUPINFO();
             startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
             StringBuilder targetCommand = new StringBuilder("\"" + targetExecutable + "\" " + targetArguments);
@@ -2089,7 +2224,10 @@ public static class WeDecentIdentityProcess
                 int tokenError = Marshal.GetLastWin32Error();
                 if (!CreateProcessAsUserW(firstToken, targetExecutable, targetCommand, IntPtr.Zero, IntPtr.Zero, false,
                     0x08000000, IntPtr.Zero, workingDirectory, ref startup, out target))
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "First-session process creation failed; token error " + tokenError + ".");
+                    {
+                    int userError = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(userError, "First-session process creation failed; token error " + tokenError + "; user error " + userError + ".");
+                }
             }
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE", "1");
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_TARGET_PID", target.dwProcessId.ToString());
@@ -2103,7 +2241,10 @@ public static class WeDecentIdentityProcess
                 int tokenError = Marshal.GetLastWin32Error();
                 if (!CreateProcessAsUserW(secondToken, probeExecutable, probeCommand, IntPtr.Zero, IntPtr.Zero, false,
                     0x08000000, IntPtr.Zero, workingDirectory, ref startup, out probe))
-                    throw new Win32Exception(Marshal.GetLastWin32Error(), "Second-session validator creation failed; token error " + tokenError + ".");
+                    {
+                    int userError = Marshal.GetLastWin32Error();
+                    throw new Win32Exception(userError, "Second-session validator creation failed; token error " + tokenError + "; user error " + userError + ".");
+                }
             }
             uint wait = WaitForSingleObject(probe.hProcess, 120000);
             if (wait != 0) throw new TimeoutException("Second-session wd-agent validator timed out.");
@@ -2111,6 +2252,7 @@ public static class WeDecentIdentityProcess
             if (!GetExitCodeProcess(probe.hProcess, out exitCode))
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not read second-session validator exit code.");
             return checked((int)exitCode);
+            }
         }
         finally
         {
@@ -2130,6 +2272,7 @@ public static class WeDecentIdentityProcess
 }
 '@
     }
+    [WeDecentIdentityProcess]::TestPrivilegeClassifications()
     function Invoke-ServiceIdentityIsolationProbe {
         param([string]$EvidencePath, [string]$JournalPath, [string]$ExpectedSid)
         [IO.File]::WriteAllText($EvidencePath, '')
@@ -2226,6 +2369,7 @@ public static class WeDecentIdentityProcess
     } catch [System.ComponentModel.Win32Exception] {
         if ($_.Exception.NativeErrorCode -ne 1314) { throw }
         $identityIsolationAvailable = $false
+        Write-Warning ('Isolation process creation native error: ' + $_.Exception.NativeErrorCode)
         Write-Warning 'Cross-user/session process isolation probe skipped: hosted Windows runner lacks the process-token privileges required to create a child under the authenticated service identity. Run this test on the persistent privileged Windows VM.'
     }
     $journalAfterIsolation = Get-Content -LiteralPath $writerJournalPath -Raw | ConvertFrom-Json
