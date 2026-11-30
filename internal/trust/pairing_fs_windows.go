@@ -15,7 +15,7 @@ import (
 )
 
 func currentWindowsSID() (*windows.SID, error) {
-	user, err := windows.GetTokenUser(windows.GetCurrentProcessToken())
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return nil, err
 	}
@@ -260,26 +260,6 @@ func lockWindowsFile(path string) (func(), error) {
 	}
 	return func() {
 		_ = windows.UnlockFileEx(h, 0, 1, 0, &overlapped)
-		_ = windows.CloseHandle(h)
-	}, nil
-}
-
-func lockStoreFile(path string) (func(), error) {
-	dir, err := resolveWindowsStateDir(filepath.Dir(path))
-	if err != nil {
-		return nil, err
-	}
-	h, err := openSecureStateDir(dir, true)
-	if err != nil {
-		return nil, err
-	}
-	unlock, err := lockWindowsFile(filepath.Join(dir, filepath.Base(path)+".lock"))
-	if err != nil {
-		_ = windows.CloseHandle(h)
-		return nil, err
-	}
-	return func() {
-		unlock()
 		_ = windows.CloseHandle(h)
 	}, nil
 }
