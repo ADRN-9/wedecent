@@ -93,10 +93,10 @@ func applyPrivateWindowsACL(handle windows.Handle) error {
 	return verifyWindowsACL(handle)
 }
 
-func openWindowsPath(path string, access uint32, creation uint32, flags uint32) (windows.Handle, bool, error) {
+func openWindowsPath(path string, access uint32, creation uint32, flags uint32) (windows.Handle, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return windows.InvalidHandle, false, err
+		return windows.InvalidHandle, err
 	}
 	handle, err := windows.CreateFile(name, access|windows.READ_CONTROL|windows.WRITE_DAC, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, creation, flags|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
@@ -109,9 +109,9 @@ func openWindowsPath(path string, access uint32, creation uint32, flags uint32) 
 	}
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		_ = windows.CloseHandle(handle)
-		return windows.InvalidHandle, false, fmt.Errorf("state path must not be a reparse point")
+		return windows.InvalidHandle, fmt.Errorf("state path must not be a reparse point")
 	}
-	return handle, false, nil
+	return handle, nil
 }
 
 func openSecureStateDir(path string, create bool) (windows.Handle, error) {
@@ -141,7 +141,7 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 				return windows.InvalidHandle, err
 			}
 		}
-		h, _, err := openWindowsPath(current, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
+		h, err := openWindowsPath(current, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
 		if err != nil {
 			return windows.InvalidHandle, err
 		}
