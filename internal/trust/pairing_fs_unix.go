@@ -19,6 +19,11 @@ func openSecureStateDir(path string, create bool) (int, error) {
 	if err != nil {
 		return -1, err
 	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return -1, fmt.Errorf("resolve state directory parent: %w", err)
+	}
+	abs = filepath.Join(parent, filepath.Base(abs))
 	fd, err := unix.Open(string(filepath.Separator), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
