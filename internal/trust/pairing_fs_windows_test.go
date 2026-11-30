@@ -142,6 +142,26 @@ func TestPairingRejectsWindowsSecretAndLockHardLinks(t *testing.T) {
 	})
 }
 
+func TestWindowsStateDACLDoesNotAuthorizeTokenDefaultOwnerGroup(t *testing.T) {
+	userSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultOwnerGroup, err := windows.StringToSid("S-1-5-32-545")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !windowsStateACLPrincipalAllowed(userSID.String(), userSID) {
+		t.Fatal("token user was not authorized by the DACL policy")
+	}
+	if !windowsStateACLPrincipalAllowed("SY", userSID) || !windowsStateACLPrincipalAllowed("BA", userSID) {
+		t.Fatal("fixed SYSTEM/Administrators principals were not authorized")
+	}
+	if windowsStateACLPrincipalAllowed(defaultOwnerGroup.String(), userSID) {
+		t.Fatal("token default-owner group was implicitly authorized by the DACL policy")
+	}
+}
+
 func TestWindowsStateOwnerAcceptsTokenUserAndDefaultOwner(t *testing.T) {
 	userSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
 	if err != nil {
