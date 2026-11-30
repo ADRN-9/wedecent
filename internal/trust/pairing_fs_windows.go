@@ -295,7 +295,7 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 	defer unlock()
 
 	path := filepath.Join(dir, "pairing-secret.sha256")
-	h, _, err := openWindowsPath(path, windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
+	h, err := openWindowsPath(path, windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
 	if err == windows.ERROR_FILE_NOT_FOUND || err == windows.ERROR_PATH_NOT_FOUND {
 		return false, nil
 	}
