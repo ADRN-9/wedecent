@@ -23,25 +23,19 @@ try {
     $user = New-LocalUser -Name $name -Password $password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'Temporary WeDecent service identity integration test'
     $credential = [PSCredential]::new(".\$name", $password)
     $serviceSid = $user.SID
-    $null = New-Item -ItemType Directory -Force -Path $stateDir
-
-    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
-    $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
-    $acl = Get-Acl -LiteralPath $stateDir
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($existing in @($acl.Access)) { [void]$acl.RemoveAccessRuleSpecific($existing) }
-    foreach ($sid in @($serviceSid, $system, $administrators)) {
-        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
-            $sid,
-            [Security.AccessControl.FileSystemRights]::FullControl,
-            [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit,
-            [Security.AccessControl.PropagationFlags]::None,
-            [Security.AccessControl.AccessControlType]::Allow
-        )
-        [void]$acl.AddAccessRule($rule)
-    }
-    $acl.SetOwner($administrators)
-    Set-Acl -LiteralPath $stateDir -AclObject $acl
+    $installerPath = Join-Path $repoRoot 'installer/windows/Install-WeDecent.ps1'
+    $tokens = $null
+    $parseErrors = $null
+    $installerAst = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -ne 0) { throw 'Installer PowerShell syntax validation failed.' }
+    $stateAclFunction = $installerAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $node.Name -eq 'Initialize-WeDecentServiceState'
+    }, $true)
+    if (-not $stateAclFunction) { throw 'Installer state ACL initializer was not found.' }
+    . ([scriptblock]::Create($stateAclFunction.Extent.Text))
+    Initialize-WeDecentServiceState -Path $stateDir -ServiceSid $serviceSid.Value
 
     $quotedRoot = $repoRoot.Replace("'", "''")
     $quotedGo = $go.Replace("'", "''")
