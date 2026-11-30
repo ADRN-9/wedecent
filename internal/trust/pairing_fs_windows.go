@@ -98,7 +98,7 @@ func openWindowsPath(path string, access uint32, creation uint32, flags uint32) 
 	if err != nil {
 		return windows.InvalidHandle, err
 	}
-	handle, err := windows.CreateFile(name, access|windows.READ_CONTROL|windows.WRITE_DAC, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, creation, flags|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	handle, err := windows.CreateFile(name, access|windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, creation, flags|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return windows.InvalidHandle, err
 	}
@@ -141,7 +141,7 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 				return windows.InvalidHandle, err
 			}
 		}
-		h, err := openWindowsPath(current, windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
+		access := uint32(windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL)\n\t\tif isFinal && created {\n\t\t\taccess |= windows.WRITE_DAC\n\t\t}\n\t\th, err := openWindowsPath(current, access, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
 		if err != nil {
 			return windows.InvalidHandle, err
 		}
@@ -239,7 +239,7 @@ func rotatePairingSecretFile(dir string, secret string) error {
 		return err
 	}
 	tmp := filepath.Join(dir, ".pairing-secret-"+hex.EncodeToString(nonce[:]))
-	h, err := openWindowsPath(tmp, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL)
+	h, err := openWindowsPath(tmp, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL)
 	if err != nil {
 		return err
 	}
