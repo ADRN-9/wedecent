@@ -137,16 +137,23 @@ func openWindowsPath(path string, access uint32, creation uint32, flags uint32) 
 	return handle, nil
 }
 
-func openSecureStateDir(path string, create bool) (windows.Handle, error) {
+func resolveWindowsStateDir(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
-		return windows.InvalidHandle, err
+		return "", err
 	}
 	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
 	if err != nil {
-		return windows.InvalidHandle, fmt.Errorf("resolve state directory parent: %w", err)
+		return "", fmt.Errorf("resolve state directory parent: %w", err)
 	}
-	abs = filepath.Join(parent, filepath.Base(abs))
+	return filepath.Join(parent, filepath.Base(abs)), nil
+}
+
+func openSecureStateDir(path string, create bool) (windows.Handle, error) {
+	abs, err := resolveWindowsStateDir(path)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
 	volume := filepath.VolumeName(abs)
 	if volume == "" || strings.HasPrefix(volume, `\\`) {
 		return windows.InvalidHandle, fmt.Errorf("unsupported or network state-directory path")
@@ -258,12 +265,15 @@ func lockWindowsFile(path string) (func(), error) {
 }
 
 func lockStoreFile(path string) (func(), error) {
-	dir := filepath.Dir(path)
+	dir, err := resolveWindowsStateDir(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
 	h, err := openSecureStateDir(dir, true)
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := lockWindowsFile(path + ".lock")
+	unlock, err := lockWindowsFile(filepath.Join(dir, filepath.Base(path)+".lock"))
 	if err != nil {
 		_ = windows.CloseHandle(h)
 		return nil, err
@@ -275,6 +285,10 @@ func lockStoreFile(path string) (func(), error) {
 }
 
 func rotatePairingSecretFile(dir string, secret string) error {
+	dir, err := resolveWindowsStateDir(dir)
+	if err != nil {
+		return err
+	}
 	dirHandle, err := openSecureStateDir(dir, true)
 	if err != nil {
 		return err
@@ -335,6 +349,10 @@ func rotatePairingSecretFile(dir string, secret string) error {
 }
 
 func consumePairingSecretFile(dir string, secret string) (bool, error) {
+	dir, err := resolveWindowsStateDir(dir)
+	if err != nil {
+		return false, err
+	}
 	dirHandle, err := openSecureStateDir(dir, false)
 	if err != nil {
 		return false, err
