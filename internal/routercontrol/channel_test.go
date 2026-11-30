@@ -1,7 +1,6 @@
 package routercontrol
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"context"
 	"errors"
 	"net"
@@ -13,6 +12,7 @@ import (
 	v1 "wedecent.com/wedecent/internal/coreapi/v1"
 	"wedecent.com/wedecent/internal/mesh"
 	"wedecent.com/wedecent/internal/meshruntime"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
