@@ -170,7 +170,7 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 			}
 		}
 		access := uint32(windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL)
-		if isFinal && created {
+		if isFinal {
 			access |= windows.WRITE_DAC
 		}
 		h, err := openWindowsPath(current, access, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS)
