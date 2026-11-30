@@ -47,6 +47,7 @@ try {
     $functionNames = @(
         'Protect-WeDecentMetadataAcl',
         'Get-WeDecentHardLinkCount',
+        'Get-WeDecentFileIdentity',
         'Restore-WeDecentServiceStateAclJournal',
         'Initialize-WeDecentServiceState',
         'Test-ServiceLogonRight',
