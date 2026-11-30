@@ -1,0 +1,83 @@
+package scmbroker
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"testing"
+)
+
+func TestWithImpersonationAlwaysReverts(t *testing.T) {
+	reverted := false
+	authorized, err := withImpersonation(
+		func() error { return nil },
+		func() error { reverted = true; return nil },
+		func() (bool, error) { return true, nil },
+	)
+	if err != nil || !authorized || !reverted {
+		t.Fatalf("authorized=%v reverted=%v err=%v", authorized, reverted, err)
+	}
+}
+
+func TestWithImpersonationRevertsAfterAuthorizationError(t *testing.T) {
+	wantErr := errors.New("authorization failed")
+	reverted := false
+	authorized, err := withImpersonation(
+		func() error { return nil },
+		func() error { reverted = true; return nil },
+		func() (bool, error) { return false, wantErr },
+	)
+	if authorized || !reverted || !errors.Is(err, wantErr) {
+		t.Fatalf("authorized=%v reverted=%v err=%v", authorized, reverted, err)
+	}
+}
+
+func TestWithImpersonationReversionFailureTerminatesProcess(t *testing.T) {
+	if os.Getenv("WD_TEST_REVERT_FATAL") == "1" {
+		_, _ = withImpersonation(
+			func() error { return nil },
+			func() error { return errors.New("revert failed") },
+			func() (bool, error) { return true, nil },
+		)
+		os.Exit(99)
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestWithImpersonationReversionFailureTerminatesProcess$")
+	cmd.Env = append(os.Environ(), "WD_TEST_REVERT_FATAL=1")
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 70 {
+		t.Fatalf("expected fatal containment exit 70, got %v", err)
+	}
+}
+
+func TestWithImpersonationRevertsDuringPanic(t *testing.T) {
+	reverted := false
+	func() {
+		defer func() {
+			if recover() != "authorization panic" {
+				t.Error("expected authorization panic")
+			}
+		}()
+		_, _ = withImpersonation(
+			func() error { return nil },
+			func() error { reverted = true; return nil },
+			func() (bool, error) { panic("authorization panic") },
+		)
+	}()
+	if !reverted {
+		t.Fatal("panic bypassed reversion")
+	}
+}
+
+func TestWithImpersonationDoesNotRevertIfImpersonationFails(t *testing.T) {
+	wantErr := errors.New("impersonation failed")
+	reverted := false
+	authorized, err := withImpersonation(
+		func() error { return wantErr },
+		func() error { reverted = true; return nil },
+		func() (bool, error) { return true, nil },
+	)
+	if authorized || reverted || !errors.Is(err, wantErr) {
+		t.Fatalf("authorized=%v reverted=%v err=%v", authorized, reverted, err)
+	}
+}
