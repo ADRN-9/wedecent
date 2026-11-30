@@ -47,6 +47,9 @@ func TestConsumePairingSecretRejectsSymlinkAndHardlinkFiles(t *testing.T) {
 		if ok, err := ConsumePairingSecret(dir, secret); err == nil || ok {
 			t.Fatalf("symlink consume result=(%v,%v), want error", ok, err)
 		}
+		if _, err := RotatePairingSecret(dir); err == nil {
+			t.Fatal("rotation unexpectedly replaced a symlink secret file")
+		}
 		if _, err := os.Stat(target); err != nil {
 			t.Fatalf("symlink target was modified: %v", err)
 		}
@@ -63,6 +66,9 @@ func TestConsumePairingSecretRejectsSymlinkAndHardlinkFiles(t *testing.T) {
 		}
 		if ok, err := ConsumePairingSecret(dir, secret); err == nil || ok {
 			t.Fatalf("hardlink consume result=(%v,%v), want error", ok, err)
+		}
+		if _, err := RotatePairingSecret(dir); err == nil {
+			t.Fatal("rotation unexpectedly replaced a hard-linked secret file")
 		}
 	})
 }
