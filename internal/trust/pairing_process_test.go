@@ -84,6 +84,9 @@ func TestConsumePairingSecretConcurrentProcessesSingleUse(t *testing.T) {
 	if successes != 1 {
 		t.Fatalf("successful subprocess redemptions = %d, want 1", successes)
 	}
+	if ok, err := ConsumePairingSecret(dir, secret); err != nil || ok {
+		t.Fatalf("redemption after all child processes exited = (%v, %v), want (false, nil)", ok, err)
+	}
 }
 
 func TestPairingSecretConcurrentRotationAndRedemption(t *testing.T) {
