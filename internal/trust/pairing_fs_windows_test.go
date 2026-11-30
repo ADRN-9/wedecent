@@ -3,6 +3,7 @@
 package trust
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"os"
 	"path/filepath"
 	"testing"
@@ -71,7 +72,7 @@ func TestPairingRejectsBroadWindowsStateDACL(t *testing.T) {
 
 func TestPairingRejectsWindowsSecretAndLockReparsePoints(t *testing.T) {
 	t.Run("secret", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := testutil.PrivateStateDir(t)
 		secret, err := RotatePairingSecret(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -89,7 +90,7 @@ func TestPairingRejectsWindowsSecretAndLockReparsePoints(t *testing.T) {
 		}
 	})
 	t.Run("lock", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := testutil.PrivateStateDir(t)
 		secret, err := RotatePairingSecret(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -113,7 +114,7 @@ func TestPairingRejectsWindowsSecretAndLockReparsePoints(t *testing.T) {
 
 func TestPairingRejectsWindowsSecretAndLockHardLinks(t *testing.T) {
 	t.Run("secret", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := testutil.PrivateStateDir(t)
 		secret, err := RotatePairingSecret(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -127,7 +128,7 @@ func TestPairingRejectsWindowsSecretAndLockHardLinks(t *testing.T) {
 		}
 	})
 	t.Run("lock", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := testutil.PrivateStateDir(t)
 		secret, err := RotatePairingSecret(dir)
 		if err != nil {
 			t.Fatal(err)
