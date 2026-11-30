@@ -2709,8 +2709,7 @@ public static class WeDecentIdentityProcess
                         CREATE_NO_WINDOW, IntPtr.Zero, workingDirectory, ref startup, out process))
                     {
                         int userError = Marshal.GetLastWin32Error();
-                        throw new Win32Exception(userError, "CreateProcessWithTokenW failed with " + tokenError +
-                            " and CreateProcessAsUserW failed with " + userError + " for the isolated test identity.");
+                        throw new IsolationProcessCreationException("isolated-identity", tokenError, userError);
                     }
                 }
             }, () =>
