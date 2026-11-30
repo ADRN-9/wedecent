@@ -535,6 +535,9 @@ func RestrictDirectory(path, account string) error {
 		return errors.New("service account is required")
 	}
 	clean := filepath.Clean(path)
+	if err := validateStateTreeNoHardLinks(clean); err != nil {
+		return fmt.Errorf("preflight state tree before ACL restriction: %w", err)
+	}
 	principal, err := accountSIDPrincipal(account)
 	if err != nil {
 		return err
