@@ -224,7 +224,7 @@ func servePipe(pipe windows.Handle) error {
 }
 
 func servePipeWithDiagnostics(ctx context.Context, pipe windows.Handle, report func(string)) error {
-	return servePipeSessionWithDiagnostics(ctx,func() (uint32, error) {
+	return servePipeSessionWithDiagnostics(ctx, func() (uint32, error) {
 		var pid uint32
 		ok, _, err := procGetNamedPipeClientProcessID.Call(
 			uintptr(pipe), uintptr(unsafe.Pointer(&pid)),
