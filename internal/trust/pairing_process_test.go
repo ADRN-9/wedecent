@@ -18,19 +18,29 @@ func TestPairingSecretConsumeSubprocessHelper(t *testing.T) {
 	}
 	secret := os.Getenv("WEDECENT_PAIRING_TEST_SECRET")
 	result := os.Getenv("WEDECENT_PAIRING_TEST_RESULT")
+	mode := os.Getenv("WEDECENT_PAIRING_TEST_MODE")
 	if _, err := fmt.Fprintln(os.Stdout, "READY"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stdin.Read(make([]byte, 1)); err != nil {
 		t.Fatal(err)
 	}
-	ok, err := ConsumePairingSecret(dir, secret)
-	if err != nil {
-		t.Fatal(err)
-	}
 	value := "0"
-	if ok {
-		value = "1"
+	switch mode {
+	case "rotate":
+		rotated, err := RotatePairingSecret(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value = rotated
+	default:
+		ok, err := ConsumePairingSecret(dir, secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			value = "1"
+		}
 	}
 	if err := os.WriteFile(result, []byte(value), 0o600); err != nil {
 		t.Fatal(err)
@@ -138,5 +148,81 @@ func TestPairingSecretConcurrentRotationAndRedemption(t *testing.T) {
 	}
 	if ok, err := ConsumePairingSecret(dir, newSecret); err != nil || ok {
 		t.Fatalf("rotated secret reuse result=(%v,%v), want (false,nil)", ok, err)
+	}
+}
+
+func TestPairingSecretIndependentProcessesRotateVersusRedeem(t *testing.T) {
+	dir := t.TempDir()
+	oldSecret, err := RotatePairingSecret(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type child struct {
+		cmd   *exec.Cmd
+		stdin interface{ Write([]byte) (int, error) }
+		ready *bufio.Reader
+		out   string
+	}
+	startChild := func(mode, name string) child {
+		t.Helper()
+		out := filepath.Join(dir, name)
+		cmd := exec.Command(os.Args[0], "-test.run=^TestPairingSecretConsumeSubprocessHelper$")
+		cmd.Env = append(os.Environ(),
+			"WEDECENT_PAIRING_TEST_DIR="+dir,
+			"WEDECENT_PAIRING_TEST_SECRET="+oldSecret,
+			"WEDECENT_PAIRING_TEST_RESULT="+out,
+			"WEDECENT_PAIRING_TEST_MODE="+mode,
+		)
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stdin, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return child{cmd: cmd, stdin: stdin, ready: bufio.NewReader(stdout), out: out}
+	}
+	children := []child{
+		startChild("rotate", "rotated-secret"),
+		startChild("consume", "redeemed-result"),
+	}
+	for _, child := range children {
+		line, err := child.ready.ReadString('\n')
+		if err != nil || line != "READY\n" {
+			t.Fatalf("subprocess readiness = %q, err=%v", line, err)
+		}
+	}
+	for _, child := range children {
+		if _, err := child.stdin.Write([]byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var rotatedSecret string
+	for i, child := range children {
+		if err := child.cmd.Wait(); err != nil {
+			t.Fatalf("child process %d failed: %v", i, err)
+		}
+		data, err := os.ReadFile(child.out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			rotatedSecret = string(data)
+		} else if string(data) != "0" && string(data) != "1" {
+			t.Fatalf("redemption subprocess result = %q", data)
+		}
+	}
+	if len(rotatedSecret) < 32 {
+		t.Fatalf("rotation subprocess returned invalid secret length %d", len(rotatedSecret))
+	}
+	if ok, err := ConsumePairingSecret(dir, rotatedSecret); err != nil || !ok {
+		t.Fatalf("rotated secret redemption = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := ConsumePairingSecret(dir, rotatedSecret); err != nil || ok {
+		t.Fatalf("rotated secret reuse = (%v, %v), want (false, nil)", ok, err)
 	}
 }
