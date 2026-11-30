@@ -244,6 +244,41 @@ func windowsAccessCheck(token windows.Token, descriptor *windows.SECURITY_DESCRI
 	return accessStatus != 0 && granted&desired == desired, nil
 }
 
+type testSIDAndAttributes struct {
+	Sid        *windows.SID
+	Attributes uint32
+}
+
+func tokenWithoutBuiltinAdministrators(token windows.Token) (windows.Token, error) {
+	adminSID, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		return 0, err
+	}
+	disabled := testSIDAndAttributes{Sid: adminSID}
+	var restricted windows.Token
+	proc := syscall.NewLazyDLL("advapi32.dll").NewProc("CreateRestrictedToken")
+	result, _, callErr := proc.Call(
+		uintptr(token),
+		0,
+		1,
+		uintptr(unsafe.Pointer(&disabled)),
+		0,
+		0,
+		0,
+		0,
+		uintptr(unsafe.Pointer(&restricted)),
+	)
+	runtime.KeepAlive(disabled)
+	if result == 0 {
+		if errno, ok := callErr.(syscall.Errno); ok && errno == syscall.Errno(1300) {
+			// The token has no BUILTIN Administrators group to disable.
+			return token, nil
+		}
+		return 0, callErr
+	}
+	return restricted, nil
+}
+
 func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing.T) {
 	processToken := windows.GetCurrentProcessToken()
 	var token windows.Token
@@ -258,6 +293,13 @@ func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing
 		t.Fatal(err)
 	}
 	defer token.Close()
+	effectiveToken, err := tokenWithoutBuiltinAdministrators(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if effectiveToken != token {
+		defer effectiveToken.Close()
+	}
 
 	// BUILTIN\Users is a normal enabled group in an interactive token.
 	// If it becomes the object owner, Windows implicitly grants WRITE_DAC.
@@ -265,7 +307,7 @@ func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	granted, err := windowsAccessCheck(token, unconstrainedOwner, windows.WRITE_DAC)
+	granted, err := windowsAccessCheck(effectiveToken, unconstrainedOwner, windows.WRITE_DAC)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,7 +321,7 @@ func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	granted, err = windowsAccessCheck(token, fixedOwner, windows.WRITE_DAC)
+	granted, err = windowsAccessCheck(effectiveToken, fixedOwner, windows.WRITE_DAC)
 	if err != nil {
 		t.Fatal(err)
 	}
