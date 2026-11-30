@@ -46,6 +46,10 @@ func currentWindowsSIDs() (*windows.SID, *windows.SID, error) {
 	return user.User.Sid, ownerSID, nil
 }
 
+func windowsStateOwnerAllowed(owner, userSID, tokenOwnerSID *windows.SID) bool {
+	return owner != nil && ((userSID != nil && owner.Equals(userSID)) || (tokenOwnerSID != nil && owner.Equals(tokenOwnerSID)))
+}
+
 func verifyWindowsACL(handle windows.Handle) error {
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
@@ -59,7 +63,7 @@ func verifyWindowsACL(handle windows.Handle) error {
 	if err != nil {
 		return err
 	}
-	if owner == nil || (!owner.Equals(userSID) && !owner.Equals(tokenOwnerSID)) {
+	if !windowsStateOwnerAllowed(owner, userSID, tokenOwnerSID) {
 		return fmt.Errorf("state path owner SID %v matches neither process token user nor token owner", owner)
 	}
 	dacl, _, err := sd.DACL()
