@@ -1,6 +1,7 @@
 package coreapi
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,7 +17,7 @@ import (
 )
 
 func TestNewReadServiceValidatesDependencies(t *testing.T) {
-	store, err := trust.Open(filepath.Join(t.TempDir(), "trusted-devices.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "trusted-devices.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +38,7 @@ func TestNewReadServiceValidatesDependencies(t *testing.T) {
 }
 
 func TestReadServiceStatusCopiesOnlyPublicSessionIdentity(t *testing.T) {
-	store, err := trust.Open(filepath.Join(t.TempDir(), "trusted-devices.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "trusted-devices.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +84,7 @@ func TestReadServiceStatusCopiesOnlyPublicSessionIdentity(t *testing.T) {
 }
 
 func TestReadServiceSignedOutStatus(t *testing.T) {
-	store, err := trust.Open(filepath.Join(t.TempDir(), "trusted-devices.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "trusted-devices.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +107,7 @@ func TestReadServiceSignedOutStatus(t *testing.T) {
 }
 
 func TestReadServiceListsDevicesDeterministically(t *testing.T) {
-	store, err := trust.Open(filepath.Join(t.TempDir(), "trusted-devices.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "trusted-devices.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +144,7 @@ func TestReadServiceListsDevicesDeterministically(t *testing.T) {
 }
 
 func TestReadServiceGetDevice(t *testing.T) {
-	store, err := trust.Open(filepath.Join(t.TempDir(), "trusted-devices.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "trusted-devices.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +176,7 @@ func TestReadServiceGetDevice(t *testing.T) {
 }
 
 func TestReadServiceHonorsCanceledContext(t *testing.T) {
-	store, err := trust.Open(filepath.Join(t.TempDir(), "trusted-devices.json"))
+	store, err := trust.Open(filepath.Join(testutil.PrivateStateDir(t), "trusted-devices.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
