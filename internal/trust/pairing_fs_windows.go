@@ -52,6 +52,7 @@ func verifyWindowsACL(handle windows.Handle) error {
 		aclText = aclText[:end]
 	}
 	ownerSID := current.String()
+	aceCount := 0
 	for len(aclText) > 0 {
 		open := strings.IndexByte(aclText, '(')
 		if open < 0 {
@@ -66,10 +67,32 @@ func verifyWindowsACL(handle windows.Handle) error {
 			return fmt.Errorf("state DACL contains an unsupported or deny ACE")
 		}
 		sid := ace[5]
+		aceCount++
 		if sid != ownerSID && sid != "SY" && sid != "BA" {
 			return fmt.Errorf("state DACL grants access to an unapproved principal")
 		}
 		aclText = aclText[open+2+close:]
+	}
+	if aceCount == 0 {
+		return fmt.Errorf("state DACL has no allow entries")
+	}
+	return nil
+}
+
+func verifyWindowsDirectoryACL(handle windows.Handle) error {
+	if err := verifyWindowsACL(handle); err != nil {
+		return err
+	}
+	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		return err
+	}
+	if control&windows.SE_DACL_PROTECTED == 0 {
+		return fmt.Errorf("state directory DACL must be protected from inherited ACL changes")
 	}
 	return nil
 }
@@ -178,7 +201,7 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 			return windows.InvalidHandle, err
 		}
 	}
-	if err := verifyWindowsACL(final); err != nil {
+	if err := verifyWindowsDirectoryACL(final); err != nil {
 		_ = windows.CloseHandle(final)
 		return windows.InvalidHandle, err
 	}
