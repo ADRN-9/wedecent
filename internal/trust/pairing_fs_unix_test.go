@@ -3,10 +3,10 @@
 package trust
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"os"
 	"path/filepath"
 	"testing"
+	"wedecent.com/wedecent/internal/testutil"
 )
 
 func TestPairingRejectsSymlinkStateDirectory(t *testing.T) {
