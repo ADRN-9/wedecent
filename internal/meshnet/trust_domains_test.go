@@ -1,13 +1,13 @@
 package meshnet
 
 import (
-	"wedecent.com/wedecent/internal/testutil"
 	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
