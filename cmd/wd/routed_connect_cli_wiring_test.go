@@ -10,7 +10,7 @@ import (
 )
 
 func TestRunConnectRoutedBypassesDestinationLocatorAndRequiresRouterTrust(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	destinationID := "wd_cccccccccccccccc"
 
 	store, err := trust.Open(filepath.Join(stateDir, "trusted-devices.json"))
