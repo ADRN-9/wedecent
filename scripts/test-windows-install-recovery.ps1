@@ -2027,28 +2027,116 @@ public static class WeDecentIdentityProcess
         return string.Join(", ", values.ToArray());
     }
 
-    // Each native call receives a fresh mutable command line and startup structure.
-    private static StringBuilder NewIsolationCommand(string executable, string arguments, out STARTUPINFO startup)
+    private const int CreateProcessWithTokenCommandLimit = 1024;
+    private sealed class ProcessArguments { public STARTUPINFO Startup; public StringBuilder CommandLine; }
+    private delegate bool ProcessAttempt(ProcessArguments arguments);
+
+    private static string QuoteWindowsArgument(string value)
     {
-        startup = new STARTUPINFO();
-        startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
-        return new StringBuilder("\"" + executable + "\" " + arguments);
+        if (value == null) throw new ArgumentNullException("value");
+        var output = new StringBuilder("\"");
+        int slashes = 0;
+        foreach (char ch in value)
+        {
+            if (ch == '\\\\') { slashes++; continue; }
+            if (ch == '"') { output.Append('\\', slashes * 2 + 1); output.Append('"'); slashes = 0; continue; }
+            output.Append('\\', slashes); slashes = 0; output.Append(ch);
+        }
+        output.Append('\\', slashes * 2); output.Append('"');
+        return output.ToString();
+    }
+
+    private static void ValidateIsolationCommandLine(string value)
+    {
+        if (string.IsNullOrEmpty(value) || value.IndexOf('\0') >= 0)
+            throw new ArgumentException("Native command line is empty or malformed.");
+        if (value.Length + 1 > CreateProcessWithTokenCommandLimit)
+            throw new ArgumentOutOfRangeException("commandLine", "CreateProcessWithTokenW command line exceeds 1024 UTF-16 characters including termination.");
+    }
+
+    private static ProcessArguments NewIsolationArguments(string executable, string arguments)
+    {
+        if (string.IsNullOrWhiteSpace(executable) || executable.IndexOf('\0') >= 0 ||
+            string.IsNullOrWhiteSpace(arguments) || arguments.IndexOf('\0') >= 0)
+            throw new ArgumentException("Executable or native process arguments are empty or malformed.");
+        var result = new ProcessArguments();
+        result.Startup = new STARTUPINFO();
+        result.Startup.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+        result.CommandLine = new StringBuilder(QuoteWindowsArgument(executable) + " " + arguments);
+        ValidateIsolationCommandLine(result.CommandLine.ToString());
+        return result;
+    }
+
+    private static bool InvokeWithFallback(string executable, string arguments, ProcessAttempt first,
+        ProcessAttempt fallback, Func<int> getLastError, out int firstError, out int fallbackError)
+    {
+        ProcessArguments initial = NewIsolationArguments(executable, arguments);
+        if (first(initial)) { firstError = 0; fallbackError = 0; return true; }
+        firstError = getLastError();
+        ProcessArguments retry = NewIsolationArguments(executable, arguments);
+        if (fallback(retry)) { fallbackError = 0; return true; }
+        fallbackError = getLastError();
+        return false;
+    }
+
+    public static bool IsHostedRunnerPrivilegeLimitation(int firstError, int fallbackError)
+    {
+        return firstError == 1314 && fallbackError == 1314;
     }
 
     public static void TestIsolationArguments()
     {
-        STARTUPINFO first, second;
-        StringBuilder original = NewIsolationCommand("fixture.exe", "--fixture", out first);
-        string expected = original.ToString();
-        original.Clear();
-        first.cb = 0;
-        first.dwFlags = 1;
-        StringBuilder fallback = NewIsolationCommand("fixture.exe", "--fixture", out second);
-        if (Object.ReferenceEquals(original, fallback) || fallback.ToString() != expected ||
-            second.cb != Marshal.SizeOf(typeof(STARTUPINFO)) || second.dwFlags != 0 ||
-            second.lpReserved != null || second.lpReserved2 != IntPtr.Zero)
-            throw new InvalidOperationException("Isolation process arguments were not independently initialized.");
-        Console.WriteLine("TestIsolationArguments fresh-native-arguments PASS (synthetic)");
+        int index = 0, fallbackCalls = 0, firstError, fallbackError;
+        int[] errors = { 87, 1314 };
+        bool created = InvokeWithFallback("fixture.exe", "--fixture",
+            args =>
+            {
+                if (args.CommandLine.ToString() != "\"fixture.exe\" --fixture" ||
+                    args.Startup.cb != Marshal.SizeOf(typeof(STARTUPINFO)) || args.Startup.dwFlags != 0)
+                    throw new InvalidOperationException("First native arguments were not initialized.");
+                args.CommandLine.Clear(); args.Startup.dwFlags = 1; return false;
+            },
+            args =>
+            {
+                fallbackCalls++;
+                if (args.CommandLine.ToString() != "\"fixture.exe\" --fixture" ||
+                    args.Startup.cb != Marshal.SizeOf(typeof(STARTUPINFO)) || args.Startup.dwFlags != 0 ||
+                    args.Startup.lpReserved != null || args.Startup.lpReserved2 != IntPtr.Zero)
+                    throw new InvalidOperationException("Fallback inherited mutated first-call arguments.");
+                return false;
+            }, () => errors[index++], out firstError, out fallbackError);
+        if (created || fallbackCalls != 1 || firstError != 87 || fallbackError != 1314 ||
+            IsHostedRunnerPrivilegeLimitation(firstError, fallbackError))
+            throw new InvalidOperationException("Fallback invocation or strict mixed-error classification regression.");
+
+        int unnecessary = 0;
+        created = InvokeWithFallback("fixture.exe", "--fixture", args => true,
+            args => { unnecessary++; return false; }, () => 5, out firstError, out fallbackError);
+        if (!created || unnecessary != 0 || firstError != 0 || fallbackError != 0)
+            throw new InvalidOperationException("Successful first invocation called fallback.");
+        if (!IsHostedRunnerPrivilegeLimitation(1314, 1314) ||
+            IsHostedRunnerPrivilegeLimitation(87, 1314) || IsHostedRunnerPrivilegeLimitation(1314, 87))
+            throw new InvalidOperationException("Mixed native errors passed privilege-skip classification.");
+
+        bool rejected = false;
+        try { NewIsolationArguments("fixture.exe", new string('x', 1024)); }
+        catch (ArgumentOutOfRangeException) { rejected = true; }
+        if (!rejected) throw new InvalidOperationException("Oversized command line accepted.");
+        rejected = false;
+        try { NewIsolationArguments("fixture.exe", ""); } catch (ArgumentException) { rejected = true; }
+        if (!rejected) throw new InvalidOperationException("Empty arguments accepted.");
+        rejected = false;
+        try { NewIsolationArguments("fixture.exe", "bad\0argument"); } catch (ArgumentException) { rejected = true; }
+        if (!rejected) throw new InvalidOperationException("Malformed arguments accepted.");
+        ProcessArguments spaced = NewIsolationArguments("C:\\Program Files\\Fixture\\probe.exe", "--fixture");
+        if (!spaced.CommandLine.ToString().StartsWith("\"C:\\Program Files\\Fixture\\probe.exe\" ", StringComparison.Ordinal))
+            throw new InvalidOperationException("Executable path with spaces was not quoted.");
+        string boundary = new string('a', CreateProcessWithTokenCommandLimit - 1);
+        ValidateIsolationCommandLine(boundary);
+        rejected = false;
+        try { ValidateIsolationCommandLine(boundary + "a"); } catch (ArgumentOutOfRangeException) { rejected = true; }
+        if (!rejected) throw new InvalidOperationException("Terminating-null boundary was not enforced.");
+        Console.WriteLine("TestIsolationArguments fallback and bounded-command regressions PASS (synthetic)");
     }
 
     private sealed class IsolationProcessCreationException : Win32Exception
@@ -2833,24 +2921,18 @@ public static class WeDecentIdentityProcess
         }
         try
         {
-            STARTUPINFO startup;
-            StringBuilder commandLine = NewIsolationCommand(executable, arguments, out startup);
             const uint CREATE_NO_WINDOW = 0x08000000;
             int exitCode = 0;
             ExecuteWithTemporaryPrivileges(() => new ProbePrivilegeScope(lifetimeOwner), () =>
             {
-                if (!CreateProcessWithTokenW(token, 0, executable, commandLine, CREATE_NO_WINDOW,
-                    IntPtr.Zero, workingDirectory, ref startup, out process))
-                {
-                    int tokenError = Marshal.GetLastWin32Error();
-                    commandLine = NewIsolationCommand(executable, arguments, out startup);
-                    if (!CreateProcessAsUserW(token, executable, commandLine, IntPtr.Zero, IntPtr.Zero, false,
-                        CREATE_NO_WINDOW, IntPtr.Zero, workingDirectory, ref startup, out process))
-                    {
-                        int userError = Marshal.GetLastWin32Error();
-                        throw new IsolationProcessCreationException("isolated-identity", tokenError, userError);
-                    }
-                }
+                int tokenError, userError;
+                bool created = InvokeWithFallback(executable, arguments,
+                    args => CreateProcessWithTokenW(token, 0, executable, args.CommandLine, CREATE_NO_WINDOW,
+                        IntPtr.Zero, workingDirectory, ref args.Startup, out process),
+                    args => CreateProcessAsUserW(token, executable, args.CommandLine, IntPtr.Zero, IntPtr.Zero, false,
+                        CREATE_NO_WINDOW, IntPtr.Zero, workingDirectory, ref args.Startup, out process),
+                    () => Marshal.GetLastWin32Error(), out tokenError, out userError);
+                if (!created) throw new IsolationProcessCreationException("isolated-identity", tokenError, userError);
             }, () =>
             {
                 uint wait = WaitOwned(process.hProcess, 120000);
@@ -2905,22 +2987,16 @@ public static class WeDecentIdentityProcess
                 int error = Marshal.GetLastWin32Error();
                 throw new Win32Exception(error, "Second service-account logon failed.");
             }
-            STARTUPINFO startup;
-            StringBuilder targetCommand = NewIsolationCommand(targetExecutable, targetArguments, out startup);
             CreateWithTemporaryPrivileges(lifetimeOwner, () =>
             {
-                if (!CreateProcessWithTokenW(firstToken, 0, targetExecutable, targetCommand, 0x08000000,
-                    IntPtr.Zero, workingDirectory, ref startup, out target))
-                {
-                    int tokenError = Marshal.GetLastWin32Error();
-                    targetCommand = NewIsolationCommand(targetExecutable, targetArguments, out startup);
-                    if (!CreateProcessAsUserW(firstToken, targetExecutable, targetCommand, IntPtr.Zero, IntPtr.Zero, false,
-                        0x08000000, IntPtr.Zero, workingDirectory, ref startup, out target))
-                    {
-                        int userError = Marshal.GetLastWin32Error();
-                        throw new IsolationProcessCreationException("first-session", tokenError, userError);
-                    }
-                }
+                int tokenError, userError;
+                bool created = InvokeWithFallback(targetExecutable, targetArguments,
+                    args => CreateProcessWithTokenW(firstToken, 0, targetExecutable, args.CommandLine, 0x08000000,
+                        IntPtr.Zero, workingDirectory, ref args.Startup, out target),
+                    args => CreateProcessAsUserW(firstToken, targetExecutable, args.CommandLine, IntPtr.Zero, IntPtr.Zero, false,
+                        0x08000000, IntPtr.Zero, workingDirectory, ref args.Startup, out target),
+                    () => Marshal.GetLastWin32Error(), out tokenError, out userError);
+                if (!created) throw new IsolationProcessCreationException("first-session", tokenError, userError);
             });
 
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE", "1");
@@ -2928,21 +3004,16 @@ public static class WeDecentIdentityProcess
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_EXPECTED_IMAGE", targetExecutable);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_EVIDENCE", evidencePath);
             Environment.SetEnvironmentVariable("WEDECENT_IDENTITY_PROBE_BOUNDARY", "session");
-            StringBuilder probeCommand = NewIsolationCommand(probeExecutable, probeArguments, out startup);
             CreateWithTemporaryPrivileges(lifetimeOwner, () =>
             {
-                if (!CreateProcessWithTokenW(secondToken, 0, probeExecutable, probeCommand, 0x08000000,
-                    IntPtr.Zero, workingDirectory, ref startup, out probe))
-                {
-                    int tokenError = Marshal.GetLastWin32Error();
-                    probeCommand = NewIsolationCommand(probeExecutable, probeArguments, out startup);
-                    if (!CreateProcessAsUserW(secondToken, probeExecutable, probeCommand, IntPtr.Zero, IntPtr.Zero, false,
-                        0x08000000, IntPtr.Zero, workingDirectory, ref startup, out probe))
-                    {
-                        int userError = Marshal.GetLastWin32Error();
-                        throw new IsolationProcessCreationException("second-session-validator", tokenError, userError);
-                    }
-                }
+                int tokenError, userError;
+                bool created = InvokeWithFallback(probeExecutable, probeArguments,
+                    args => CreateProcessWithTokenW(secondToken, 0, probeExecutable, args.CommandLine, 0x08000000,
+                        IntPtr.Zero, workingDirectory, ref args.Startup, out probe),
+                    args => CreateProcessAsUserW(secondToken, probeExecutable, args.CommandLine, IntPtr.Zero, IntPtr.Zero, false,
+                        0x08000000, IntPtr.Zero, workingDirectory, ref args.Startup, out probe),
+                    () => Marshal.GetLastWin32Error(), out tokenError, out userError);
+                if (!created) throw new IsolationProcessCreationException("second-session-validator", tokenError, userError);
             });
 
             uint wait = WaitOwned(probe.hProcess, 120000);
@@ -3086,8 +3157,8 @@ public static class WeDecentIdentityProcess
         $creationFailure = $_.Exception
         $hasApiErrors = $creationFailure.Data.Contains('WithTokenError') -and $creationFailure.Data.Contains('AsUserError')
         if (-not $hasApiErrors -or
-            [int]$creationFailure.Data['WithTokenError'] -ne 1314 -or
-            [int]$creationFailure.Data['AsUserError'] -ne 1314) { throw }
+            -not [WeDecentIdentityProcess]::IsHostedRunnerPrivilegeLimitation(
+                [int]$creationFailure.Data['WithTokenError'], [int]$creationFailure.Data['AsUserError'])) { throw }
         $identityIsolationAvailable = $false
         if ($hasApiErrors) {
             Write-Warning ('Isolation process creation phase: ' + $creationFailure.Data['ApiPhase'])
