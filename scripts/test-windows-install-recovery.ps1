@@ -2101,8 +2101,6 @@ public static class WeDecentIdentityProcess
         private readonly LifetimeOwner owner;
         private readonly int creatingThreadId;
         private IntPtr token;
-        private bool closeDispositionUncertain;
-        private bool ownsScope;
         private enum DisposalState { Active, Disposing, Disposed, Uncertain }
         private DisposalState disposalState = DisposalState.Active;
         private readonly System.Collections.Generic.List<TOKEN_PRIVILEGES> restore = new System.Collections.Generic.List<TOKEN_PRIVILEGES>();
@@ -2116,14 +2114,12 @@ public static class WeDecentIdentityProcess
             owner = lifetime;
             creatingThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
             owner.EnterScope();
-            ownsScope = true;
             bool opened = OpenProcessToken(GetCurrentProcess(), 0x20 | 0x8, out token);
             int error = Marshal.GetLastWin32Error();
             if (!opened)
             {
                 token = IntPtr.Zero;
                 owner.ExitScope();
-                ownsScope = false;
                 foreach (string name in ProbePrivileges) ReportPrivilege(name, "token-acquisition-failed", error);
                 return;
             }
@@ -2274,7 +2270,6 @@ public static class WeDecentIdentityProcess
             }
             else
             {
-                if (closeAttempted) closeDispositionUncertain = true;
                 disposalState = DisposalState.Uncertain;
             }
             if (failures.Count != 0)
