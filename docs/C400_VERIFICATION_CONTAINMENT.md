@@ -1,0 +1,13 @@
+# C400 verification containment contract (proposal)
+
+No privileged dispatch, worker executable, production protocol, handle delegation or relocated publisher verification is introduced. The serial-owner verificationOperation model records evidence lifecycle only; it is not wired into authorization. A nil observe result is not an authorization grant.
+
+## Future worker review gates
+
+- Broker owns the message-associated caller evidence and retains the kernel process reference. PID, SID strings and pathnames alone are not authority. Validate token type, level, user, authentication ID and session while locked to the native thread. Revert and independently verify clean context before releasing that thread. Any uncertain restoration remains process-fatal.
+- Explicitly review the access context of every file and token operation before moving it. No implicit service-account fallback. Retain protected file and ancestor handles; pass only reviewed minimum rights, with explicit inheritance inventory and ownership. A disk file is not proof of the running mapped image.
+- The broker remains sole decision owner. A verifier receives a single operation bound to a fresh session and operation identity; it cannot dispatch SCM operations or issue grants. Reject malformed, incomplete, duplicate, mismatched or stale results. Monotonic identities must not wrap or be reused; real cross-process bindings require authenticated provenance, not merely counters.
+- Preserve Authenticode chain and revocation policy, publisher SHA-256 pinning and signer-selection checks. No cache-only or offline trust downgrade.
+- Cancellation invalidates evidence before any subsequent decision. Serialize cancellation/result/cleanup transitions under a single owner; the model is not concurrency-safe by itself. A late result is never usable. Require verified worker termination and handle reclamation before another operation; uncertain cleanup poisons the owner. No abandoned impersonating goroutine.
+- Cooperative context checks do not interrupt WinVerifyTrust, filesystem or provider cleanup calls. A future independently enforced deadline needs reviewed process containment, termination confirmation and bounded resource reclamation. If reclamation cannot be established, deny and stop rather than reuse. Do not promise a hard deadline until native fault-injection evidence exists.
+- Native same-user pipe fixtures establish message read, token acquisition and restoration only. Cross-user/session and restricted service acceptance require a designated privileged Windows environment. Test crashes, stalled native providers, cancellation races, mismatched/duplicate results, unexpected inherited handles and cleanup failures before any integration.
