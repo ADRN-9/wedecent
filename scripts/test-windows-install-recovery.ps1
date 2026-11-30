@@ -2146,7 +2146,6 @@ public static class WeDecentIdentityProcess
             owner = lifetime;
             creatingThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
             owner.EnterScope();
-            ownsScope = true;
             token = ownedToken;
             restoreOne = restoreOperation;
             closeOne = closeOperation;
@@ -2254,7 +2253,6 @@ public static class WeDecentIdentityProcess
             if (token == IntPtr.Zero)
             {
                 owner.ExitScope();
-                ownsScope = false;
                 disposalState = DisposalState.Disposed;
                 return;
             }
@@ -2265,7 +2263,6 @@ public static class WeDecentIdentityProcess
             {
                 token = IntPtr.Zero;
                 owner.ExitScope();
-                ownsScope = false;
                 disposalState = DisposalState.Disposed;
             }
             else
