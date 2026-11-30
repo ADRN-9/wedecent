@@ -1,6 +1,7 @@
 package routercontrol
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"context"
 	"errors"
 	"net"
@@ -161,7 +162,7 @@ func TestRuntimeServerRejectsControllerOutsideDedicatedTrust(t *testing.T) {
 func TestOpenControllerTrustUsesDedicatedStore(t *testing.T) {
 	t.Parallel()
 
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	store, err := OpenControllerTrust(stateDir)
 	if err != nil {
 		t.Fatal(err)
