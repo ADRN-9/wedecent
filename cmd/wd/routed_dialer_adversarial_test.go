@@ -12,7 +12,7 @@ import (
 )
 
 func TestBuildRoutedDialerRejectsMutatedAuthorizationRoute(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	id, err := identity.Ensure(stateDir, "source")
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestBuildRoutedDialerRejectsMutatedAuthorizationRoute(t *testing.T) {
 }
 
 func TestBuildRoutedDialerRejectsStaleAuthorizationBeforeTrust(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	id, err := identity.Ensure(stateDir, "source")
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +84,7 @@ func TestBuildRoutedDialerRejectsStaleAuthorizationBeforeTrust(t *testing.T) {
 }
 
 func TestBuildRoutedDialerRejectsMalformedRouteBeforeTrust(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := privateRoutedTestStateDir(t)
 	id, err := identity.Ensure(stateDir, "source")
 	if err != nil {
 		t.Fatal(err)
