@@ -1,0 +1,187 @@
+//go:build windows
+
+package scmbroker
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+var procProtectedGetFileType = kernel32.NewProc("GetFileType")
+var procProtectedGetFinalPath = kernel32.NewProc("GetFinalPathNameByHandleW")
+var procProtectedGetDriveType = kernel32.NewProc("GetDriveTypeW")
+
+// Admit only ordinary absolute drive paths, without normalization or aliases.
+func protectedPathComponents(path string) ([]string, error) {
+	if len(path) < 3 || !((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) || path[1] != ':' || path[2] != '\\' || strings.ContainsAny(path[3:], "/:<>\"|?*") || filepath.Clean(path) != path {
+		return nil, errors.New("unsupported or ambiguous protected path")
+	}
+	parts := []string{path[:3]}
+	if len(path) == 3 {
+		return parts, nil
+	}
+	for _, component := range strings.Split(path[3:], "\\") {
+		if component == "" || component == "." || component == ".." || strings.TrimRight(component, " .") != component {
+			return nil, errors.New("ambiguous protected path component")
+		}
+		for _, c := range component {
+			if c < 32 || c == 127 {
+				return nil, errors.New("invalid protected path character")
+			}
+		}
+		stem := strings.ToUpper(strings.SplitN(component, ".", 2)[0])
+		if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" || strings.HasPrefix(stem, "COM") && len(stem) == 4 || strings.HasPrefix(stem, "LPT") && len(stem) == 4 {
+			return nil, errors.New("reserved protected path component")
+		}
+		parts = append(parts, filepath.Join(parts[len(parts)-1], component))
+	}
+	return parts, nil
+}
+
+type protectedIdentity struct {
+	volume, high, low uint32
+	attributes uint32
+	sizeHigh, sizeLow uint32
+	writeTime windows.Filetime
+}
+
+func protectedIdentityFromInfo(kind uintptr, info windows.ByHandleFileInformation, directory bool) (protectedIdentity, error) {
+	if kind != 1 || info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || (info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0) != directory || info.FileIndexHigh == 0 && info.FileIndexLow == 0 {
+		return protectedIdentity{}, errors.New("unexpected filesystem object type or unavailable file identity")
+	}
+	return protectedIdentity{info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow, info.FileAttributes, info.FileSizeHigh, info.FileSizeLow, info.LastWriteTime}, nil
+}
+
+func protectedFileIdentity(handle windows.Handle, directory bool) (protectedIdentity, error) {
+	kind, _, _ := procProtectedGetFileType.Call(uintptr(handle))
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return protectedIdentity{}, err
+	}
+	return protectedIdentityFromInfo(kind, info, directory)
+}
+
+func verifyProtectedHandlePath(path string, handle windows.Handle) error {
+	buffer := make([]uint16, 32768)
+	n, _, callErr := procProtectedGetFinalPath.Call(uintptr(handle), uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)), 0)
+	if n == 0 || n >= uintptr(len(buffer)) {
+		return fmt.Errorf("resolve protected handle path: %w", callErr)
+	}
+	actual := windows.UTF16ToString(buffer[:n])
+	if !strings.EqualFold(actual, `\\?\`+path) {
+		return errors.New("protected path differs from normalized handle path")
+	}
+	return nil
+}
+
+func openProtectedPath(path, policyRoot string) (*protectedExecutable, error) {
+	parts, err := protectedPathComponents(path)
+	if err != nil || len(parts) < 2 {
+		return nil, errors.New("invalid protected file path")
+	}
+	root, err := windows.UTF16PtrFromString(parts[0])
+	if err != nil {
+		return nil, err
+	}
+	kind, _, _ := procProtectedGetDriveType.Call(uintptr(unsafe.Pointer(root)))
+	if kind != 3 { // DRIVE_FIXED
+		return nil, errors.New("protected path requires a local fixed drive")
+	}
+	protected := &protectedExecutable{}
+	cleanup := func(err error) (*protectedExecutable, error) {
+		_ = protected.Close()
+		return nil, err
+	}
+	var volume uint32
+	for i, item := range parts {
+		dir := i < len(parts)-1
+		handle, err := openProtectedObject(item, dir)
+		if err != nil {
+			return cleanup(err)
+		}
+		if dir {
+			protected.ancestors = append(protected.ancestors, handle)
+		} else {
+			protected.handle = handle
+		}
+		identity, err := protectedFileIdentity(handle, dir)
+		if err != nil {
+			return cleanup(err)
+		}
+		if i == 0 {
+			volume = identity.volume
+		} else if identity.volume != volume {
+			return cleanup(errors.New("protected path crosses filesystem volumes"))
+		}
+		if err := verifyProtectedHandlePath(item, handle); err != nil {
+			return cleanup(err)
+		}
+		if policyRoot != "" && (strings.EqualFold(item, policyRoot) || !dir) {
+			err = verifyPublisherPolicyHandleACL(handle, dir)
+		} else {
+			err = verifyProtectedExecutablePathACL(handle)
+		}
+		if err != nil {
+			return cleanup(err)
+		}
+	}
+	return protected, nil
+}
+
+func openProtectedObject(path string, directory bool) (windows.Handle, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	access := uint32(windows.READ_CONTROL | windows.FILE_READ_ATTRIBUTES)
+	flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT)
+	if directory {
+		flags |= windows.FILE_FLAG_BACKUP_SEMANTICS
+	} else {
+		access |= windows.GENERIC_READ
+	}
+	handle, err := windows.CreateFile(name, access, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, flags, 0)
+	if err != nil {
+		return 0, fmt.Errorf("open protected object: %w", err)
+	}
+	return handle, nil
+}
+
+func sameProtectedIdentity(before, after protectedIdentity) error {
+	if before != after {
+		return errors.New("protected filesystem identity or metadata changed")
+	}
+	return nil
+}
+
+func verifyFileIdentityAtPath(path string, handle windows.Handle, expected protectedIdentity) error {
+	actual, err := protectedFileIdentity(handle, false)
+	if err != nil {
+		return err
+	}
+	if err := sameProtectedIdentity(expected, actual); err != nil {
+		return err
+	}
+	if err := verifyProtectedHandlePath(path, handle); err != nil {
+		return err
+	}
+	second, err := openProtectedObject(path, false)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(second)
+	observed, err := protectedFileIdentity(second, false)
+	if err != nil {
+		return err
+	}
+	if err := verifyProtectedHandlePath(path, second); err != nil {
+		return err
+	}
+	return sameProtectedIdentity(expected, observed)
+}
+

@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -101,10 +100,10 @@ type winTrustProviderCert struct {
 // the Windows trust provider and returns the SHA-256 certificate fingerprint.
 // The caller MUST compare it to a separately provisioned, protected allowlist.
 func verifyAuthenticodePublisher(path string) (string, error) {
-	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) {
+	if _, err := protectedPathComponents(path); err != nil {
 		return "", errors.New("broker publisher verification requires an absolute executable path")
 	}
-	filePath, err := windows.UTF16PtrFromString(filepath.Clean(path))
+	filePath, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return "", fmt.Errorf("encode executable path: %w", err)
 	}
@@ -120,19 +119,19 @@ func verifyAuthenticodePublisher(path string) (string, error) {
 }
 
 func verifyAuthenticodePublisherHandle(path string, file windows.Handle) (string, error) {
-	if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) || file == 0 || file == windows.InvalidHandle {
+	if _, err := protectedPathComponents(path); err != nil || file == 0 || file == windows.InvalidHandle {
 		return "", errors.New("broker publisher verification requires an absolute path and valid open file handle")
 	}
-	filePath, err := windows.UTF16PtrFromString(filepath.Clean(path))
+	filePath, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return "", fmt.Errorf("encode executable path: %w", err)
 	}
-	var fileInfoByHandle windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(file, &fileInfoByHandle); err != nil {
-		return "", fmt.Errorf("inspect broker executable handle: %w", err)
+	before, err := protectedFileIdentity(file, false)
+	if err != nil {
+		return "", err
 	}
-	if fileInfoByHandle.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-		return "", errors.New("broker executable must not be a reparse point")
+	if err := verifyFileIdentityAtPath(path, file, before); err != nil {
+		return "", err
 	}
 	action := winTrustGUID{
 		Data1: 0x00AAC56B,
@@ -203,6 +202,9 @@ func verifyAuthenticodePublisherHandle(path string, file windows.Handle) (string
 	)
 	if ok == 0 || hashSize != uint32(len(hash)) {
 		return "", fmt.Errorf("read Authenticode signer certificate SHA-256 fingerprint: %w", callErr)
+	}
+	if err := verifyFileIdentityAtPath(path, file, before); err != nil {
+		return "", err
 	}
 	return strings.ToUpper(hex.EncodeToString(hash[:])), nil
 }

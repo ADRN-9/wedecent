@@ -596,64 +596,13 @@ func openInstalledProductExecutable(imagePath, executableName string) (*protecte
 		return nil, errors.New("unapproved WeDecent executable role")
 	}
 	expected := filepath.Join(programFiles, "WeDecent", executableName)
-	actual, err := filepath.Abs(imagePath)
-	if err != nil {
-		return nil, fmt.Errorf("canonicalize pipe client image path: %w", err)
+	if _, err := protectedPathComponents(imagePath); err != nil {
+		return nil, err
 	}
-	if !strings.EqualFold(filepath.Clean(actual), filepath.Clean(expected)) {
+	if !strings.EqualFold(imagePath, expected) {
 		return nil, errors.New("image is not the approved installed WeDecent executable role")
 	}
-	protected := &protectedExecutable{}
-	cleanup := func(cause error) (*protectedExecutable, error) {
-		_ = protected.Close()
-		return nil, cause
-	}
-	volumeRoot := filepath.VolumeName(programFiles) + string(filepath.Separator)
-	for _, ancestor := range []string{volumeRoot, programFiles, filepath.Join(programFiles, "WeDecent")} {
-		name, err := windows.UTF16PtrFromString(ancestor)
-		if err != nil {
-			return cleanup(err)
-		}
-		flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT | windows.FILE_FLAG_BACKUP_SEMANTICS)
-		handle, err := windows.CreateFile(name, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, flags, 0)
-		if err != nil {
-			return cleanup(fmt.Errorf("open protected client image ancestor: %w", err))
-		}
-		var info windows.ByHandleFileInformation
-		if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
-			_ = windows.CloseHandle(handle)
-			return cleanup(fmt.Errorf("inspect protected client image ancestor: %w", err))
-		}
-		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-			_ = windows.CloseHandle(handle)
-			return cleanup(errors.New("client image ancestor is a reparse point or not a directory"))
-		}
-		if err := verifyProtectedExecutablePathACL(handle); err != nil {
-			_ = windows.CloseHandle(handle)
-			return cleanup(fmt.Errorf("client image ancestor ACL: %w", err))
-		}
-		protected.ancestors = append(protected.ancestors, handle)
-	}
-	name, err := windows.UTF16PtrFromString(expected)
-	if err != nil {
-		return cleanup(err)
-	}
-	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
-	if err != nil {
-		return cleanup(fmt.Errorf("open installed WeDecent executable without replacement sharing: %w", err))
-	}
-	protected.handle = handle
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
-		return cleanup(fmt.Errorf("inspect installed WeDecent executable: %w", err))
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
-		return cleanup(errors.New("installed WeDecent executable is not a regular non-reparse file"))
-	}
-	if err := verifyProtectedExecutablePathACL(handle); err != nil {
-		return cleanup(fmt.Errorf("installed executable ACL: %w", err))
-	}
-	return protected, nil
+	return openProtectedPath(expected, "")
 }
 
 // sameTokenUserSID compares the SID pointers in TOKEN_USER records.

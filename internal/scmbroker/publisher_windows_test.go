@@ -3,6 +3,7 @@
 package scmbroker
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -120,5 +121,80 @@ func TestSDDLMaskDetectsDirectoryMutationRights(t *testing.T) {
 		if got := sddlMaskHasWrite(tc.mask); got != tc.want {
 			t.Errorf("sddlMaskHasWrite(%q) = %v, want %v", tc.mask, got, tc.want)
 		}
+	}
+}
+
+func TestACLUnknownRightsFailClosed(t *testing.T) {
+	for _, mask := range []string{"ZZ", "GRZZ", "G", "", "0x", "0x100000000", "0x02000000", "0x12+0", "GRGR"} {
+		for _, ace := range []string{"(A;;" + mask + ";;;BU)", "(D;;" + mask + ";;;BU)", "(A;;" + mask + ";;;SY)", "(A;CIIO;" + mask + ";;;CO)"} {
+			if err := validateProtectedExecutablePathSDDL("O:SYG:SYD:P(A;;FA;;;SY)" + ace); err == nil {
+				t.Fatalf("accepted invalid rights: %s", ace)
+			}
+		}
+	}
+}
+
+func TestProtectedPathComponentsRelocated(t *testing.T) {
+	got, err := protectedPathComponents(`D:\Relocated\Apps\Program Files\WeDecent\wd-agent.exe`)
+	want := []string{`D:\`, `D:\Relocated`, `D:\Relocated\Apps`, `D:\Relocated\Apps\Program Files`, `D:\Relocated\Apps\Program Files\WeDecent`, `D:\Relocated\Apps\Program Files\WeDecent\wd-agent.exe`}
+	if err != nil || strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("unexpected traversal: %v %v", got, err)
+	}
+	for _, path := range []string{`C:relative.exe`, `C:\a\..\b.exe`, `C:\a.\b.exe`, `C:\a\\b.exe`, `C:\a\b.exe:stream`, `\\server\share\a.exe`, `\\?\C:\a.exe`, `C:/a.exe`, `C:\NUL.exe`} {
+		if _, err := protectedPathComponents(path); err == nil {
+			t.Fatalf("accepted ambiguous path %q", path)
+		}
+	}
+}
+
+func TestProtectedObjectIdentityRejectsUnexpectedTypes(t *testing.T) {
+	info := windows.ByHandleFileInformation{FileIndexLow: 7}
+	before, err := protectedIdentityFromInfo(1, info, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, attrs := range []uint32{windows.FILE_ATTRIBUTE_DIRECTORY, windows.FILE_ATTRIBUTE_REPARSE_POINT} {
+		bad := info
+		bad.FileAttributes = attrs
+		if _, err := protectedIdentityFromInfo(1, bad, false); err == nil {
+			t.Fatal("accepted unexpected filesystem attributes")
+		}
+	}
+	if _, err := protectedIdentityFromInfo(3, info, false); err == nil {
+		t.Fatal("accepted pipe object")
+	}
+	info.FileIndexLow++
+	after, err := protectedIdentityFromInfo(1, info, false)
+	if err != nil || sameProtectedIdentity(before, after) == nil {
+		t.Fatal("accepted changed identity")
+	}
+	if _, err := protectedFileIdentity(windows.InvalidHandle, false); err == nil {
+		t.Fatal("accepted unavailable metadata")
+	}
+}
+
+func TestProtectedNativeHandlePathMismatch(t *testing.T) {
+	dir := t.TempDir()
+	first := filepath.Join(dir, "first.exe")
+	second := filepath.Join(dir, "second.exe")
+	for _, path := range []string{first, second} {
+		if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handle, err := openProtectedObject(first, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+	identity, err := protectedFileIdentity(handle, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyFileIdentityAtPath(first, handle, identity); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyFileIdentityAtPath(second, handle, identity); err == nil {
+		t.Fatal("accepted mismatched path and file handle")
 	}
 }

@@ -19,10 +19,9 @@ const (
 // InstallService installs the broker only after the binary's signer matches
 // the independently provisioned publisher policy. It never invents a trust pin.
 func InstallService(executable string) error {
-	if !filepath.IsAbs(executable) {
+	if _, err := protectedPathComponents(executable); err != nil {
 		return errors.New("broker service executable path must be absolute")
 	}
-	executable = filepath.Clean(executable)
 	programFiles, err := programFilesPath()
 	if err != nil {
 		return fmt.Errorf("resolve Program Files known folder: %w", err)
