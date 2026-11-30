@@ -196,11 +196,17 @@ func TestPairingSecretIndependentProcessesRotateVersusRedeem(t *testing.T) {
 			t.Fatalf("subprocess readiness = %q, err=%v", line, err)
 		}
 	}
+	var release sync.WaitGroup
+	release.Add(len(children))
 	for _, child := range children {
-		if _, err := child.stdin.Write([]byte{1}); err != nil {
-			t.Fatal(err)
-		}
+		go func(child child) {
+			defer release.Done()
+			if _, err := child.stdin.Write([]byte{1}); err != nil {
+				t.Errorf("release subprocess: %v", err)
+			}
+		}(child)
 	}
+	release.Wait()
 	var rotatedSecret string
 	for i, child := range children {
 		if err := child.cmd.Wait(); err != nil {
