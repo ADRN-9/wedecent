@@ -20,7 +20,7 @@ func TestPairingStateDirectoryHasRestrictedACL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(h)
-	if err := verifyWindowsACL(h); err != nil {
+	if err := verifyWindowsDirectoryACL(h); err != nil {
 		t.Fatalf("state directory ACL verification failed: %v", err)
 	}
 }
