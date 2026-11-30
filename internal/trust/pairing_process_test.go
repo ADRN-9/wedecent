@@ -1,6 +1,7 @@
 package trust
 
 import (
+	"wedecent.com/wedecent/internal/testutil"
 	"bufio"
 	"fmt"
 	"os"
@@ -49,7 +50,7 @@ func TestPairingSecretConsumeSubprocessHelper(t *testing.T) {
 }
 
 func TestConsumePairingSecretConcurrentProcessesSingleUse(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	secret, err := RotatePairingSecret(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -117,7 +118,7 @@ func TestConsumePairingSecretConcurrentProcessesSingleUse(t *testing.T) {
 }
 
 func TestPairingSecretConcurrentRotationAndRedemption(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	oldSecret, err := RotatePairingSecret(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +154,7 @@ func TestPairingSecretConcurrentRotationAndRedemption(t *testing.T) {
 }
 
 func TestPairingSecretIndependentProcessesRotateVersusRedeem(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	oldSecret, err := RotatePairingSecret(dir)
 	if err != nil {
 		t.Fatal(err)
