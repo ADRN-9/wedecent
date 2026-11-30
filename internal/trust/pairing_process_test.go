@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -230,5 +231,39 @@ func TestPairingSecretIndependentProcessesRotateVersusRedeem(t *testing.T) {
 	}
 	if ok, err := ConsumePairingSecret(dir, rotatedSecret); err != nil || ok {
 		t.Fatalf("rotated secret reuse = (%v, %v), want (false, nil)", ok, err)
+	}
+}
+
+func TestPairingTrustLifecycleAsServiceAccount(t *testing.T) {
+	dir := os.Getenv("WEDECENT_SERVICE_STATE_DIR")
+	if dir == "" {
+		t.Skip("service-account integration is enabled only by the Windows installer CI harness")
+	}
+	secret, err := RotatePairingSecret(dir)
+	if err != nil {
+		t.Fatalf("rotate pairing secret: %v", err)
+	}
+	if ok, err := ConsumePairingSecret(dir, secret); err != nil || !ok {
+		t.Fatalf("pairing redemption = (%v, %v), want (true, nil)", ok, err)
+	}
+	if ok, err := ConsumePairingSecret(dir, secret); err != nil || ok {
+		t.Fatalf("pairing replay = (%v, %v), want (false, nil)", ok, err)
+	}
+	store, err := Open(filepath.Join(dir, "trusted-devices.json"))
+	if err != nil {
+		t.Fatalf("open service trust store: %v", err)
+	}
+	peer := Peer{ID: "wd_bbbbbbbbbbbbbbbb", Fingerprint: "SHA256:" + strings.Repeat("A", 64)}
+	if err := store.Put(peer); err != nil {
+		t.Fatalf("persist service trust: %v", err)
+	}
+	if got, ok := store.Get(peer.ID); !ok || got.Fingerprint != peer.Fingerprint {
+		t.Fatalf("persisted service trust = (%+v, %v)", got, ok)
+	}
+	if removed, err := store.Delete(peer.ID); err != nil || !removed {
+		t.Fatalf("revoke service trust = (%v, %v), want (true, nil)", removed, err)
+	}
+	if _, ok := store.Get(peer.ID); ok {
+		t.Fatal("revoked service trust remained present")
 	}
 }
