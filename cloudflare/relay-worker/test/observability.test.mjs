@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import {
@@ -13,6 +14,16 @@ import {
 } from "../src/observability.js";
 
 const deviceID = "wd_4ksk5edkttwsxqx4";
+
+test("query redaction is enabled at the supported observability scope", () => {
+  const config = JSON.parse(readFileSync(new URL("../wrangler.jsonc", import.meta.url), "utf8"));
+  const schema = JSON.parse(readFileSync(new URL("../node_modules/wrangler/config-schema.json", import.meta.url), "utf8"));
+  const properties = schema.definitions.Observability.properties;
+  assert.equal(config.observability.redact_query_string, true);
+  assert.equal(config.observability.logs.invocation_logs, false);
+  for (const key of Object.keys(config.observability)) assert.ok(Object.hasOwn(properties, key), key);
+  for (const key of Object.keys(config.observability.logs)) assert.ok(Object.hasOwn(properties.logs.properties, key), key);
+});
 
 test("metric context uses bounded labels and omits routing identifiers", () => {
   const context = relayMetricContext(

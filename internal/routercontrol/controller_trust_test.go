@@ -4,6 +4,7 @@ import (
 	"testing"
 	"wedecent.com/wedecent/internal/testutil"
 )
+
 func TestFileControllerTrustReloadsAddAndRevoke(t *testing.T) {
 	t.Parallel()
 

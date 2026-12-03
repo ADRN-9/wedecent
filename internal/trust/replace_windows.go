@@ -14,7 +14,7 @@ import (
 
 var (
 	kernel32ReplaceStore = syscall.NewLazyDLL("kernel32.dll")
-	procReplaceFileW = kernel32ReplaceStore.NewProc("ReplaceFileW")
+	procReplaceFileW     = kernel32ReplaceStore.NewProc("ReplaceFileW")
 )
 
 func replaceStoreFile(source, destination string) error {

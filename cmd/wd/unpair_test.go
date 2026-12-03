@@ -5,11 +5,12 @@ import (
 	"path/filepath"
 	"testing"
 
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
 func TestRunUnpairRemovesLocalDeviceTrust(t *testing.T) {
-	state := t.TempDir()
+	state := testutil.PrivateStateDir(t)
 	path := filepath.Join(state, "trusted-devices.json")
 	store, err := trust.Open(path)
 	if err != nil {
@@ -29,7 +30,7 @@ func TestRunUnpairRemovesLocalDeviceTrust(t *testing.T) {
 }
 
 func TestRunUnpairRejectsUnknownDevice(t *testing.T) {
-	state := t.TempDir()
+	state := testutil.PrivateStateDir(t)
 	err := runUnpair([]string{"--state", state, "wd_aaaaaaaaaaaaaaaa"})
 	if !errors.Is(err, trust.ErrPeerNotFound) {
 		t.Fatalf("error = %v, want ErrPeerNotFound", err)

@@ -4,10 +4,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"wedecent.com/wedecent/internal/testutil"
 )
 
 func TestStoreCanReplaceExistingFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "trusted-devices.json")
+	path := filepath.Join(testutil.PrivateStateDir(t), "trusted-devices.json")
 	store, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -35,7 +37,7 @@ func TestOpenRejectsSymlink(t *testing.T) {
 	if testing.Short() {
 		t.Skip("symlink test")
 	}
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	target := filepath.Join(dir, "target.json")
 	if err := os.WriteFile(target, []byte(`{"peers":{}}`), 0o600); err != nil {
 		t.Fatal(err)

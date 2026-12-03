@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
 	"wedecent.com/wedecent/internal/testutil"
 )
 
@@ -56,7 +57,7 @@ func TestConsumePairingSecretRejectsSymlinkAndHardlinkFiles(t *testing.T) {
 		}
 	})
 	t.Run("hardlink", func(t *testing.T) {
-		dir := t.TempDir()
+		dir := testutil.PrivateStateDir(t)
 		secret := "test-secret"
 		path := filepath.Join(dir, "pairing-secret.sha256")
 		if err := os.WriteFile(path, []byte(HashSecret(secret)+"\n"), 0o600); err != nil {

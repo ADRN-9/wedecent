@@ -195,7 +195,10 @@ jobs:
           node-version: '24'
       - name: Install pinned Worker tooling
         working-directory: cloudflare/relay-worker
-        run: npm install --ignore-scripts --no-audit --no-fund
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Reject high or critical Worker tooling advisories
+        working-directory: cloudflare/relay-worker
+        run: npm audit --audit-level=high
       - name: Check Worker syntax
         working-directory: cloudflare/relay-worker
         run: |

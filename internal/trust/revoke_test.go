@@ -6,10 +6,12 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"wedecent.com/wedecent/internal/testutil"
 )
 
 func TestStoreReloadsExternalRevocation(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "trusted-clients.json")
+	path := filepath.Join(testutil.PrivateStateDir(t), "trusted-clients.json")
 	writer, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -35,7 +37,7 @@ func TestStoreReloadsExternalRevocation(t *testing.T) {
 }
 
 func TestRevokeRemovesOnlyExactPeer(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "trusted-devices.json")
+	path := filepath.Join(testutil.PrivateStateDir(t), "trusted-devices.json")
 	store, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +71,7 @@ func TestRevokeRemovesOnlyExactPeer(t *testing.T) {
 }
 
 func TestRevokeRejectsInvalidIDBeforeMutation(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	path := filepath.Join(dir, "trusted-devices.json")
 	if _, err := Revoke(path, "../trusted-clients.json"); err == nil {
 		t.Fatal("invalid ID unexpectedly accepted")
@@ -83,7 +85,7 @@ func TestRevokeRejectsInvalidIDBeforeMutation(t *testing.T) {
 }
 
 func TestConcurrentStoresPreserveBothPuts(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "trusted-clients.json")
+	path := filepath.Join(testutil.PrivateStateDir(t), "trusted-clients.json")
 	firstStore, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -130,7 +132,7 @@ func TestConcurrentStoresPreserveBothPuts(t *testing.T) {
 }
 
 func TestReloadFailureFailsClosed(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "trusted-clients.json")
+	path := filepath.Join(testutil.PrivateStateDir(t), "trusted-clients.json")
 	store, err := Open(path)
 	if err != nil {
 		t.Fatal(err)

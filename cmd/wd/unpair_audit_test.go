@@ -8,11 +8,12 @@ import (
 	"testing"
 
 	"wedecent.com/wedecent/internal/audit"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
 func TestRunUnpairAuditsAttemptAndSuccess(t *testing.T) {
-	stateDir := t.TempDir()
+	stateDir := testutil.PrivateStateDir(t)
 	store, err := trust.Open(filepath.Join(stateDir, "trusted-devices.json"))
 	if err != nil {
 		t.Fatal(err)

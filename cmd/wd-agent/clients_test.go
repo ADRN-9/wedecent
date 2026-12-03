@@ -5,11 +5,12 @@ import (
 	"path/filepath"
 	"testing"
 
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
 func TestRunClientsRevokeRemovesClientTrust(t *testing.T) {
-	state := t.TempDir()
+	state := testutil.PrivateStateDir(t)
 	path := filepath.Join(state, "trusted-clients.json")
 	store, err := trust.Open(path)
 	if err != nil {
@@ -29,7 +30,7 @@ func TestRunClientsRevokeRemovesClientTrust(t *testing.T) {
 }
 
 func TestRunClientsRevokeRejectsUnknownClient(t *testing.T) {
-	state := t.TempDir()
+	state := testutil.PrivateStateDir(t)
 	err := runClientsRevoke([]string{"--state", state, "wd_aaaaaaaaaaaaaaaa"})
 	if !errors.Is(err, trust.ErrPeerNotFound) {
 		t.Fatalf("error = %v, want ErrPeerNotFound", err)
@@ -37,7 +38,7 @@ func TestRunClientsRevokeRejectsUnknownClient(t *testing.T) {
 }
 
 func TestRunClientsRevokeDoesNotTouchOtherTrustDomains(t *testing.T) {
-	state := t.TempDir()
+	state := testutil.PrivateStateDir(t)
 	clientPath := filepath.Join(state, "trusted-clients.json")
 	routePath := filepath.Join(state, "trusted-route-routers.json")
 	clientStore, err := trust.Open(clientPath)
