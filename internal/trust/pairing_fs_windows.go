@@ -9,8 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -122,7 +122,7 @@ func verifyWindowsDirectoryACL(handle windows.Handle) error {
 }
 
 func applyPrivateWindowsACL(handle windows.Handle) error {
-	userSID, _, err := currentWindowsSIDs()
+	userSID, err := currentWindowsUserSID()
 	if err != nil {
 		return err
 	}

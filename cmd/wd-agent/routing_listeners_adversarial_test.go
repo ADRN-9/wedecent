@@ -21,6 +21,7 @@ import (
 	"wedecent.com/wedecent/internal/meshnet"
 	"wedecent.com/wedecent/internal/meshstate"
 	"wedecent.com/wedecent/internal/session"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
@@ -446,9 +447,9 @@ func adversarialClosedTCPAddress(t *testing.T) string {
 func TestRoutingListenerAdversarialReplaySurvivesRestartBeforeDestinationDial(
 	t *testing.T,
 ) {
-	aDir := t.TempDir()
-	bDir := t.TempDir()
-	cDir := t.TempDir()
+	aDir := testutil.PrivateStateDir(t)
+	bDir := testutil.PrivateStateDir(t)
+	cDir := testutil.PrivateStateDir(t)
 
 	a := adversarialIdentity(t, aDir, "source-a")
 	b := adversarialIdentity(t, bDir, "router-b")
@@ -663,9 +664,9 @@ func TestRoutingListenerAdversarialReplaySurvivesRestartBeforeDestinationDial(
 func TestRoutingListenerAdversarialAuthorizationFailuresHaveNoDialSideEffects(
 	t *testing.T,
 ) {
-	aDir := t.TempDir()
-	bDir := t.TempDir()
-	cDir := t.TempDir()
+	aDir := testutil.PrivateStateDir(t)
+	bDir := testutil.PrivateStateDir(t)
+	cDir := testutil.PrivateStateDir(t)
 
 	a := adversarialIdentity(t, aDir, "source-a")
 	b := adversarialIdentity(t, bDir, "router-b")
@@ -862,9 +863,9 @@ func TestRoutingListenerAdversarialAuthorizationFailuresHaveNoDialSideEffects(
 func TestRoutingListenerAdversarialTerminalTrustDoesNotGrantRoutingTrust(
 	t *testing.T,
 ) {
-	aDir := t.TempDir()
-	bDir := t.TempDir()
-	cDir := t.TempDir()
+	aDir := testutil.PrivateStateDir(t)
+	bDir := testutil.PrivateStateDir(t)
+	cDir := testutil.PrivateStateDir(t)
 
 	a := adversarialIdentity(t, aDir, "source-a")
 	b := adversarialIdentity(t, bDir, "router-b")
@@ -964,8 +965,8 @@ func TestRoutingListenerAdversarialTerminalTrustDoesNotGrantRoutingTrust(
 func TestRoutingListenerAdversarialOversizedWDRTGetsStableInvalidRequest(
 	t *testing.T,
 ) {
-	aDir := t.TempDir()
-	bDir := t.TempDir()
+	aDir := testutil.PrivateStateDir(t)
+	bDir := testutil.PrivateStateDir(t)
 
 	a := adversarialIdentity(t, aDir, "source-a")
 	b := adversarialIdentity(t, bDir, "router-b")

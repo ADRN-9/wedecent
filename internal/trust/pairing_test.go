@@ -6,10 +6,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"wedecent.com/wedecent/internal/testutil"
 )
 
 func TestConsumePairingSecretConcurrentSingleUse(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	secret, err := RotatePairingSecret(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +57,7 @@ func TestConsumePairingSecretConcurrentSingleUse(t *testing.T) {
 }
 
 func TestConsumePairingSecretRejectsInvalidAndMissingSecrets(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	secret, err := RotatePairingSecret(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +75,7 @@ func TestConsumePairingSecretRejectsInvalidAndMissingSecrets(t *testing.T) {
 }
 
 func TestConsumePairingSecretFailsClosedOnPersistenceErrors(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	path := filepath.Join(dir, "pairing-secret.sha256")
 	if err := os.Mkdir(path, 0o700); err != nil {
 		t.Fatal(err)
@@ -84,7 +86,7 @@ func TestConsumePairingSecretFailsClosedOnPersistenceErrors(t *testing.T) {
 }
 
 func TestConsumePairingSecretRejectsMalformedState(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	path := filepath.Join(dir, "pairing-secret.sha256")
 	if err := os.WriteFile(path, []byte("not-a-sha256-hash\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -95,7 +97,7 @@ func TestConsumePairingSecretRejectsMalformedState(t *testing.T) {
 }
 
 func TestConsumedSecretStaysConsumedWhenTrustPersistenceFails(t *testing.T) {
-	dir := t.TempDir()
+	dir := testutil.PrivateStateDir(t)
 	secret, err := RotatePairingSecret(dir)
 	if err != nil {
 		t.Fatal(err)

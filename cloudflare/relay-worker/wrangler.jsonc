@@ -18,11 +18,11 @@
   ],
   "observability": {
     "enabled": true,
+    "redact_query_string": true,
     "logs": {
       "enabled": true,
       "invocation_logs": false,
-      "head_sampling_rate": 0.1,
-      "redact_query_string": true
+      "head_sampling_rate": 0.1
     },
     "traces": {
       "enabled": true,

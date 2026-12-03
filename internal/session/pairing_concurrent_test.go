@@ -66,8 +66,8 @@ func TestConcurrentTLSPairingRedeemsSecretOnce(t *testing.T) {
 			handshakes <- nil
 			payload, err := protocol.JSON(protocol.PairRequest{
 				PairingSecret: secret,
-				ClientID: clientID.ID,
-				ClientName: clientID.Name,
+				ClientID:      clientID.ID,
+				ClientName:    clientID.Name,
 			})
 			if err != nil {
 				failures.Add(1)
