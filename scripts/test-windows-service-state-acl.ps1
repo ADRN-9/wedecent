@@ -13,21 +13,53 @@ $name = 'WdSvcTest' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
 $passwordText = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)) + 'aA1!'
 $password = ConvertTo-SecureString $passwordText -AsPlainText -Force
 $credential = $null
-$programDataRoot = Join-Path $env:ProgramData 'WeDecent'
-$stateDir = Join-Path $programDataRoot ('service-state-test-' + [Guid]::NewGuid().ToString('N'))
-$probeRoot = Join-Path $programDataRoot ('hardlink-probe-' + [Guid]::NewGuid().ToString('N'))
-$probeAlias = Join-Path $programDataRoot ('hardlink-alias-' + [Guid]::NewGuid().ToString('N'))
-$testBinary = Join-Path $stateDir 'service-state.test.exe'
+$programDataRoot = Join-Path $env:ProgramData ('WeDecent-Acceptance-' + [Guid]::NewGuid().ToString('N'))
+$stateDir = Join-Path $programDataRoot 'state'
+$probeRoot = Join-Path $programDataRoot 'hardlink-probe'
+$probeAlias = Join-Path $programDataRoot 'hardlink-alias'
+$binDir = Join-Path $programDataRoot 'bin'
+$testBinary = Join-Path $binDir 'service-state.test.exe'
+$agentExe = Join-Path $binDir 'wd-agent.exe'
+$wrapper = Join-Path $binDir 'service-state-test.ps1'
 $stdout = Join-Path $stateDir 'service-state-test.out'
 $stderr = Join-Path $stateDir 'service-state-test.err'
+$serviceName = 'WeDecentTest-' + [Guid]::NewGuid().ToString('N')
+$serviceInstallAttempted = $false
+$rootCreated = $false
+$hadServiceLogonRight = $null
+$childPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+if (-not (Test-Path -LiteralPath $childPowerShell -PathType Leaf)) {
+    throw 'System Windows PowerShell is required for the service-account wrapper.'
+}
 $user = $null
 $oldStateDir = $env:WEDECENT_SERVICE_STATE_DIR
+$primaryError = $null
+$PSNativeCommandUseErrorActionPreference = $false
 
 try {
-    $null = New-Item -ItemType Directory -Force -Path $programDataRoot
-    $user = New-LocalUser -Name $name -Password $password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'Temporary WeDecent service identity integration test'
+    $null = New-Item -ItemType Directory -Path $programDataRoot -ErrorAction Stop
+    $rootCreated = $true
+    $user = New-LocalUser -Name $name -Password $password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'WeDecent service integration test'
     $credential = [PSCredential]::new(".\$name", $password)
     $serviceSid = $user.SID.Value
+
+    # Keep administrator-executed binaries out of service-writable state.
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+    foreach ($sidText in @('S-1-5-18', 'S-1-5-32-544', $serviceSid)) {
+        $sid = [Security.Principal.SecurityIdentifier]::new($sidText)
+        $rights = [Security.AccessControl.FileSystemRights]::FullControl
+        if ($sidText -eq $serviceSid) {
+            $rights = [Security.AccessControl.FileSystemRights]::ReadAndExecute
+        }
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, $rights, $inherit, [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Allow))
+    }
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    Set-Acl -LiteralPath $programDataRoot -AclObject $acl
+    $null = New-Item -ItemType Directory -Path $binDir
 
     $installerPath = Join-Path $repoRoot 'installer/windows/Install-WeDecent.ps1'
     $tokens = $null
@@ -66,6 +98,7 @@ try {
     $probeFile = Join-Path $probeRoot 'state.txt'
     $null = New-Item -ItemType Directory -Force -Path $probeRoot
     [IO.File]::WriteAllText($probeFile, 'hard-link-regression')
+    $null = Get-WeDecentHardLinkCount -Path $probeFile
     [WeDecentInstallerNative]::CreateHardLinkForTest($probeAlias, $probeFile)
     $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
         [Security.AccessControl.AccessControlSections]::Group -bor
@@ -108,15 +141,19 @@ try {
     $quotedBinary = $testBinary.Replace("'", "''")
     $wrapperLines = @(
         ('$env:WEDECENT_SERVICE_STATE_DIR = ' + "'" + $quotedState + "'"),
-        ("& '" + $quotedBinary + "' -test.run TestPairingTrustLifecycleAsServiceAccount -test.count=1"),
+        ("& '" + $quotedBinary + "' '-test.run=^TestPairingTrustLifecycleAsServiceAccount$' '-test.count=1' '-test.v'"),
         'exit $LASTEXITCODE'
     )
     Set-Content -LiteralPath $wrapper -Value ($wrapperLines -join [Environment]::NewLine) -Encoding UTF8
-    $process = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Credential $credential -LoadUserProfile -WorkingDirectory $stateDir -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $wrapper) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
+    $process = Start-Process -FilePath $childPowerShell -Credential $credential -LoadUserProfile -WorkingDirectory $stateDir -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $wrapper + '"')) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -Wait -PassThru
     if (Test-Path -LiteralPath $stdout) { Get-Content -LiteralPath $stdout }
-    if (Test-Path -LiteralPath $stderr) { Get-Content -LiteralPath $stderr | Write-Error }
+    if (Test-Path -LiteralPath $stderr) { Get-Content -LiteralPath $stderr }
     if ($process.ExitCode -ne 0) {
         throw "Service-account pairing/trust lifecycle test failed with exit code $($process.ExitCode)."
+    }
+    if (-not (Test-Path -LiteralPath $stdout) -or
+        -not (Select-String -LiteralPath $stdout -Pattern '^--- PASS: TestPairingTrustLifecycleAsServiceAccount\s' -Quiet)) {
+        throw 'Service-account regression did not report an explicit PASS.'
     }
     Write-Host "Service-account process-token pairing, trust persistence, and revocation passed for SID $serviceSid."
 
@@ -138,9 +175,9 @@ try {
         '--automatic=false',
         '--start=false'
     )
+    $serviceInstallAttempted = $true
     $passwordText | & $agentExe @installArgs | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "SCM service installation failed with exit code $LASTEXITCODE." }
-    $serviceInstalled = $true
 
     & $agentExe service start "--service-name=$serviceName" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "SCM service start failed with exit code $LASTEXITCODE." }
@@ -161,50 +198,69 @@ try {
         throw 'SCM service log did not confirm service startup.'
     }
     Write-Host "SCM service $serviceName reached running state and opened the migrated state directory under SID $serviceSid."
+} catch {
+    $primaryError = $_
+    throw
 } finally {
     $env:WEDECENT_SERVICE_STATE_DIR = $oldStateDir
-    $serviceCleanupSucceeded = $true
-    if ($serviceInstalled) {
+    $cleanupErrors = [Collections.Generic.List[string]]::new()
+    if ($serviceInstallAttempted) {
         try {
-            & $agentExe service stop "--service-name=$serviceName" 2>$null | Out-Null
-            if ($LASTEXITCODE -ne 0) { Write-Warning "SCM service stop returned exit code $LASTEXITCODE." }
-        } catch {
-            Write-Warning "SCM service stop failed: $($_.Exception.Message)"
-        }
-        try {
-            & $agentExe service uninstall "--service-name=$serviceName" 2>$null | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-                $serviceCleanupSucceeded = $false
-                Write-Warning "SCM service uninstall returned exit code $LASTEXITCODE."
+            $existing = @(Get-Service -ErrorAction Stop | Where-Object Name -eq $serviceName)
+            if ($existing.Count -gt 0) {
+                if ($existing[0].Status -ne 'Stopped') {
+                    & $agentExe service stop "--service-name=$serviceName" | Out-Null
+                    if ($LASTEXITCODE -ne 0) { throw "SCM stop failed: $LASTEXITCODE" }
+                }
+                $existing | ForEach-Object { $_.Dispose() }
+                & $agentExe service uninstall "--service-name=$serviceName" | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "SCM uninstall failed: $LASTEXITCODE" }
             }
+            $deadline = [DateTime]::UtcNow.AddSeconds(15)
+            do {
+                $remaining = @(Get-Service -ErrorAction Stop | Where-Object Name -eq $serviceName)
+                $remaining | ForEach-Object { $_.Dispose() }
+                if ($remaining.Count -eq 0) { break }
+                Start-Sleep -Milliseconds 250
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if ($remaining.Count -ne 0) { throw 'SCM service still exists.' }
         } catch {
-            $serviceCleanupSucceeded = $false
-            Write-Warning "SCM service uninstall failed: $($_.Exception.Message)"
+            $cleanupErrors.Add("SCM cleanup: $($_.Exception.Message)")
         }
     }
-    if ($serviceCleanupSucceeded) {
+    if ($cleanupErrors.Count -eq 0) {
         try {
             if ($null -ne $hadServiceLogonRight -and -not $hadServiceLogonRight -and $user) {
                 Set-ServiceLogonRight -Sid $user.SID.Value -Present $false
+                if (Test-ServiceLogonRight -Sid $user.SID.Value) { throw 'Service logon right remains.' }
             }
-        } catch {
-            Write-Warning "Service-logon-right cleanup failed: $($_.Exception.Message)"
-        }
+        } catch { $cleanupErrors.Add("Service logon right: $($_.Exception.Message)") }
         try {
-            Remove-Item -LiteralPath $testBinary, $wrapper, $agentExe, $stdout, $stderr -Force -ErrorAction SilentlyContinue
-            Remove-Item -LiteralPath $stateDir, $probeRoot, $probeAlias -Recurse -Force -ErrorAction SilentlyContinue
-        } catch {
-            Write-Warning "Temporary state cleanup failed: $($_.Exception.Message)"
-        }
+            if ($user) {
+                $profile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$($user.SID.Value)'" -ErrorAction Stop)
+                foreach ($entry in $profile) {
+                    if ($entry.Loaded) { throw 'Temporary profile is still loaded.' }
+                    Remove-CimInstance -InputObject $entry -ErrorAction Stop
+                }
+                Remove-LocalUser -Name $name -ErrorAction Stop
+                if (@(Get-LocalUser -ErrorAction Stop | Where-Object Name -eq $name).Count -ne 0) { throw 'Temporary user remains.' }
+            }
+        } catch { $cleanupErrors.Add("Account/profile: $($_.Exception.Message)") }
         try {
-            if ($user) { Remove-LocalUser -Name $name -ErrorAction SilentlyContinue }
-        } catch {
-            Write-Warning "Temporary service account cleanup failed: $($_.Exception.Message)"
-        }
-    } else {
-        Write-Warning "Preserving temporary service account $name and state $stateDir because SCM service removal failed."
+            if ($rootCreated) {
+                if (Test-Path -LiteralPath (Join-Path $programDataRoot '.wedecent-state-acl-migration.json')) {
+                    throw 'Preserving incomplete migration journal for recovery.'
+                }
+                Remove-Item -LiteralPath $programDataRoot -Recurse -Force -ErrorAction Stop
+                if (Test-Path -LiteralPath $programDataRoot) { throw 'Temporary test root remains.' }
+            }
+        } catch { $cleanupErrors.Add("Temporary root: $($_.Exception.Message)") }
     }
     $passwordText = $null
     $password = $null
     $credential = $null
+    if ($cleanupErrors.Count -gt 0) {
+        throw "Cleanup incomplete: $($cleanupErrors -join '; '). Test root: $programDataRoot. Service: $serviceName. Original failure: $primaryError"
+    }
+    Write-Host 'Temporary service, account and test state cleanup completed.'
 }

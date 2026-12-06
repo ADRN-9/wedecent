@@ -142,11 +142,15 @@ func applyPrivateWindowsACL(handle windows.Handle) error {
 }
 
 func openWindowsPath(path string, access uint32, creation uint32, flags uint32) (windows.Handle, error) {
+	return openWindowsPathWithSecurity(path, access, creation, flags, nil)
+}
+
+func openWindowsPathWithSecurity(path string, access uint32, creation uint32, flags uint32, security *windows.SecurityAttributes) (windows.Handle, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return windows.InvalidHandle, err
 	}
-	handle, err := windows.CreateFile(name, access|windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, creation, flags|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	handle, err := windows.CreateFile(name, access|windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, security, creation, flags|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
 	if err != nil {
 		return windows.InvalidHandle, err
 	}
@@ -306,7 +310,19 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 }
 
 func lockWindowsFile(path string) (func(), error) {
-	h, err := openWindowsPath(path, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL)
+	userSID, err := currentWindowsUserSID()
+	if err != nil {
+		return nil, err
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID.String() + ")")
+	if err != nil {
+		return nil, err
+	}
+	security := windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+	}
+	h, err := openWindowsPathWithSecurity(path, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, &security)
 	if err != nil {
 		return nil, err
 	}

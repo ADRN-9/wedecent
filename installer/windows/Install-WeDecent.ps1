@@ -235,7 +235,7 @@ function Initialize-WeDecentServiceState {
         if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing service state ACL migration across reparse point: $($target.FullName)"
         }
-        if (-not $target.PSIsContainer) {
+        if (-not (($attributes -band [IO.FileAttributes]::Directory) -ne 0)) {
             $linkCount = Get-WeDecentHardLinkCount -Path $target.FullName
             if ($linkCount -ne 1) {
                 throw "Refusing service state ACL migration for multiply-linked file: $($target.FullName) (links=$linkCount)"
@@ -251,7 +251,7 @@ function Initialize-WeDecentServiceState {
             [void]$nextAcl.RemoveAccessRuleSpecific($existing)
         }
         $inheritance = [Security.AccessControl.InheritanceFlags]::None
-        if ($target.PSIsContainer) {
+        if ((($attributes -band [IO.FileAttributes]::Directory) -ne 0)) {
             $inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
                 [Security.AccessControl.InheritanceFlags]::ObjectInherit
         }
@@ -271,7 +271,7 @@ function Initialize-WeDecentServiceState {
             OriginalSddl = $originalSddl
             ExpectedSddl = $nextAcl.GetSecurityDescriptorSddlForm($sections)
             Identity = $identity
-            IsDirectory = [bool]$target.PSIsContainer
+            IsDirectory = [bool](($attributes -band [IO.FileAttributes]::Directory) -ne 0)
         })
     }
 

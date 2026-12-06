@@ -280,7 +280,11 @@ func tokenWithoutBuiltinAdministrators(token windows.Token) (windows.Token, erro
 }
 
 func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing.T) {
-	processToken := windows.GetCurrentProcessToken()
+	var processToken windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &processToken); err != nil {
+		t.Fatal(err)
+	}
+	defer processToken.Close()
 	var token windows.Token
 	if err := windows.DuplicateTokenEx(
 		processToken,
@@ -303,7 +307,7 @@ func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing
 
 	// BUILTIN\Users is a normal enabled group in an interactive token.
 	// If it becomes the object owner, Windows implicitly grants WRITE_DAC.
-	unconstrainedOwner, err := windows.SecurityDescriptorFromString("O:BU D:P(A;;FA;;;SY)")
+	unconstrainedOwner, err := windows.SecurityDescriptorFromString("O:BUG:SYD:P(A;;FA;;;SY)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +321,7 @@ func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing
 
 	// The same token must not gain WRITE_DAC when the installer fixes the
 	// object owner to BUILTIN Administrators and does not grant Users access.
-	fixedOwner, err := windows.SecurityDescriptorFromString("O:BA D:P(A;;FA;;;SY)")
+	fixedOwner, err := windows.SecurityDescriptorFromString("O:BAG:SYD:P(A;;FA;;;SY)")
 	if err != nil {
 		t.Fatal(err)
 	}
