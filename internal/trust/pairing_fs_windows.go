@@ -23,6 +23,15 @@ func currentWindowsUserSID() (*windows.SID, error) {
 	return user.User.Sid, nil
 }
 
+func windowsServiceProcessIdentityAllowed(userSID *windows.SID) bool {
+	if userSID == nil { return false }
+	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
+		builtin, err := windows.StringToSid(sidText)
+		if err == nil && userSID.Equals(builtin) { return false }
+	}
+	return true
+}
+
 func windowsStateOwnerAllowed(owner, userSID *windows.SID) bool {
 	if owner == nil {
 		return false
@@ -56,6 +65,9 @@ func verifyWindowsACL(handle windows.Handle, serviceSID *windows.SID) error {
 	userSID, err := currentWindowsUserSID()
 	if err != nil {
 		return err
+	}
+	if !windowsServiceProcessIdentityAllowed(userSID) {
+		return fmt.Errorf("state access process is running under a built-in or invalid Windows identity")
 	}
 	if !windowsStateOwnerAllowed(owner, userSID) {
 		return fmt.Errorf("state path owner SID %v is not an approved process or platform owner", owner)
