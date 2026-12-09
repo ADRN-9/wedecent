@@ -324,7 +324,6 @@ try {
     $password = $null
     $credential = $null
     $pairSecret = $null
-    $pairSecretMatches = $null
     $installOutput = $null
     $pairSecretMatches = $null
     if ($cleanupErrors.Count -gt 0) {
