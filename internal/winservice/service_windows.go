@@ -507,6 +507,12 @@ func qualifyAccountForLookup(account, computerName string) string {
 // VerifyCurrentServiceSID compares the SCM-launched process token with the
 // account SID recorded in the protected service configuration.
 func VerifyCurrentServiceSID(expectedSIDText string) error {
+	actualSID, err := currentProcessSID()
+	if err != nil { return err }
+	return verifyServiceSID(expectedSIDText, actualSID)
+}
+
+func verifyServiceSID(expectedSIDText string, actualSID *windows.SID) error {
 	if strings.TrimSpace(expectedSIDText) == "" {
 		return errors.New("expected service SID is required")
 	}
@@ -514,8 +520,6 @@ func VerifyCurrentServiceSID(expectedSIDText string) error {
 	if err != nil || expectedSID.String() != expectedSIDText {
 		return errors.New("expected service SID is malformed")
 	}
-	actualSID, err := currentProcessSID()
-	if err != nil { return err }
 	if !serviceProcessIdentityAllowed(actualSID) {
 		return errors.New("SCM service is running under a built-in or invalid Windows identity")
 	}
