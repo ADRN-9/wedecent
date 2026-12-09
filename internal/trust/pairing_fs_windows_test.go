@@ -225,6 +225,16 @@ func TestPairingServiceSIDAuthorizationFailsClosed(t *testing.T) {
 	}
 }
 
+func TestPairingServiceSIDRejectsInstallerIdentity(t *testing.T) {
+	installerSID, err := currentWindowsUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rotatePairingSecretFileForService(t.TempDir(), "test-secret", installerSID.String()); err == nil {
+		t.Fatal("installer identity was accepted as the dedicated service SID")
+	}
+}
+
 func TestWindowsStateOwnerAcceptsOnlyAdministratorsOrSystem(t *testing.T) {
 	installerSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
 	if err != nil {

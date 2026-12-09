@@ -23,7 +23,17 @@ func rotatePairingSecretForCurrentProcess(dir string) (string, error) {
 	if !windowsServiceProcessIdentityAllowed(userSID) {
 		return "", fmt.Errorf("pairing secret rotation requires a dedicated non-built-in process identity")
 	}
-	return rotatePairingSecret(dir, userSID.String())
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	secret := base64.RawURLEncoding.EncodeToString(buf)
+	// This compatibility path binds the DACL to the actual current token SID.
+	// Installer/service provisioning must use RotatePairingSecretForService.
+	if err := rotatePairingSecretFile(dir, secret); err != nil {
+		return "", err
+	}
+	return secret, nil
 }
 
 func currentWindowsUserSID() (*windows.SID, error) {
@@ -507,6 +517,13 @@ func rotatePairingSecretFileForService(dir, secret, serviceSIDText string) error
 	system, _ := windows.StringToSid("S-1-5-18")
 	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
 		return fmt.Errorf("service SID must identify a dedicated service account")
+	}
+	installerSID, err := currentWindowsUserSID()
+	if err != nil {
+		return err
+	}
+	if installerSID.Equals(serviceSID) {
+		return fmt.Errorf("service SID must be distinct from the installer process identity")
 	}
 	return rotatePairingSecretFileWithSID(dir, secret, serviceSID)
 }

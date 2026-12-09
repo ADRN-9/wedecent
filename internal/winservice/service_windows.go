@@ -746,6 +746,13 @@ func RestrictDirectoryForSID(path, serviceSIDText string) error {
 	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
 		return errors.New("service SID must identify a dedicated service account")
 	}
+	installerToken, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("read installer process identity: %w", err)
+	}
+	if installerToken.User.Sid.Equals(serviceSID) {
+		return errors.New("service SID must be distinct from the installer process identity")
+	}
 	clean := filepath.Clean(path)
 	if err := validateStateTreeNoHardLinks(clean); err != nil {
 		return fmt.Errorf("preflight state tree before ACL restriction: %w", err)
