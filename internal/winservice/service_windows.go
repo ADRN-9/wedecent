@@ -508,7 +508,9 @@ func qualifyAccountForLookup(account, computerName string) string {
 // account SID recorded in the protected service configuration.
 func VerifyCurrentServiceSID(expectedSIDText string) error {
 	actualSID, err := currentProcessSID()
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	return verifyServiceSID(expectedSIDText, actualSID)
 }
 
@@ -531,12 +533,16 @@ func verifyServiceSID(expectedSIDText string, actualSID *windows.SID) error {
 
 func currentProcessSID() (*windows.SID, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
-	if err != nil { return nil, fmt.Errorf("read SCM process token SID: %w", err) }
+	if err != nil {
+		return nil, fmt.Errorf("read SCM process token SID: %w", err)
+	}
 	return user.User.Sid, nil
 }
 
 func serviceProcessIdentityAllowed(sid *windows.SID) bool {
-	if sid == nil { return false }
+	if sid == nil {
+		return false
+	}
 	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
 		builtin, err := windows.StringToSid(sidText)
 		if err == nil && sid.Equals(builtin) { return false }
