@@ -807,6 +807,9 @@ func localAccountGroupSIDs(username string) ([]*windows.SID, error) {
 	if entriesRead > 0 && buffer == nil {
 		return nil, errors.New("NetUserGetLocalGroups returned entries without a buffer")
 	}
+	if entriesRead != totalEntries {
+		return nil, fmt.Errorf("NetUserGetLocalGroups returned an incomplete group list: read %d of %d", entriesRead, totalEntries)
+	}
 	entries := unsafe.Slice((*localGroupUsersInfo0)(unsafe.Pointer(buffer)), int(entriesRead))
 	groups := make([]*windows.SID, 0, len(entries))
 	for _, entry := range entries {
