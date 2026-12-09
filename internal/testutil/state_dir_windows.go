@@ -45,11 +45,15 @@ func securePrivateStateDir(path string) error {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return fmt.Errorf("test state path is not a plain directory")
 	}
+	administrators, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		return err
+	}
 	return windows.SetSecurityInfo(
 		handle,
 		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		administrators,
 		nil,
 		dacl,
 		nil,
