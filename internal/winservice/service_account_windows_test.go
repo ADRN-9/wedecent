@@ -117,6 +117,9 @@ func TestDedicatedServiceAccountRejectsAllProhibitedBuiltIns(t *testing.T) {
 		if serviceProcessIdentityAllowed(sid) {
 			t.Fatalf("prohibited service identity %s was accepted", sidText)
 		}
+		if err := verifyServiceSID(sidText, sid); err == nil {
+			t.Fatalf("SCM runtime accepted prohibited service identity %s", sidText)
+		}
 	}
 }
 
