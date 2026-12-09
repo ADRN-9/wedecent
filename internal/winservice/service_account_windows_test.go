@@ -74,3 +74,9 @@ func TestVerifyServiceSIDRequiresExactRuntimeIdentity(t *testing.T) {
 		t.Fatal("LocalSystem was accepted as the dedicated service identity")
 	}
 }
+
+func TestResolveAccountSIDRejectsGroupPrincipals(t *testing.T) {
+	if _, err := ResolveAccountSID("Everyone"); err == nil {
+		t.Fatal("well-known group was accepted as a service account")
+	}
+}
