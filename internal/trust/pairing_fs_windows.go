@@ -38,14 +38,13 @@ func windowsStateOwnerAllowed(owner, userSID *windows.SID) bool {
 	return owner.Equals(administrators) || owner.Equals(system)
 }
 
-func windowsStateACLPrincipalAllowed(sid string, userSID *windows.SID) bool {
-	if userSID != nil && sid == userSID.String() {
-		return true
-	}
+func windowsStateACLPrincipalAllowed(sid string, userSID, serviceSID *windows.SID) bool {
+	if userSID != nil && sid == userSID.String() { return true }
+	if serviceSID != nil && sid == serviceSID.String() { return true }
 	return sid == "SY" || sid == "S-1-5-18" || sid == "BA" || sid == "S-1-5-32-544"
 }
 
-func verifyWindowsACL(handle windows.Handle) error {
+func verifyWindowsACL(handle windows.Handle, serviceSID *windows.SID) error {
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("read state ACL: %w", err)
@@ -92,7 +91,7 @@ func verifyWindowsACL(handle windows.Handle) error {
 		}
 		sid := ace[5]
 		aceCount++
-		if !windowsStateACLPrincipalAllowed(sid, userSID) {
+		if !windowsStateACLPrincipalAllowed(sid, userSID, serviceSID) {
 			return fmt.Errorf("state DACL grants access to unapproved principal SID %q (token user=%q)", sid, userSID.String())
 		}
 		aclText = aclText[open+2+close:]
@@ -104,7 +103,11 @@ func verifyWindowsACL(handle windows.Handle) error {
 }
 
 func verifyWindowsDirectoryACL(handle windows.Handle) error {
-	if err := verifyWindowsACL(handle); err != nil {
+	return verifyWindowsDirectoryACLForService(handle, nil)
+}
+
+func verifyWindowsDirectoryACLForService(handle windows.Handle, serviceSID *windows.SID) error {
+	if err := verifyWindowsACL(handle, serviceSID); err != nil {
 		return err
 	}
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
@@ -121,12 +124,19 @@ func verifyWindowsDirectoryACL(handle windows.Handle) error {
 	return nil
 }
 
-func applyPrivateWindowsACL(handle windows.Handle) error {
+func applyPrivateWindowsACL(handle windows.Handle, serviceSID *windows.SID) error {
 	userSID, err := currentWindowsUserSID()
 	if err != nil {
 		return err
 	}
 	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID.String() + ")"
+	if serviceSID != nil && !serviceSID.Equals(userSID) {
+		administrators, _ := windows.StringToSid("S-1-5-32-544")
+		system, _ := windows.StringToSid("S-1-5-18")
+		if !serviceSID.Equals(administrators) && !serviceSID.Equals(system) {
+			sddl += "(A;;FA;;;" + serviceSID.String() + ")"
+		}
+	}
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err
@@ -138,7 +148,7 @@ func applyPrivateWindowsACL(handle windows.Handle) error {
 	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
 		return fmt.Errorf("apply private state DACL: %w", err)
 	}
-	return verifyWindowsACL(handle)
+	return verifyWindowsACL(handle, serviceSID)
 }
 
 func openWindowsPath(path string, access uint32, creation uint32, flags uint32) (windows.Handle, error) {
@@ -210,7 +220,7 @@ func openWindowsRelativeDirectory(parent windows.Handle, name string, access uin
 	return handle, nil
 }
 
-func openSecureStateDir(path string, create bool) (windows.Handle, error) {
+func openSecureStateDir(path string, create bool, serviceSID *windows.SID) (windows.Handle, error) {
 	abs, err := resolveWindowsStateDir(path)
 	if err != nil {
 		return windows.InvalidHandle, err
@@ -277,11 +287,11 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 		return windows.InvalidHandle, fmt.Errorf("state directory path is empty")
 	}
 	if created {
-		if err := applyPrivateWindowsACL(final); err != nil {
+		if err := applyPrivateWindowsACL(final, serviceSID); err != nil {
 			_ = windows.CloseHandle(final)
 			return windows.InvalidHandle, err
 		}
-	} else if err := verifyWindowsACL(final); err != nil {
+	} else if err := verifyWindowsACL(final, serviceSID); err != nil {
 		_ = windows.CloseHandle(final)
 		return windows.InvalidHandle, err
 	}
@@ -302,14 +312,14 @@ func openSecureStateDir(path string, create bool) (windows.Handle, error) {
 			return windows.InvalidHandle, err
 		}
 	}
-	if err := verifyWindowsDirectoryACL(final); err != nil {
+	if err := verifyWindowsDirectoryACLForService(final, serviceSID); err != nil {
 		_ = windows.CloseHandle(final)
 		return windows.InvalidHandle, err
 	}
 	return final, nil
 }
 
-func lockWindowsFile(path string) (func(), error) {
+func lockWindowsFile(path string, serviceSID *windows.SID) (func(), error) {
 	userSID, err := currentWindowsUserSID()
 	if err != nil {
 		return nil, err
@@ -321,6 +331,15 @@ func lockWindowsFile(path string) (func(), error) {
 	security := windows.SecurityAttributes{
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: sd,
+	}
+	if serviceSID != nil && !serviceSID.Equals(userSID) {
+		administrators, _ := windows.StringToSid("S-1-5-32-544")
+		system, _ := windows.StringToSid("S-1-5-18")
+		if !serviceSID.Equals(administrators) && !serviceSID.Equals(system) {
+			sd, err = windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID.String() + ")(A;;FA;;;" + serviceSID.String() + ")")
+			if err != nil { return nil, err }
+			security.SecurityDescriptor = sd
+		}
 	}
 	h, err := openWindowsPathWithSecurity(path, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, &security)
 	if err != nil {
@@ -335,7 +354,7 @@ func lockWindowsFile(path string) (func(), error) {
 		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("state lock is not a regular file")
 	}
-	if err := verifyWindowsACL(h); err != nil {
+	if err := verifyWindowsACL(h, serviceSID); err != nil {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
@@ -351,22 +370,36 @@ func lockWindowsFile(path string) (func(), error) {
 }
 
 func rotatePairingSecretFile(dir string, secret string) error {
+	return rotatePairingSecretFileWithSID(dir, secret, nil)
+}
+
+func rotatePairingSecretFileForService(dir, secret, serviceSIDText string) error {
+	if strings.TrimSpace(serviceSIDText) == "" { return fmt.Errorf("service SID is required") }
+	serviceSID, err := windows.StringToSid(serviceSIDText)
+	if err != nil || serviceSID.String() != serviceSIDText { return fmt.Errorf("service SID is malformed") }
+	administrators, _ := windows.StringToSid("S-1-5-32-544")
+	system, _ := windows.StringToSid("S-1-5-18")
+	if serviceSID.Equals(administrators) || serviceSID.Equals(system) { return fmt.Errorf("service SID must identify a dedicated service account") }
+	return rotatePairingSecretFileWithSID(dir, secret, serviceSID)
+}
+
+func rotatePairingSecretFileWithSID(dir string, secret string, serviceSID *windows.SID) error {
 	dir, err := resolveWindowsStateDir(dir)
 	if err != nil {
 		return err
 	}
-	dirHandle, err := openSecureStateDir(dir, true)
+	dirHandle, err := openSecureStateDir(dir, true, serviceSID)
 	if err != nil {
 		return err
 	}
 	_ = windows.CloseHandle(dirHandle)
-	unlock, err := lockWindowsFile(filepath.Join(dir, "pairing-secret.sha256.lock"))
+	unlock, err := lockWindowsFile(filepath.Join(dir, "pairing-secret.sha256.lock"), serviceSID)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	if err := validateExistingWindowsPairingSecret(filepath.Join(dir, "pairing-secret.sha256")); err != nil {
+	if err := validateExistingWindowsPairingSecret(filepath.Join(dir, "pairing-secret.sha256"), serviceSID); err != nil {
 		return err
 	}
 
@@ -379,7 +412,7 @@ func rotatePairingSecretFile(dir string, secret string) error {
 	if err != nil {
 		return err
 	}
-	if err := applyPrivateWindowsACL(h); err != nil {
+	if err := applyPrivateWindowsACL(h, serviceSID); err != nil {
 		_ = windows.CloseHandle(h)
 		_ = os.Remove(tmp)
 		return err
@@ -423,12 +456,12 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	dirHandle, err := openSecureStateDir(dir, false)
+	dirHandle, err := openSecureStateDir(dir, false, nil)
 	if err != nil {
 		return false, err
 	}
 	defer windows.CloseHandle(dirHandle)
-	unlock, err := lockWindowsFile(filepath.Join(dir, "pairing-secret.sha256.lock"))
+	unlock, err := lockWindowsFile(filepath.Join(dir, "pairing-secret.sha256.lock"), nil)
 	if err != nil {
 		return false, err
 	}
@@ -451,7 +484,7 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 		_ = windows.CloseHandle(h)
 		return false, fmt.Errorf("pairing secret state is not a regular file")
 	}
-	if err := verifyWindowsACL(h); err != nil {
+	if err := verifyWindowsACL(h, nil); err != nil {
 		_ = windows.CloseHandle(h)
 		return false, err
 	}
@@ -493,7 +526,7 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 	return true, nil
 }
 
-func validateExistingWindowsPairingSecret(path string) error {
+func validateExistingWindowsPairingSecret(path string, serviceSID *windows.SID) error {
 	h, err := openWindowsPath(path, windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
 	if err == windows.ERROR_FILE_NOT_FOUND || err == windows.ERROR_PATH_NOT_FOUND {
 		return nil
@@ -510,5 +543,5 @@ func validateExistingWindowsPairingSecret(path string) error {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 || size == 0 || size > 128 {
 		return fmt.Errorf("existing pairing secret state must be a single-link regular file")
 	}
-	return verifyWindowsACL(h)
+	return verifyWindowsACL(h, serviceSID)
 }
