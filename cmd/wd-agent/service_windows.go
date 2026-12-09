@@ -479,18 +479,21 @@ func serviceNameOnlyFlags(name string, args []string) (string, error) {
 
 func extractServiceSID(args []string) (string, []string, error) {
 	serviceSID := ""
+	seen := false
 	rest := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--service-account-sid" {
 			if i+1 >= len(args) { return "", nil, errors.New("--service-account-sid requires a value") }
-			if serviceSID != "" { return "", nil, errors.New("--service-account-sid was specified more than once") }
+			if seen { return "", nil, errors.New("--service-account-sid was specified more than once") }
+			seen = true
 			serviceSID = args[i+1]
 			i++
 			continue
 		}
 		if strings.HasPrefix(arg, "--service-account-sid=") {
-			if serviceSID != "" { return "", nil, errors.New("--service-account-sid was specified more than once") }
+			if seen { return "", nil, errors.New("--service-account-sid was specified more than once") }
+			seen = true
 			serviceSID = strings.TrimPrefix(arg, "--service-account-sid=")
 			continue
 		}
