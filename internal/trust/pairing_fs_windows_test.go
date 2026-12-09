@@ -172,13 +172,17 @@ func TestWindowsStateDACLDoesNotAuthorizeTokenDefaultOwnerGroup(t *testing.T) {
 func TestWindowsServiceProcessIdentityRejectsBuiltInAccounts(t *testing.T) {
 	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
 		sid, err := windows.StringToSid(sidText)
-		if err != nil { t.Fatal(err) }
+		if err != nil {
+		t.Fatal(err)
+	}
 		if windowsServiceProcessIdentityAllowed(sid) {
 			t.Fatalf("built-in process identity %s was accepted", sidText)
 		}
 	}
 	standard, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !windowsServiceProcessIdentityAllowed(standard) {
 		t.Fatal("standard service account SID was rejected")
 	}
@@ -189,11 +193,17 @@ func TestWindowsServiceProcessIdentityRejectsBuiltInAccounts(t *testing.T) {
 
 func TestWindowsStateACLExplicitlyAuthorizesConfiguredServiceSID(t *testing.T) {
 	installerSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	unexpectedSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1200")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	if installerSID.Equals(serviceSID) { t.Fatal("installer and service identities must remain distinct") }
 	if !windowsStateACLPrincipalAllowed(serviceSID.String(), installerSID, serviceSID) {
 		t.Fatal("explicitly configured service SID was rejected during installer authorization")
