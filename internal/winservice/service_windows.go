@@ -14,6 +14,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -502,6 +504,14 @@ func qualifyAccountForLookup(account, computerName string) string {
 	return account
 }
 
+// ResolveAccountSID resolves the configured service account once so installer
+// ACL setup and trust-state authorization use the same immutable principal.
+func ResolveAccountSID(account string) (string, error) {
+	principal, err := accountSIDPrincipal(account)
+	if err != nil { return "", err }
+	return strings.TrimPrefix(principal, "*"), nil
+}
+
 func accountSIDPrincipal(account string) (string, error) {
 	account = strings.TrimSpace(account)
 	lookupAccount := account
@@ -528,20 +538,31 @@ func accountSIDPrincipal(account string) (string, error) {
 // to the configured service account, LocalSystem, and local Administrators.
 // The caller must be elevated and the directory must already exist.
 func RestrictDirectory(path, account string) error {
+	serviceSID, err := ResolveAccountSID(account)
+	if err != nil { return err }
+	return RestrictDirectoryForSID(path, serviceSID)
+}
+
+// RestrictDirectoryForSID applies the final state ACL using the SID resolved
+// before identity and pairing initialization.
+func RestrictDirectoryForSID(path, serviceSIDText string) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("state directory is required")
 	}
-	if strings.TrimSpace(account) == "" {
-		return errors.New("service account is required")
+	serviceSID, err := windows.StringToSid(serviceSIDText)
+	if err != nil || serviceSID.String() != serviceSIDText {
+		return errors.New("service SID is malformed")
+	}
+	administrators, _ := windows.StringToSid("S-1-5-32-544")
+	system, _ := windows.StringToSid("S-1-5-18")
+	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
+		return errors.New("service SID must identify a dedicated service account")
 	}
 	clean := filepath.Clean(path)
 	if err := validateStateTreeNoHardLinks(clean); err != nil {
 		return fmt.Errorf("preflight state tree before ACL restriction: %w", err)
 	}
-	principal, err := accountSIDPrincipal(account)
-	if err != nil {
-		return err
-	}
+	principal := "*" + serviceSID.String()
 
 	// Protect the state-directory root and make the allowed principals
 	// inheritable. Do not apply /inheritance:r recursively: doing so removes
