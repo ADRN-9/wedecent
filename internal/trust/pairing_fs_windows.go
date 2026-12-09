@@ -15,6 +15,17 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func rotatePairingSecretForCurrentProcess(dir string) (string, error) {
+	userSID, err := currentWindowsUserSID()
+	if err != nil {
+		return "", err
+	}
+	if !windowsServiceProcessIdentityAllowed(userSID) {
+		return "", fmt.Errorf("pairing secret rotation requires a dedicated non-built-in process identity")
+	}
+	return rotatePairingSecret(dir, userSID.String())
+}
+
 func currentWindowsUserSID() (*windows.SID, error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -47,25 +58,18 @@ func windowsStateOwnerAllowed(owner, _ *windows.SID) bool {
 	return owner.Equals(administrators) || owner.Equals(system)
 }
 
-func windowsStateACLPrincipalAllowed(sid string, _ *windows.SID, serviceSID *windows.SID) bool {
-	if serviceSID != nil && sid == serviceSID.String() {
-		return true
-	}
-	return sid == "SY" || sid == "S-1-5-18" || sid == "BA" || sid == "S-1-5-32-544"
-}
 
 func verifyWindowsACL(handle windows.Handle, serviceSID *windows.SID) error {
-	return verifyWindowsACLWithProtection(handle, serviceSID, true)
+	return verifyWindowsACLWithFlags(handle, serviceSID, true, []string{""})
 }
 
-// Installer migration may encounter inherited, but otherwise restricted,
-// state-file ACLs after the directory ACL migration. Only the installer may
-// validate that transitional shape before replacing/reprotecting the file.
+// Installer migration accepts only explicit or inherited copies of the exact
+// service-state ACE set. It does not authorize additional principals.
 func verifyWindowsACLForInstallerMigration(handle windows.Handle, serviceSID *windows.SID) error {
-	return verifyWindowsACLWithProtection(handle, serviceSID, false)
+	return verifyWindowsACLWithFlags(handle, serviceSID, false, []string{"", "ID"})
 }
 
-func verifyWindowsACLWithProtection(handle windows.Handle, serviceSID *windows.SID, requireProtected bool) error {
+func verifyWindowsACLWithFlags(handle windows.Handle, serviceSID *windows.SID, requireProtected bool, allowedACEFlags []string) error {
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("read state ACL: %w", err)
@@ -85,22 +89,42 @@ func verifyWindowsACLWithProtection(handle windows.Handle, serviceSID *windows.S
 		return fmt.Errorf("state path owner SID %v is not BUILTIN\\Administrators or SYSTEM", owner)
 	}
 	if serviceSID == nil {
-		// Runtime authorization is derived from the actual process token.
-		// Installer calls pass the separately resolved service SID explicitly.
+		// Runtime authorization always follows the actual process token.
 		serviceSID = userSID
+	}
+	administrators, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		return err
+	}
+	system, err := windows.StringToSid("S-1-5-18")
+	if err != nil {
+		return err
+	}
+	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
+		return fmt.Errorf("service SID must identify a dedicated service account")
 	}
 	control, _, err := sd.Control()
 	if err != nil {
 		return fmt.Errorf("read state DACL protection: %w", err)
 	}
-	if requireProtected && control&windows.SE_DACL_PROTECTED == 0 {
+	protected := control&windows.SE_DACL_PROTECTED != 0
+	if requireProtected && !protected {
 		return fmt.Errorf("state file DACL must be protected")
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil {
 		return fmt.Errorf("state path must have an explicit restrictive DACL")
 	}
-	sddl := sd.String()
+	return validateWindowsStateDACL(sd.String(), serviceSID, protected, requireProtected, allowedACEFlags)
+}
+
+func validateWindowsStateDACL(sddl string, serviceSID *windows.SID, protected, requireProtected bool, allowedACEFlags []string) error {
+	if serviceSID == nil {
+		return fmt.Errorf("service SID is required for ACL validation")
+	}
+	if requireProtected && !protected {
+		return fmt.Errorf("state DACL must be protected")
+	}
 	start := strings.Index(sddl, "D:")
 	if start < 0 {
 		return fmt.Errorf("state path DACL is missing")
@@ -109,55 +133,89 @@ func verifyWindowsACLWithProtection(handle windows.Handle, serviceSID *windows.S
 	if end := strings.Index(aclText, "S:"); end >= 0 {
 		aclText = aclText[:end]
 	}
-	// Ownership is checked separately. A token's default-owner group is
-	// not automatically authorized for full control by this DACL.
-	aceCount := 0
-	for len(aclText) > 0 {
-		open := strings.IndexByte(aclText, '(')
-		if open < 0 {
-			break
-		}
-		close := strings.IndexByte(aclText[open+1:], ')')
-		if close < 0 {
-			return fmt.Errorf("malformed state DACL")
-		}
-		ace := strings.Split(aclText[open+1:open+1+close], ";")
-		if len(ace) != 6 || ace[0] != "A" {
-			return fmt.Errorf("state DACL contains an unsupported or deny ACE")
-		}
-		sid := ace[5]
-		aceCount++
-		if !windowsStateACLPrincipalAllowed(sid, userSID, serviceSID) {
-			return fmt.Errorf("state DACL grants access to unapproved principal SID %q (token user=%q)", sid, userSID.String())
-		}
-		aclText = aclText[open+2+close:]
-	}
-	if aceCount == 0 {
+	firstACE := strings.IndexByte(aclText, '(')
+	if firstACE < 0 {
 		return fmt.Errorf("state DACL has no allow entries")
+	}
+	controlFlags := aclText[:firstACE]
+	if controlFlags != "" && controlFlags != "P" {
+		return fmt.Errorf("state DACL has unsupported control flags %q", controlFlags)
+	}
+	if protected && controlFlags != "P" {
+		return fmt.Errorf("state DACL protection flag does not match its security descriptor")
+	}
+	if !protected && controlFlags == "P" {
+		return fmt.Errorf("state DACL claims protection that the security descriptor does not have")
+	}
+	if requireProtected && controlFlags != "P" {
+		return fmt.Errorf("state DACL is missing the protected control flag")
+	}
+	aclText = aclText[firstACE:]
+	administrators, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		return err
+	}
+	system, err := windows.StringToSid("S-1-5-18")
+	if err != nil {
+		return err
+	}
+	expected := map[string]bool{
+		administrators.String(): true,
+		system.String():         true,
+		serviceSID.String():     true,
+	}
+	if len(expected) != 3 {
+		return fmt.Errorf("service SID collides with a platform ACL principal")
+	}
+	seen := make(map[string]bool, 3)
+	for len(aclText) > 0 {
+		if aclText[0] != '(' {
+			return fmt.Errorf("state DACL contains malformed trailing data")
+		}
+		close := strings.IndexByte(aclText[1:], ')')
+		if close < 0 {
+			return fmt.Errorf("malformed state DACL ACE")
+		}
+		aceText := aclText[1 : close+1]
+		ace := strings.Split(aceText, ";")
+		if len(ace) != 6 || ace[0] != "A" || ace[2] != "FA" || ace[3] != "" || ace[4] != "" {
+			return fmt.Errorf("state DACL contains a non-canonical or unauthorized ACE")
+		}
+		flagAllowed := false
+		for _, flag := range allowedACEFlags {
+			if ace[1] == flag {
+				flagAllowed = true
+				break
+			}
+		}
+		if !flagAllowed {
+			return fmt.Errorf("state DACL ACE has unauthorized inheritance flags %q", ace[1])
+		}
+		sid, err := windows.StringToSid(ace[5])
+		if err != nil {
+			return fmt.Errorf("state DACL contains malformed principal SID %q", ace[5])
+		}
+		sidText := sid.String()
+		if !expected[sidText] {
+			return fmt.Errorf("state DACL grants access to unexpected principal SID %q", sidText)
+		}
+		if seen[sidText] {
+			return fmt.Errorf("state DACL contains duplicate principal SID %q", sidText)
+		}
+		seen[sidText] = true
+		aclText = aclText[close+2:]
+	}
+	if len(seen) != len(expected) {
+		return fmt.Errorf("state DACL must contain exactly SYSTEM, Administrators and the configured service SID")
 	}
 	return nil
 }
-
 func verifyWindowsDirectoryACL(handle windows.Handle) error {
 	return verifyWindowsDirectoryACLForService(handle, nil)
 }
 
 func verifyWindowsDirectoryACLForService(handle windows.Handle, serviceSID *windows.SID) error {
-	if err := verifyWindowsACL(handle, serviceSID); err != nil {
-		return err
-	}
-	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
-		return err
-	}
-	control, _, err := sd.Control()
-	if err != nil {
-		return err
-	}
-	if control&windows.SE_DACL_PROTECTED == 0 {
-		return fmt.Errorf("state directory DACL must be protected from inherited ACL changes")
-	}
-	return nil
+	return verifyWindowsACLWithFlags(handle, serviceSID, true, []string{"OICI"})
 }
 
 func applyPrivateWindowsACL(handle windows.Handle, serviceSID *windows.SID) error {
@@ -194,6 +252,42 @@ func applyPrivateWindowsACL(handle windows.Handle, serviceSID *windows.SID) erro
 		return fmt.Errorf("apply Administrators-owned service-state ACL: %w", err)
 	}
 	return verifyWindowsACL(handle, serviceSID)
+}
+
+func applyPrivateWindowsDirectoryACL(handle windows.Handle, serviceSID *windows.SID) error {
+	if serviceSID == nil {
+		var err error
+		serviceSID, err = currentWindowsUserSID()
+		if err != nil {
+			return err
+		}
+	}
+	administrators, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		return err
+	}
+	system, err := windows.StringToSid("S-1-5-18")
+	if err != nil {
+		return err
+	}
+	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
+		return fmt.Errorf("service SID must identify a dedicated service account")
+	}
+	sddl := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSID.String() + ")"
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		administrators, nil, dacl, nil); err != nil {
+		return fmt.Errorf("apply Administrators-owned service-state directory ACL: %w", err)
+	}
+	return verifyWindowsDirectoryACLForService(handle, serviceSID)
 }
 
 func openWindowsPath(path string, access uint32, creation uint32, flags uint32) (windows.Handle, error) {
@@ -332,32 +426,11 @@ func openSecureStateDir(path string, create bool, serviceSID *windows.SID) (wind
 		return windows.InvalidHandle, fmt.Errorf("state directory path is empty")
 	}
 	if created {
-		if err := applyPrivateWindowsACL(final, serviceSID); err != nil {
+		if err := applyPrivateWindowsDirectoryACL(final, serviceSID); err != nil {
 			_ = windows.CloseHandle(final)
 			return windows.InvalidHandle, err
 		}
-	} else if err := verifyWindowsACL(final, serviceSID); err != nil {
-		_ = windows.CloseHandle(final)
-		return windows.InvalidHandle, err
-	}
-	sd, err := windows.GetSecurityInfo(final, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
-		_ = windows.CloseHandle(final)
-		return windows.InvalidHandle, err
-	}
-	control, _, err := sd.Control()
-	if err != nil {
-		_ = windows.CloseHandle(final)
-		return windows.InvalidHandle, err
-	}
-	if control&windows.SE_DACL_PROTECTED == 0 {
-		// Tighten only an already verified installer/service/SYSTEM/Administrators ACL.
-		if err := applyPrivateWindowsACL(final, serviceSID); err != nil {
-			_ = windows.CloseHandle(final)
-			return windows.InvalidHandle, err
-		}
-	}
-	if err := verifyWindowsDirectoryACLForService(final, serviceSID); err != nil {
+	} else if err := verifyWindowsDirectoryACLForService(final, serviceSID); err != nil {
 		_ = windows.CloseHandle(final)
 		return windows.InvalidHandle, err
 	}

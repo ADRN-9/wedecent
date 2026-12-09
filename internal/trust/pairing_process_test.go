@@ -261,7 +261,8 @@ func TestPairingTrustLifecycleAsServiceAccount(t *testing.T) {
 	if ok, err := ConsumePairingSecret(dir, secret); err != nil || ok {
 		t.Fatalf("installer-generated pairing replay = (%v, %v), want (false, nil)", ok, err)
 	}
-	store, err := Open(filepath.Join(dir, "trusted-devices.json"))
+	storePath := filepath.Join(dir, "trusted-clients.json")
+	store, err := Open(storePath)
 	if err != nil {
 		t.Fatalf("open service trust store: %v", err)
 	}
@@ -272,10 +273,22 @@ func TestPairingTrustLifecycleAsServiceAccount(t *testing.T) {
 	if got, ok := store.Get(peer.ID); !ok || got.Fingerprint != peer.Fingerprint {
 		t.Fatalf("persisted service trust = (%+v, %v)", got, ok)
 	}
-	if removed, err := store.Delete(peer.ID); err != nil || !removed {
+	// Reopen the exact service store path to prove durable persistence.
+	reopened, err := Open(storePath)
+	if err != nil {
+		t.Fatalf("reopen service trust store: %v", err)
+	}
+	if got, ok := reopened.Get(peer.ID); !ok || got.Fingerprint != peer.Fingerprint {
+		t.Fatalf("reopened service trust = (%+v, %v)", got, ok)
+	}
+	if removed, err := reopened.Delete(peer.ID); err != nil || !removed {
 		t.Fatalf("revoke service trust = (%v, %v), want (true, nil)", removed, err)
 	}
-	if _, ok := store.Get(peer.ID); ok {
-		t.Fatal("revoked service trust remained present")
+	finalStore, err := Open(storePath)
+	if err != nil {
+		t.Fatalf("reopen service trust store after revocation: %v", err)
+	}
+	if _, ok := finalStore.Get(peer.ID); ok {
+		t.Fatal("revoked service trust remained present after reopening")
 	}
 }

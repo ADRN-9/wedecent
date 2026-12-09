@@ -8,7 +8,9 @@ import (
 )
 
 func RotatePairingSecret(dir string) (string, error) {
-	return rotatePairingSecret(dir, "")
+	// The platform implementation binds this compatibility API to the
+	// current process identity; Windows never treats a missing SID as trust.
+	return rotatePairingSecretForCurrentProcess(dir)
 }
 
 // RotatePairingSecretForService authorizes the configured Windows service SID

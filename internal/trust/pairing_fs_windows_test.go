@@ -146,26 +146,50 @@ func TestPairingRejectsWindowsSecretAndLockHardLinks(t *testing.T) {
 	})
 }
 
-func TestWindowsStateDACLDoesNotAuthorizeTokenDefaultOwnerGroup(t *testing.T) {
-	userSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
+func TestWindowsStateDACLRequiresExactRuntimeContract(t *testing.T) {
+	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defaultOwnerGroup, err := windows.StringToSid("S-1-5-32-545")
+	valid := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
+	if err := validateWindowsStateDACL(valid, serviceSID, true, true, []string{""}); err != nil {
+		t.Fatalf("exact protected ACL rejected: %v", err)
+	}
+	invalid := []struct {
+		name string
+		sddl string
+	}{
+		{"unprotected", "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"missing system", "D:P(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"unexpected everyone", "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")(A;;FA;;;WD)"},
+		{"duplicate system", "D:P(A;;FA;;;SY)(A;;FA;;;S-1-5-18)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"deny ACE", "D:P(D;;FA;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"broad mask", "D:P(A;;GA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"read-only mask", "D:P(A;;FR;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"inherited runtime ACE", "D:P(A;ID;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"object ACE", "D:P(A;;FA;00112233-4455-6677-8899-AABBCCDDEEFF;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"installer SID", "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1000-1000-1000-1000)"},
+	}
+	for _, tt := range invalid {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := validateWindowsStateDACL(tt.sddl, serviceSID, true, true, []string{""}); err == nil {
+				t.Fatal("invalid ACL was accepted")
+			}
+		})
+	}
+}
+
+func TestWindowsStateDACLAllowsOnlyInheritedMigrationShape(t *testing.T) {
+	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !windowsStateACLPrincipalAllowed(userSID.String(), userSID, nil) {
-		t.Fatal("token user was not authorized by the DACL policy")
+	migration := "D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;" + serviceSID.String() + ")"
+	if err := validateWindowsStateDACL(migration, serviceSID, false, false, []string{"", "ID"}); err != nil {
+		t.Fatalf("restricted inherited migration ACL rejected: %v", err)
 	}
-	if !windowsStateACLPrincipalAllowed("SY", userSID, nil) ||
-		!windowsStateACLPrincipalAllowed("S-1-5-18", userSID, nil) ||
-		!windowsStateACLPrincipalAllowed("BA", userSID, nil) ||
-		!windowsStateACLPrincipalAllowed("S-1-5-32-544", userSID, nil) {
-		t.Fatal("fixed SYSTEM/Administrators principals were not authorized")
-	}
-	if windowsStateACLPrincipalAllowed(defaultOwnerGroup.String(), userSID, nil) {
-		t.Fatal("token default-owner group was implicitly authorized by the DACL policy")
+	if err := validateWindowsStateDACL(migration+"(A;ID;FA;;;WD)", serviceSID, false, false, []string{"", "ID"}); err == nil {
+		t.Fatal("migration ACL with unexpected principal was accepted")
 	}
 }
 
@@ -188,40 +212,6 @@ func TestWindowsServiceProcessIdentityRejectsBuiltInAccounts(t *testing.T) {
 	}
 	if windowsServiceProcessIdentityAllowed(nil) {
 		t.Fatal("missing process identity was accepted")
-	}
-}
-
-func TestWindowsStateACLExplicitlyAuthorizesConfiguredServiceSID(t *testing.T) {
-	installerSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
-	if err != nil {
-		t.Fatal(err)
-	}
-	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
-	if err != nil {
-		t.Fatal(err)
-	}
-	unexpectedSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1200")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if installerSID.Equals(serviceSID) {
-		t.Fatal("installer and service identities must remain distinct")
-	}
-	if !windowsStateACLPrincipalAllowed(serviceSID.String(), installerSID, serviceSID) {
-		t.Fatal("configured service SID was rejected")
-	}
-	if windowsStateACLPrincipalAllowed(installerSID.String(), installerSID, serviceSID) {
-		t.Fatal("installer user SID must not persist in service state")
-	}
-	if windowsStateACLPrincipalAllowed(unexpectedSID.String(), installerSID, serviceSID) {
-		t.Fatal("unexpected principal SID was authorized")
-	}
-	if windowsStateACLPrincipalAllowed(installerSID.String(), installerSID, nil) {
-		t.Fatal("installer SID was accepted during runtime verification")
-	}
-	if !windowsStateACLPrincipalAllowed("S-1-5-18", installerSID, serviceSID) ||
-		!windowsStateACLPrincipalAllowed("S-1-5-32-544", installerSID, serviceSID) {
-		t.Fatal("SYSTEM and Administrators must remain authorized")
 	}
 }
 

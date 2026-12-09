@@ -18,6 +18,139 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+
+var procGetSystemDirectoryW = syscall.NewLazyDLL("kernel32.dll").NewProc("GetSystemDirectoryW")
+
+func trustedSystem32Executable(name string) (string, error) {
+	if name == "" || filepath.Base(name) != name {
+		return "", errors.New("invalid System32 executable name")
+	}
+	buffer := make([]uint16, 32768)
+	n, _, callErr := procGetSystemDirectoryW.Call(
+		uintptr(unsafe.Pointer(&buffer[0])),
+		uintptr(len(buffer)),
+	)
+	if n == 0 {
+		return "", winCallError("GetSystemDirectoryW", callErr)
+	}
+	if n >= uintptr(len(buffer)) {
+		return "", errors.New("Windows System32 path exceeds the supported buffer")
+	}
+	systemDir := windows.UTF16ToString(buffer[:n])
+	path := filepath.Join(systemDir, name)
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve trusted System32 executable %q: %w", name, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("trusted System32 executable %q is not a regular file", name)
+	}
+	return path, nil
+}
+
+func runTrustedICACLS(args ...string) error {
+	path, err := trustedSystem32Executable("icacls.exe")
+	if err != nil {
+		return err
+	}
+	out, err := exec.Command(path, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("System32 icacls failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// Set the state root's owner and protected inheritable DACL using a handle,
+// before callers create or open identity, trust or pairing state.
+func protectStateDirectoryOwnerAndACL(path, serviceSIDText string) error {
+	serviceSID, err := windows.StringToSid(serviceSIDText)
+	if err != nil || serviceSID.String() != serviceSIDText {
+		return errors.New("service SID is malformed")
+	}
+	administrators, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		return err
+	}
+	system, err := windows.StringToSid("S-1-5-18")
+	if err != nil {
+		return err
+	}
+	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
+		return errors.New("service SID must identify a dedicated service account")
+	}
+	sddl := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSID.String() + ")"
+	descriptor, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil || dacl == nil {
+		return errors.New("construct protected service-state DACL")
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	handle, err := windows.CreateFile(
+		name,
+		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return fmt.Errorf("open service-state root for security: %w", err)
+	}
+	defer windows.CloseHandle(handle)
+	info := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return errors.New("service-state root must be a plain directory, not a reparse point")
+	}
+	if err := windows.SetSecurityInfo(
+		handle,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		administrators,
+		nil,
+		dacl,
+		nil,
+	); err != nil {
+		return fmt.Errorf("set Administrators-owned service-state root ACL: %w", err)
+	}
+	actual, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return err
+	}
+	owner, _, err := actual.Owner()
+	if err != nil || owner == nil || !owner.Equals(administrators) {
+		return errors.New("service-state root owner is not BUILTIN\\Administrators")
+	}
+	control, _, err := actual.Control()
+	if err != nil || control&windows.SE_DACL_PROTECTED == 0 {
+		return errors.New("service-state root DACL is not protected")
+	}
+	actualText := actual.String()
+	daclStart := strings.Index(actualText, "D:")
+	if daclStart < 0 {
+		return errors.New("service-state root DACL is missing")
+	}
+	daclEnd := len(actualText)
+	if suffix := strings.Index(actualText[daclStart:], "S:"); suffix >= 0 {
+		daclEnd = daclStart + suffix
+	}
+	expected := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSID.String() + ")"
+	if actualText[daclStart:daclEnd] != expected {
+		return fmt.Errorf("service-state root DACL does not match the exact SYSTEM/Administrators/service SID contract")
+	}
+	return nil
+}
+
 const (
 	serviceWin32OwnProcess   = 0x00000010
 	serviceAutoStart         = 0x00000002
@@ -623,18 +756,15 @@ func RestrictDirectoryForSID(path, serviceSIDText string) error {
 	// inheritable. Do not apply /inheritance:r recursively: doing so removes
 	// inherited ACEs from existing files before the new parent ACEs can
 	// propagate to them.
-	cmd := exec.Command(
-		"icacls.exe",
+	if err := runTrustedICACLS(
 		clean,
 		"/inheritance:r",
 		"/grant:r",
 		principal+":(OI)(CI)F",
 		"*S-1-5-18:(OI)(CI)F",
 		"*S-1-5-32-544:(OI)(CI)F",
-	)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("restrict state directory ACL: %w: %s", err, strings.TrimSpace(string(out)))
+	); err != nil {
+		return fmt.Errorf("restrict state directory ACL: %w", err)
 	}
 
 	// Existing state files were created before ACL hardening. Re-enable
@@ -646,10 +776,18 @@ func RestrictDirectoryForSID(path, serviceSIDText string) error {
 		{children, "/inheritance:e", "/T", "/C"},
 		{children, "/reset", "/T", "/C"},
 	} {
-		out, err := exec.Command("icacls.exe", args...).CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("propagate state directory ACL: %w: %s", err, strings.TrimSpace(string(out)))
+		if err := runTrustedICACLS(args...); err != nil {
+			return fmt.Errorf("propagate state directory ACL: %w", err)
 		}
+	}
+	// Resetting DACLs does not change existing file owners. Normalize owners
+	// too, otherwise an attacker-owned pre-existing file retains implicit
+	// WRITE_DAC despite the newly restricted inherited DACL.
+	if err := runTrustedICACLS(clean, "/setowner", "*S-1-5-32-544", "/T", "/C"); err != nil {
+		return fmt.Errorf("set service-state tree owner to Administrators: %w", err)
+	}
+	if err := protectStateDirectoryOwnerAndACL(clean, serviceSIDText); err != nil {
+		return fmt.Errorf("establish and verify service-state root security: %w", err)
 	}
 	return nil
 }

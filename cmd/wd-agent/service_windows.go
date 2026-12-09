@@ -233,6 +233,15 @@ func runServiceInstall(args []string) error {
 		)
 	}
 
+	// Establish the final protected directory owner and ACL before opening,
+	// creating or migrating any identity, trust or pairing state.
+	if err := winservice.RestrictDirectoryForSID(
+		*stateDir,
+		serviceSID,
+	); err != nil {
+		return fmt.Errorf("secure service state directory before initialization: %w", err)
+	}
+
 	id, err := identity.Ensure(
 		*stateDir,
 		*deviceName,
@@ -241,18 +250,18 @@ func runServiceInstall(args []string) error {
 		return err
 	}
 
+	// Identity creation runs as the elevated installer. Normalize ownership
+	// again before opening trust state so newly-created identity files cannot
+	// retain the installer's implicit owner WRITE_DAC authority.
+	if err := winservice.RestrictDirectoryForSID(*stateDir, serviceSID); err != nil {
+		return fmt.Errorf("normalize service-state ownership after identity initialization: %w", err)
+	}
+
 	if _, err := trust.Open(
 		filepath.Join(
 			*stateDir,
 			"trusted-clients.json",
 		),
-	); err != nil {
-		return err
-	}
-
-	if err := winservice.RestrictDirectoryForSID(
-		*stateDir,
-		serviceSID,
 	); err != nil {
 		return err
 	}

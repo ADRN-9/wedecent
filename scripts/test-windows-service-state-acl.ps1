@@ -43,6 +43,14 @@ try {
     $user = New-LocalUser -Name $name -Password $password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'WeDecent service integration test'
     $credential = [PSCredential]::new(".\$name", $password)
     $serviceSid = $user.SID.Value
+    $accountArg = ".\$name"
+    $resolvedAccountName = "$env:COMPUTERNAME\$name"
+    $resolvedAccountSid = [Security.Principal.NTAccount]::new($resolvedAccountName).Translate(
+        [Security.Principal.SecurityIdentifier]
+    ).Value
+    if ($resolvedAccountSid -ne $serviceSid) {
+        throw 'The exact local account argument does not resolve to the SID created by this harness.'
+    }
 
     # Keep administrator-executed binaries out of service-writable state.
     $acl = [Security.AccessControl.DirectorySecurity]::new()
@@ -151,7 +159,7 @@ try {
     $installArgs = @(
         'service', 'install',
         "--service-name=$serviceName",
-        "--account=.\\$name",
+        "--account=$accountArg",
         '--account-password-stdin',
         "--state=$stateDir",
         '--listen=127.0.0.1:0',
@@ -184,12 +192,33 @@ try {
     $handoffAcl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
     Set-Acl -LiteralPath $pairSecretFile -AclObject $handoffAcl -ErrorAction Stop
 
+    $expectedSids = @('S-1-5-18', 'S-1-5-32-544', $serviceSid)
+    # The identity files created by the elevated installer must also be
+    # owned by Administrators after the second preflight/normalization pass.
+    foreach ($identityPath in @((Join-Path $stateDir 'identity.key.dpapi'), (Join-Path $stateDir 'identity.crt'))) {
+        $identityAcl = Get-Acl -LiteralPath $identityPath -ErrorAction Stop
+        $identityOwner = $identityAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+        if ($identityOwner -ne 'S-1-5-32-544') {
+            throw "Installer-created identity file retained an unexpected owner: $identityPath"
+        }
+        $identitySids = @($identityAcl.Access | ForEach-Object {
+            if ($_.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+                $_.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl) {
+                throw "Identity file contains an unexpected ACE: $identityPath"
+            }
+            $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+        } | Sort-Object -Unique)
+        if ($identitySids.Count -ne 3 -or
+            (Compare-Object ($expectedSids | Sort-Object -Unique) $identitySids).Count -ne 0) {
+            throw "Identity file ACL does not match SYSTEM/Administrators/service SID: $identityPath"
+        }
+    }
+
     # Both persistent files must have exactly the same protected contract:
     # owner Administrators or SYSTEM; ACEs only for SYSTEM, Administrators
     # and the configured service SID. The elevated installer SID is forbidden.
     $installerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     if ($installerSid -eq $serviceSid) { throw 'Installer and service identities are not distinct.' }
-    $expectedSids = @('S-1-5-18', 'S-1-5-32-544', $serviceSid)
     foreach ($path in @((Join-Path $stateDir 'pairing-secret.sha256'), (Join-Path $stateDir 'pairing-secret.sha256.lock'))) {
         $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
         if (-not $acl.AreAccessRulesProtected) { throw "Pairing state DACL is not protected: $path" }
