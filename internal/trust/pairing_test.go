@@ -87,7 +87,11 @@ func TestConsumePairingSecretFailsClosedOnPersistenceErrors(t *testing.T) {
 
 func TestConsumePairingSecretRejectsMalformedState(t *testing.T) {
 	dir := testutil.PrivateStateDir(t)
+	if _, err := RotatePairingSecret(dir); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(dir, "pairing-secret.sha256")
+	// Overwrite an already protected file so this test reaches content parsing.
 	if err := os.WriteFile(path, []byte("not-a-sha256-hash\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}

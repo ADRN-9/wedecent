@@ -25,6 +25,30 @@ func replaceStoreFile(source, destination string) error {
 	if !sourceInfo.Mode().IsRegular() || sourceInfo.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("temporary trust store is not a regular file")
 	}
+	sourceHandle, err := openWindowsPath(source, windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC|windows.WRITE_OWNER, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
+	if err != nil {
+		return fmt.Errorf("open temporary trust store for ACL verification: %w", err)
+	}
+	sourceHandleInfo := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(sourceHandle, &sourceHandleInfo); err != nil {
+		_ = windows.CloseHandle(sourceHandle)
+		return err
+	}
+	if sourceHandleInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || sourceHandleInfo.NumberOfLinks != 1 {
+		_ = windows.CloseHandle(sourceHandle)
+		return fmt.Errorf("temporary trust store must be a single-link regular file")
+	}
+	if err := applyPrivateWindowsACL(sourceHandle, nil); err != nil {
+		_ = windows.CloseHandle(sourceHandle)
+		return fmt.Errorf("protect temporary trust store: %w", err)
+	}
+	if err := verifyWindowsACL(sourceHandle, nil); err != nil {
+		_ = windows.CloseHandle(sourceHandle)
+		return fmt.Errorf("verify temporary trust store ACL: %w", err)
+	}
+	if err := windows.CloseHandle(sourceHandle); err != nil {
+		return err
+	}
 
 	destinationInfo, statErr := os.Lstat(destination)
 	if statErr == nil {
