@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"strings"
 )
 
 func RotatePairingSecret(dir string) (string, error) {
@@ -14,7 +15,7 @@ func RotatePairingSecret(dir string) (string, error) {
 // during elevated installation. Runtime operations continue to authorize the
 // actual process-token SID, never this installer-supplied value.
 func RotatePairingSecretForService(dir, serviceSID string) (string, error) {
-	if serviceSID == "" {
+	if strings.TrimSpace(serviceSID) == "" {
 		return "", errors.New("service SID is required")
 	}
 	return rotatePairingSecret(dir, serviceSID)
