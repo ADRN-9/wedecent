@@ -498,7 +498,9 @@ func extractServiceSID(args []string) (string, []string, error) {
 			continue
 		}
 		if strings.HasPrefix(arg, "--service-account-sid=") {
-			if seen { return "", nil, errors.New("--service-account-sid was specified more than once") }
+			if seen {
+				return "", nil, errors.New("--service-account-sid was specified more than once")
+			}
 			seen = true
 			serviceSID = strings.TrimPrefix(arg, "--service-account-sid=")
 			continue
