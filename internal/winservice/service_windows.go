@@ -75,8 +75,8 @@ func protectStateDirectoryOwnerAndACL(path, serviceSIDText string) error {
 	if err != nil {
 		return err
 	}
-	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
-		return errors.New("service SID must identify a dedicated service account")
+	if !serviceProcessIdentityAllowed(serviceSID) {
+		return errors.New("service SID must identify a dedicated standard local account")
 	}
 	sddl := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSID.String() + ")"
 	descriptor, err := windows.SecurityDescriptorFromString(sddl)
@@ -189,6 +189,8 @@ var (
 	procRegisterServiceCtrlHandlerExW = advapi32.NewProc("RegisterServiceCtrlHandlerExW")
 	procSetServiceStatus              = advapi32.NewProc("SetServiceStatus")
 	procChangeServiceConfig2W         = advapi32.NewProc("ChangeServiceConfig2W")
+	procNetUserGetLocalGroups         = syscall.NewLazyDLL("netapi32.dll").NewProc("NetUserGetLocalGroups")
+	procNetApiBufferFree              = syscall.NewLazyDLL("netapi32.dll").NewProc("NetApiBufferFree")
 )
 
 type InstallOptions struct {
@@ -240,6 +242,9 @@ type serviceTableEntry struct {
 }
 
 func Install(opts InstallOptions) error {
+	if _, err := ResolveAccountSID(opts.Account); err != nil {
+		return fmt.Errorf("validate dedicated local service account: %w", err)
+	}
 	if strings.TrimSpace(opts.Name) == "" {
 		return errors.New("service name is required")
 	}
@@ -678,46 +683,144 @@ func serviceProcessIdentityAllowed(sid *windows.SID) bool {
 	}
 	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
 		builtin, err := windows.StringToSid(sidText)
-		if err == nil && sid.Equals(builtin) {
+		if err != nil || sid.Equals(builtin) {
 			return false
 		}
 	}
 	return true
 }
 
-// ResolveAccountSID resolves the configured service account once so installer
-// ACL setup and trust-state authorization use the same immutable principal.
+// ResolveAccountSID accepts only a dedicated, standard local user account.
+// Group enumeration failures are fatal; an unresolved identity is never trusted.
 func ResolveAccountSID(account string) (string, error) {
-	principal, err := accountSIDPrincipal(account)
+	account = strings.TrimSpace(account)
+	if account == "" {
+		return "", errors.New("service account is required")
+	}
+	computerName, err := syscall.ComputerName()
+	if err != nil {
+		return "", fmt.Errorf("resolve local computer name: %w", err)
+	}
+	lookupAccount := qualifyAccountForLookup(account, computerName)
+	localName, err := localAccountLookupName(account, computerName)
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimPrefix(principal, "*"), nil
-}
-
-func accountSIDPrincipal(account string) (string, error) {
-	account = strings.TrimSpace(account)
-	lookupAccount := account
-	if strings.HasPrefix(account, `.\`) {
-		computerName, err := syscall.ComputerName()
-		if err != nil {
-			return "", fmt.Errorf("resolve computer name for service account %q: %w", account, err)
-		}
-		lookupAccount = qualifyAccountForLookup(account, computerName)
-	}
-
-	sid, _, accountType, err := syscall.LookupSID("", lookupAccount)
+	sid, domain, accountType, err := syscall.LookupSID("", lookupAccount)
 	if err != nil {
 		return "", fmt.Errorf("resolve service account %q to SID: %w", account, err)
 	}
-	if accountType != 1 { // SID_NAME_USE: SidTypeUser
+	if accountType != 1 {
 		return "", fmt.Errorf("service principal %q is not a user account", account)
 	}
-	sidText, err := sid.String()
+	groups, err := localAccountGroupSIDs(localName)
 	if err != nil {
-		return "", fmt.Errorf("format SID for service account %q: %w", account, err)
+		return "", fmt.Errorf("resolve effective local groups for service account %q: %w", account, err)
 	}
-	return "*" + sidText, nil
+	administrators, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		return "", err
+	}
+	adminMember := false
+	for _, group := range groups {
+		if group.Equals(administrators) {
+			adminMember = true
+			break
+		}
+	}
+	installerSID, err := currentProcessSID()
+	if err != nil {
+		return "", fmt.Errorf("resolve installer process identity: %w", err)
+	}
+	if err := validateDedicatedServiceAccountIdentity(sid, domain, computerName, true, adminMember, installerSID); err != nil {
+		return "", fmt.Errorf("service account %q is not eligible: %w", account, err)
+	}
+	return sid.String(), nil
+}
+
+func localAccountLookupName(account, computerName string) (string, error) {
+	account = strings.TrimSpace(account)
+	if strings.HasPrefix(account, ".\\") {
+		account = strings.TrimPrefix(account, ".\\")
+	} else if strings.Contains(account, "\\") {
+		parts := strings.Split(account, "\\")
+		if len(parts) != 2 || !strings.EqualFold(parts[0], computerName) {
+			return "", errors.New("service account must be a local account on this computer")
+		}
+		account = parts[1]
+	}
+	if account == "" || strings.ContainsAny(account, "/@") || strings.Contains(account, "\\") {
+		return "", errors.New("service account name is invalid")
+	}
+	return account, nil
+}
+
+func validateDedicatedServiceAccountIdentity(serviceSID *windows.SID, accountDomain, computerName string, groupsResolved, administratorMember bool, installerSID *windows.SID) error {
+	if serviceSID == nil || !serviceProcessIdentityAllowed(serviceSID) {
+		return errors.New("service identity is missing or is a prohibited built-in principal")
+	}
+	if strings.TrimSpace(computerName) == "" || !strings.EqualFold(strings.TrimSpace(accountDomain), strings.TrimSpace(computerName)) {
+		return errors.New("service account must be a local user on this computer")
+	}
+	if !groupsResolved {
+		return errors.New("effective local group membership could not be established")
+	}
+	if administratorMember {
+		return errors.New("service account belongs to the local Administrators group")
+	}
+	if installerSID == nil {
+		return errors.New("installer process identity could not be established")
+	}
+	if serviceSID.Equals(installerSID) {
+		return errors.New("service account must be distinct from the installer identity")
+	}
+	return nil
+}
+
+type localGroupUsersInfo0 struct {
+	Name *uint16
+}
+
+func localAccountGroupSIDs(username string) ([]*windows.SID, error) {
+	userPtr, err := windows.UTF16PtrFromString(username)
+	if err != nil {
+		return nil, err
+	}
+	var buffer *byte
+	var entriesRead, totalEntries uint32
+	status, _, _ := procNetUserGetLocalGroups.Call(
+		0,
+		uintptr(unsafe.Pointer(userPtr)),
+		0,
+		1,
+		uintptr(unsafe.Pointer(&buffer)),
+		uintptr(^uint32(0)),
+		uintptr(unsafe.Pointer(&entriesRead)),
+		uintptr(unsafe.Pointer(&totalEntries)),
+	)
+	if status != 0 {
+		return nil, fmt.Errorf("NetUserGetLocalGroups returned status %d", status)
+	}
+	if buffer != nil {
+		defer procNetApiBufferFree.Call(uintptr(unsafe.Pointer(buffer)))
+	}
+	if entriesRead > 0 && buffer == nil {
+		return nil, errors.New("NetUserGetLocalGroups returned entries without a buffer")
+	}
+	entries := unsafe.Slice((*localGroupUsersInfo0)(unsafe.Pointer(buffer)), int(entriesRead))
+	groups := make([]*windows.SID, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Name == nil {
+			return nil, errors.New("NetUserGetLocalGroups returned an empty group name")
+		}
+		name := windows.UTF16PtrToString(entry.Name)
+		groupSID, _, _, err := syscall.LookupSID("", name)
+		if err != nil {
+			return nil, fmt.Errorf("resolve local group %q to SID: %w", name, err)
+		}
+		groups = append(groups, groupSID)
+	}
+	return groups, nil
 }
 
 // RestrictDirectory removes inherited ACL entries and grants full control only
@@ -741,10 +844,8 @@ func RestrictDirectoryForSID(path, serviceSIDText string) error {
 	if err != nil || serviceSID.String() != serviceSIDText {
 		return errors.New("service SID is malformed")
 	}
-	administrators, _ := windows.StringToSid("S-1-5-32-544")
-	system, _ := windows.StringToSid("S-1-5-18")
-	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
-		return errors.New("service SID must identify a dedicated service account")
+	if !serviceProcessIdentityAllowed(serviceSID) {
+		return errors.New("service SID must identify a dedicated standard local account")
 	}
 	installerToken, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {

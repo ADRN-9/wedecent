@@ -432,9 +432,30 @@ function Get-LocalAccountName {
 
 function Assert-StandardLocalAccount {
     param([Parameter(Mandatory = $true)]$LocalUser)
+    if (-not $LocalUser.SID -or [string]::IsNullOrWhiteSpace($LocalUser.Name)) {
+        throw 'Service account identity is incomplete.'
+    }
+    if ($LocalUser.SID.Value -in @('S-1-5-18', 'S-1-5-19', 'S-1-5-20', 'S-1-5-32-544')) {
+        throw "Refusing prohibited built-in service identity $($LocalUser.SID.Value)."
+    }
+    $installerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($installerSid -eq $LocalUser.SID.Value) {
+        throw 'Service account must be distinct from the elevated installer identity.'
+    }
     $adminMembers = @(Get-LocalGroupMember -SID 'S-1-5-32-544' -ErrorAction Stop)
     if ($adminMembers | Where-Object { $_.SID -and $_.SID.Value -eq $LocalUser.SID.Value }) {
         throw "Refusing to run the terminal service as local administrator $($LocalUser.Name)."
+    }
+    $validator = Join-Path $BundlePath 'wd-agent.exe'
+    if (-not (Test-Path -LiteralPath $validator -PathType Leaf)) {
+        throw "The verified bundle account validator is missing: $validator"
+    }
+    $validatedSid = & $validator service validate-account "--account=$env:COMPUTERNAME\$($LocalUser.Name)"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Dedicated service-account validation failed with exit code $LASTEXITCODE."
+    }
+    if ([string]$validatedSid -ne $LocalUser.SID.Value) {
+        throw 'The shared service-account validator returned an unexpected SID.'
     }
 }
 

@@ -403,3 +403,17 @@ func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing
 		t.Fatal("default-owner group retained effective WRITE_DAC with fixed administrator ownership")
 	}
 }
+
+
+func TestWindowsServicePairingRejectsEveryBuiltInIdentity(t *testing.T) {
+	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
+		sid, err := windows.StringToSid(sidText)
+		if err != nil { t.Fatal(err) }
+		if windowsServiceProcessIdentityAllowed(sid) {
+			t.Fatalf("prohibited service SID %s was accepted", sidText)
+		}
+		if err := validateWindowsStateDACL("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;"+sidText+")", sid, true, true, []string{""}); err == nil {
+			t.Fatalf("ACL validation accepted prohibited service SID %s", sidText)
+		}
+	}
+}

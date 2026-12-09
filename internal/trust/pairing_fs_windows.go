@@ -50,7 +50,7 @@ func windowsServiceProcessIdentityAllowed(userSID *windows.SID) bool {
 	}
 	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
 		builtin, err := windows.StringToSid(sidText)
-		if err == nil && userSID.Equals(builtin) {
+		if err != nil || userSID.Equals(builtin) {
 			return false
 		}
 	}
@@ -102,16 +102,8 @@ func verifyWindowsACLWithFlags(handle windows.Handle, serviceSID *windows.SID, r
 		// Runtime authorization always follows the actual process token.
 		serviceSID = userSID
 	}
-	administrators, err := windows.StringToSid("S-1-5-32-544")
-	if err != nil {
-		return err
-	}
-	system, err := windows.StringToSid("S-1-5-18")
-	if err != nil {
-		return err
-	}
-	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
-		return fmt.Errorf("service SID must identify a dedicated service account")
+	if !windowsServiceProcessIdentityAllowed(serviceSID) {
+		return fmt.Errorf("service SID must identify a dedicated standard local account")
 	}
 	control, _, err := sd.Control()
 	if err != nil {
@@ -129,9 +121,9 @@ func verifyWindowsACLWithFlags(handle windows.Handle, serviceSID *windows.SID, r
 }
 
 func validateWindowsStateDACL(sddl string, serviceSID *windows.SID, protected, requireProtected bool, allowedACEFlags []string) error {
-	if serviceSID == nil {
-		return fmt.Errorf("service SID is required for ACL validation")
-	}
+	if !windowsServiceProcessIdentityAllowed(serviceSID) {
+		return fmt.Errorf("service SID is missing or is a prohibited built-in principal")
+}
 	if requireProtected && !protected {
 		return fmt.Errorf("state DACL must be protected")
 	}
@@ -240,12 +232,8 @@ func applyPrivateWindowsACL(handle windows.Handle, serviceSID *windows.SID) erro
 	if err != nil {
 		return err
 	}
-	system, err := windows.StringToSid("S-1-5-18")
-	if err != nil {
-		return err
-	}
-	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
-		return fmt.Errorf("service SID must identify a dedicated service account")
+	if !windowsServiceProcessIdentityAllowed(serviceSID) {
+		return fmt.Errorf("service SID must identify a dedicated standard local account")
 	}
 	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
 	sd, err := windows.SecurityDescriptorFromString(sddl)
@@ -276,12 +264,8 @@ func applyPrivateWindowsDirectoryACL(handle windows.Handle, serviceSID *windows.
 	if err != nil {
 		return err
 	}
-	system, err := windows.StringToSid("S-1-5-18")
-	if err != nil {
-		return err
-	}
-	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
-		return fmt.Errorf("service SID must identify a dedicated service account")
+	if !windowsServiceProcessIdentityAllowed(serviceSID) {
+		return fmt.Errorf("service SID must identify a dedicated standard local account")
 	}
 	sddl := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSID.String() + ")"
 	sd, err := windows.SecurityDescriptorFromString(sddl)
@@ -513,10 +497,8 @@ func rotatePairingSecretFileForService(dir, secret, serviceSIDText string) error
 	if err != nil || serviceSID.String() != serviceSIDText {
 		return fmt.Errorf("service SID is malformed")
 	}
-	administrators, _ := windows.StringToSid("S-1-5-32-544")
-	system, _ := windows.StringToSid("S-1-5-18")
-	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
-		return fmt.Errorf("service SID must identify a dedicated service account")
+	if !windowsServiceProcessIdentityAllowed(serviceSID) {
+		return fmt.Errorf("service SID must identify a dedicated standard local account")
 	}
 	installerSID, err := currentWindowsUserSID()
 	if err != nil {

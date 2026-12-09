@@ -36,6 +36,8 @@ func runServiceCommand(args []string) error {
 	switch args[0] {
 	case "install":
 		return runServiceInstall(args[1:])
+	case "validate-account":
+		return runServiceValidateAccount(args[1:])
 	case "run":
 		return runServiceRun(args[1:])
 	case "start":
@@ -50,6 +52,23 @@ func runServiceCommand(args []string) error {
 		serviceUsage()
 		return fmt.Errorf("unknown service subcommand %q", args[0])
 	}
+}
+
+func runServiceValidateAccount(args []string) error {
+	fs := flag.NewFlagSet("service validate-account", flag.ContinueOnError)
+	account := fs.String("account", "", "dedicated standard local service account")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("unexpected arguments to service validate-account")
+	}
+	sid, err := winservice.ResolveAccountSID(*account)
+	if err != nil {
+		return err
+	}
+	fmt.Println(sid)
+	return nil
 }
 
 func runServiceInstall(args []string) error {
@@ -608,6 +627,7 @@ func serviceUsage() {
 
 Commands:
   install      Install the native Windows service under a dedicated account
+  validate-account  Validate a dedicated standard local service account
   start        Start the Windows service
   stop         Stop the Windows service
   status       Show Windows service status
