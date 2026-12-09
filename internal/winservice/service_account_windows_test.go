@@ -2,7 +2,11 @@
 
 package winservice
 
-import "testing"
+import (
+	"testing"
+
+	"golang.org/x/sys/windows"
+)
 
 func TestQualifyAccountForLookup(t *testing.T) {
 	tests := []struct {
