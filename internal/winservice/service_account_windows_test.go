@@ -81,32 +81,72 @@ func TestResolveAccountSIDRejectsGroupPrincipals(t *testing.T) {
 	}
 }
 
-
 func TestDedicatedServiceAccountIdentityPolicy(t *testing.T) {
-	standard, _ := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
-	installer, _ := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
+	standard, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installer, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admins, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupOperators, err := windows.StringToSid("S-1-5-32-551")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
-		name string
-		sid *windows.SID
-		domain string
+		name           string
+		sid            *windows.SID
+		domain         string
 		groupsResolved bool
-		adminMember bool
-		installer *windows.SID
-		wantErr bool
+		groups         []*windows.SID
+		installer      *windows.SID
+		wantErr        bool
 	}{
 		{name: "standard local account", sid: standard, domain: "TESTHOST", groupsResolved: true, installer: installer},
-		{name: "local Administrators member", sid: standard, domain: "TESTHOST", groupsResolved: true, adminMember: true, installer: installer, wantErr: true},
+		{name: "local Administrators member", sid: standard, domain: "TESTHOST", groupsResolved: true, groups: []*windows.SID{admins}, installer: installer, wantErr: true},
+		{name: "Backup Operators member", sid: standard, domain: "TESTHOST", groupsResolved: true, groups: []*windows.SID{backupOperators}, installer: installer, wantErr: true},
 		{name: "unresolved groups", sid: standard, domain: "TESTHOST", groupsResolved: false, installer: installer, wantErr: true},
 		{name: "domain account", sid: standard, domain: "CORP", groupsResolved: true, installer: installer, wantErr: true},
 		{name: "installer identity", sid: installer, domain: "TESTHOST", groupsResolved: true, installer: installer, wantErr: true},
 		{name: "missing identity", sid: nil, domain: "TESTHOST", groupsResolved: true, installer: installer, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateDedicatedServiceAccountIdentity(tc.sid, tc.domain, "TESTHOST", tc.groupsResolved, tc.adminMember, tc.installer)
+			err := validateDedicatedServiceAccountIdentity(tc.sid, tc.domain, "TESTHOST", tc.groupsResolved, tc.groups, tc.installer)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("validation error = %v, wantErr %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestServiceTokenPolicyRejectsProhibitedGroups(t *testing.T) {
+	for _, sidText := range []string{"S-1-5-32-544", "S-1-5-32-551", "S-1-5-32-549", "S-1-5-32-578"} {
+		sid, err := windows.StringToSid(sidText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := validateServiceTokenPolicy([]*windows.SID{sid}, nil); err == nil {
+			t.Fatalf("prohibited group %s was accepted", sidText)
+		}
+	}
+}
+
+func TestServiceTokenPolicyRejectsProhibitedPrivileges(t *testing.T) {
+	name, err := windows.UTF16PtrFromString("SeBackupPrivilege")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var backup windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, name, &backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateServiceTokenPolicy(nil, []windows.LUIDAndAttributes{{Luid: backup}}); err == nil {
+		t.Fatal("SeBackupPrivilege was accepted")
 	}
 }
 

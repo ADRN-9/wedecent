@@ -4,6 +4,7 @@ package trust
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -67,7 +68,6 @@ func windowsStateOwnerAllowed(owner, _ *windows.SID) bool {
 	system, _ := windows.StringToSid("S-1-5-18")
 	return owner.Equals(administrators) || owner.Equals(system)
 }
-
 
 func verifyWindowsACL(handle windows.Handle, serviceSID *windows.SID) error {
 	return verifyWindowsACLWithFlags(handle, serviceSID, true, []string{""})

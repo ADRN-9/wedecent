@@ -18,7 +18,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-
 var procGetSystemDirectoryW = syscall.NewLazyDLL("kernel32.dll").NewProc("GetSystemDirectoryW")
 
 func trustedSystem32Executable(name string) (string, error) {
@@ -68,10 +67,6 @@ func protectStateDirectoryOwnerAndACL(path, serviceSIDText string) error {
 		return errors.New("service SID is malformed")
 	}
 	administrators, err := windows.StringToSid("S-1-5-32-544")
-	if err != nil {
-		return err
-	}
-	system, err := windows.StringToSid("S-1-5-18")
 	if err != nil {
 		return err
 	}
@@ -649,7 +644,13 @@ func VerifyCurrentServiceSID(expectedSIDText string) error {
 	if err != nil {
 		return err
 	}
-	return verifyServiceSID(expectedSIDText, actualSID)
+	if err := verifyServiceSID(expectedSIDText, actualSID); err != nil {
+		return err
+	}
+	if err := verifyCurrentServiceTokenPolicy(); err != nil {
+		return fmt.Errorf("verify SCM service token policy: %w", err)
+	}
+	return nil
 }
 
 func verifyServiceSID(expectedSIDText string, actualSID *windows.SID) error {
@@ -710,32 +711,40 @@ func ResolveAccountSID(account string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve service account %q to SID: %w", account, err)
 	}
-	if accountType != 1 {
-		return "", fmt.Errorf("service principal %q is not a user account", account)
+	if sid == nil || accountType != 1 {
+		return "", fmt.Errorf("service principal %q is not a resolvable user account", account)
+	}
+	sidText, err := sid.String()
+	if err != nil {
+		return "", fmt.Errorf("serialize resolved service account SID: %w", err)
 	}
 	groups, err := localAccountGroupSIDs(localName)
 	if err != nil {
 		return "", fmt.Errorf("resolve effective local groups for service account %q: %w", account, err)
 	}
-	administrators, err := windows.StringToSid("S-1-5-32-544")
-	if err != nil {
-		return "", err
+
+	// Re-resolve after group enumeration so a delete/recreate or rename race
+	// cannot bind membership results to a different account SID.
+	sidAfter, domainAfter, accountTypeAfter, err := syscall.LookupSID("", lookupAccount)
+	if err != nil || sidAfter == nil || accountTypeAfter != accountType {
+		return "", fmt.Errorf("service account identity changed during group validation")
 	}
-	adminMember := false
-	for _, group := range groups {
-		if group.Equals(administrators) {
-			adminMember = true
-			break
-		}
+	sidAfterText, err := sidAfter.String()
+	if err != nil || sidAfterText != sidText || !strings.EqualFold(domainAfter, domain) {
+		return "", fmt.Errorf("service account identity changed during group validation")
+	}
+	serviceSID, err := windows.StringToSid(sidText)
+	if err != nil {
+		return "", fmt.Errorf("convert service account SID: %w", err)
 	}
 	installerSID, err := currentProcessSID()
 	if err != nil {
 		return "", fmt.Errorf("resolve installer process identity: %w", err)
 	}
-	if err := validateDedicatedServiceAccountIdentity(sid, domain, computerName, true, adminMember, installerSID); err != nil {
+	if err := validateDedicatedServiceAccountIdentity(serviceSID, domain, computerName, true, groups, installerSID); err != nil {
 		return "", fmt.Errorf("service account %q is not eligible: %w", account, err)
 	}
-	return sid.String(), nil
+	return serviceSID.String(), nil
 }
 
 func localAccountLookupName(account, computerName string) (string, error) {
@@ -755,7 +764,7 @@ func localAccountLookupName(account, computerName string) (string, error) {
 	return account, nil
 }
 
-func validateDedicatedServiceAccountIdentity(serviceSID *windows.SID, accountDomain, computerName string, groupsResolved, administratorMember bool, installerSID *windows.SID) error {
+func validateDedicatedServiceAccountIdentity(serviceSID *windows.SID, accountDomain, computerName string, groupsResolved bool, groups []*windows.SID, installerSID *windows.SID) error {
 	if serviceSID == nil || !serviceProcessIdentityAllowed(serviceSID) {
 		return errors.New("service identity is missing or is a prohibited built-in principal")
 	}
@@ -765,8 +774,10 @@ func validateDedicatedServiceAccountIdentity(serviceSID *windows.SID, accountDom
 	if !groupsResolved {
 		return errors.New("effective local group membership could not be established")
 	}
-	if administratorMember {
-		return errors.New("service account belongs to the local Administrators group")
+	for _, group := range groups {
+		if name := prohibitedServiceAccountGroupName(group); name != "" {
+			return fmt.Errorf("service account belongs to prohibited privileged group %s", name)
+		}
 	}
 	if installerSID == nil {
 		return errors.New("installer process identity could not be established")
@@ -775,6 +786,107 @@ func validateDedicatedServiceAccountIdentity(serviceSID *windows.SID, accountDom
 		return errors.New("service account must be distinct from the installer identity")
 	}
 	return nil
+}
+
+func prohibitedServiceAccountGroupName(sid *windows.SID) string {
+	if sid == nil {
+		return "an unresolved group"
+	}
+	switch sid.String() {
+	case "S-1-5-32-544":
+		return "Administrators"
+	case "S-1-5-32-547":
+		return "Power Users"
+	case "S-1-5-32-548":
+		return "Account Operators"
+	case "S-1-5-32-549":
+		return "Server Operators"
+	case "S-1-5-32-550":
+		return "Print Operators"
+	case "S-1-5-32-551":
+		return "Backup Operators"
+	case "S-1-5-32-552":
+		return "Replicator"
+	case "S-1-5-32-555":
+		return "Remote Desktop Users"
+	case "S-1-5-32-556":
+		return "Network Configuration Operators"
+	case "S-1-5-32-569":
+		return "Cryptographic Operators"
+	case "S-1-5-32-573":
+		return "Event Log Readers"
+	case "S-1-5-32-578":
+		return "Hyper-V Administrators"
+	case "S-1-5-32-580":
+		return "Remote Management Users"
+	default:
+		return ""
+	}
+}
+
+var prohibitedServicePrivileges = []string{
+	"SeBackupPrivilege",
+	"SeRestorePrivilege",
+	"SeTakeOwnershipPrivilege",
+	"SeSecurityPrivilege",
+	"SeDebugPrivilege",
+	"SeLoadDriverPrivilege",
+	"SeTcbPrivilege",
+	"SeCreateTokenPrivilege",
+	"SeAssignPrimaryTokenPrivilege",
+	"SeManageVolumePrivilege",
+	"SeRelabelPrivilege",
+	"SeEnableDelegationPrivilege",
+	"SeSystemEnvironmentPrivilege",
+	"SeShutdownPrivilege",
+	"SeRemoteShutdownPrivilege",
+}
+
+func validateServiceTokenPolicy(groups []*windows.SID, privileges []windows.LUIDAndAttributes) error {
+	for _, group := range groups {
+		if name := prohibitedServiceAccountGroupName(group); name != "" {
+			return fmt.Errorf("service token contains prohibited group %s", name)
+		}
+	}
+	for _, name := range prohibitedServicePrivileges {
+		namePtr, err := windows.UTF16PtrFromString(name)
+		if err != nil {
+			return err
+		}
+		var prohibited windows.LUID
+		if err := windows.LookupPrivilegeValue(nil, namePtr, &prohibited); err != nil {
+			return fmt.Errorf("resolve prohibited service privilege %s: %w", name, err)
+		}
+		for _, privilege := range privileges {
+			if privilege.Luid == prohibited {
+				return fmt.Errorf("service token contains prohibited privilege %s", name)
+			}
+		}
+	}
+	return nil
+}
+
+func verifyCurrentServiceTokenPolicy() error {
+	token := windows.GetCurrentProcessToken()
+	groups, err := token.GetTokenGroups()
+	if err != nil {
+		return fmt.Errorf("read service token groups: %w", err)
+	}
+	groupSIDs := make([]*windows.SID, 0, len(groups.AllGroups()))
+	for _, group := range groups.AllGroups() {
+		groupSIDs = append(groupSIDs, group.Sid)
+	}
+
+	buffer := make([]byte, 64*1024)
+	var returned uint32
+	if err := windows.GetTokenInformation(token, windows.TokenPrivileges, &buffer[0], uint32(len(buffer)), &returned); err != nil {
+		return fmt.Errorf("read service token privileges: %w", err)
+	}
+	if returned < uint32(unsafe.Sizeof(windows.Tokenprivileges{})) || returned > uint32(len(buffer)) {
+		return errors.New("service token privilege information has an invalid size")
+	}
+	privileges := (*windows.Tokenprivileges)(unsafe.Pointer(&buffer[0]))
+	return validateServiceTokenPolicy(groupSIDs, privileges.AllPrivileges())
 }
 
 type localGroupUsersInfo0 struct {
@@ -798,11 +910,12 @@ func localAccountGroupSIDs(username string) ([]*windows.SID, error) {
 		uintptr(unsafe.Pointer(&entriesRead)),
 		uintptr(unsafe.Pointer(&totalEntries)),
 	)
-	if status != 0 {
-		return nil, fmt.Errorf("NetUserGetLocalGroups returned status %d", status)
-	}
+	// NetAPI may allocate a buffer even when it returns an error.
 	if buffer != nil {
 		defer procNetApiBufferFree.Call(uintptr(unsafe.Pointer(buffer)))
+	}
+	if status != 0 {
+		return nil, fmt.Errorf("NetUserGetLocalGroups returned status %d", status)
 	}
 	if entriesRead > 0 && buffer == nil {
 		return nil, errors.New("NetUserGetLocalGroups returned entries without a buffer")
@@ -818,10 +931,18 @@ func localAccountGroupSIDs(username string) ([]*windows.SID, error) {
 		}
 		name := windows.UTF16PtrToString(entry.Name)
 		groupSID, _, _, err := syscall.LookupSID("", name)
-		if err != nil {
+		if err != nil || groupSID == nil {
 			return nil, fmt.Errorf("resolve local group %q to SID: %w", name, err)
 		}
-		groups = append(groups, groupSID)
+		groupSIDText, err := groupSID.String()
+		if err != nil {
+			return nil, fmt.Errorf("serialize local group %q SID: %w", name, err)
+		}
+		resolvedGroupSID, err := windows.StringToSid(groupSIDText)
+		if err != nil {
+			return nil, fmt.Errorf("convert local group %q SID: %w", name, err)
+		}
+		groups = append(groups, resolvedGroupSID)
 	}
 	return groups, nil
 }
