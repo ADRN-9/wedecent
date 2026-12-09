@@ -252,7 +252,7 @@ func TestPairingServiceSIDRejectsInstallerIdentity(t *testing.T) {
 	}
 }
 
-func TestWindowsStateOwnerAcceptsOnlyAdministratorsOrSystem(t *testing.T) {
+func TestWindowsStateOwnerAllowsPlatformOrConfiguredService(t *testing.T) {
 	installerSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
 	if err != nil {
 		t.Fatal(err)
@@ -277,15 +277,18 @@ func TestWindowsStateOwnerAcceptsOnlyAdministratorsOrSystem(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, owner := range []*windows.SID{administrators, system} {
-		if !windowsStateOwnerAllowed(owner, installerSID) {
+	for _, owner := range []*windows.SID{administrators, system, serviceSID} {
+		if !windowsStateOwnerAllowed(owner, serviceSID) {
 			t.Fatalf("approved owner SID %v was rejected", owner)
 		}
 	}
-	for _, owner := range []*windows.SID{installerSID, serviceSID, defaultOwnerGroup, unrelatedSID, nil} {
-		if windowsStateOwnerAllowed(owner, installerSID) {
+	for _, owner := range []*windows.SID{installerSID, defaultOwnerGroup, unrelatedSID, nil} {
+		if windowsStateOwnerAllowed(owner, serviceSID) {
 			t.Fatalf("unapproved owner SID %v was accepted", owner)
 		}
+	}
+	if windowsStateOwnerAllowed(serviceSID, installerSID) {
+		t.Fatal("service SID was accepted when a different service identity was configured")
 	}
 }
 
