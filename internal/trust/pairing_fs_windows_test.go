@@ -204,7 +204,9 @@ func TestWindowsStateACLExplicitlyAuthorizesConfiguredServiceSID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if installerSID.Equals(serviceSID) { t.Fatal("installer and service identities must remain distinct") }
+	if installerSID.Equals(serviceSID) {
+		t.Fatal("installer and service identities must remain distinct")
+	}
 	if !windowsStateACLPrincipalAllowed(serviceSID.String(), installerSID, serviceSID) {
 		t.Fatal("explicitly configured service SID was rejected during installer authorization")
 	}
