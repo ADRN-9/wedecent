@@ -304,6 +304,7 @@ func runServiceInstall(args []string) error {
 		"service",
 		"run",
 		"--service-name=" + *serviceName,
+		"--service-account-sid=" + serviceSID,
 		"--state=" + *stateDir,
 		"--name=" + *deviceName,
 		"--listen=" + *listenAddr,
@@ -398,6 +399,11 @@ func runServiceInstall(args []string) error {
 }
 
 func runServiceRun(args []string) error {
+	serviceSID, args, err := extractServiceSID(args)
+	if err != nil { return err }
+	if err := winservice.VerifyCurrentServiceSID(serviceSID); err != nil {
+		return fmt.Errorf("verify SCM service identity: %w", err)
+	}
 	serviceName, serveArgs, err := extractServiceName(args)
 	if err != nil {
 		return err
@@ -469,6 +475,29 @@ func serviceNameOnlyFlags(name string, args []string) (string, error) {
 		return "", err
 	}
 	return *serviceName, nil
+}
+
+func extractServiceSID(args []string) (string, []string, error) {
+	serviceSID := ""
+	rest := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--service-account-sid" {
+			if i+1 >= len(args) { return "", nil, errors.New("--service-account-sid requires a value") }
+			if serviceSID != "" { return "", nil, errors.New("--service-account-sid was specified more than once") }
+			serviceSID = args[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--service-account-sid=") {
+			if serviceSID != "" { return "", nil, errors.New("--service-account-sid was specified more than once") }
+			serviceSID = strings.TrimPrefix(arg, "--service-account-sid=")
+			continue
+		}
+		rest = append(rest, arg)
+	}
+	if strings.TrimSpace(serviceSID) == "" { return "", nil, errors.New("--service-account-sid is required") }
+	return serviceSID, rest, nil
 }
 
 func extractServiceName(args []string) (string, []string, error) {
