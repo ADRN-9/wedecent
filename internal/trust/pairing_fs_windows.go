@@ -48,8 +48,12 @@ func windowsStateOwnerAllowed(owner, userSID *windows.SID) bool {
 }
 
 func windowsStateACLPrincipalAllowed(sid string, userSID, serviceSID *windows.SID) bool {
-	if userSID != nil && sid == userSID.String() { return true }
-	if serviceSID != nil && sid == serviceSID.String() { return true }
+	if userSID != nil && sid == userSID.String() {
+		return true
+	}
+	if serviceSID != nil && sid == serviceSID.String() {
+		return true
+	}
 	return sid == "SY" || sid == "S-1-5-18" || sid == "BA" || sid == "S-1-5-32-544"
 }
 
