@@ -504,6 +504,42 @@ func qualifyAccountForLookup(account, computerName string) string {
 	return account
 }
 
+// VerifyCurrentServiceSID compares the SCM-launched process token with the
+// account SID recorded in the protected service configuration.
+func VerifyCurrentServiceSID(expectedSIDText string) error {
+	if strings.TrimSpace(expectedSIDText) == "" {
+		return errors.New("expected service SID is required")
+	}
+	expectedSID, err := windows.StringToSid(expectedSIDText)
+	if err != nil || expectedSID.String() != expectedSIDText {
+		return errors.New("expected service SID is malformed")
+	}
+	actualSID, err := currentProcessSID()
+	if err != nil { return err }
+	if !serviceProcessIdentityAllowed(actualSID) {
+		return errors.New("SCM service is running under a built-in or invalid Windows identity")
+	}
+	if !actualSID.Equals(expectedSID) {
+		return fmt.Errorf("SCM service identity mismatch: process SID %s does not match configured SID %s", actualSID, expectedSID)
+	}
+	return nil
+}
+
+func currentProcessSID() (*windows.SID, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil { return nil, fmt.Errorf("read SCM process token SID: %w", err) }
+	return user.User.Sid, nil
+}
+
+func serviceProcessIdentityAllowed(sid *windows.SID) bool {
+	if sid == nil { return false }
+	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
+		builtin, err := windows.StringToSid(sidText)
+		if err == nil && sid.Equals(builtin) { return false }
+	}
+	return true
+}
+
 // ResolveAccountSID resolves the configured service account once so installer
 // ACL setup and trust-state authorization use the same immutable principal.
 func ResolveAccountSID(account string) (string, error) {
