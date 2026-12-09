@@ -250,18 +250,21 @@ func runServiceInstall(args []string) error {
 		return err
 	}
 
+	if err := winservice.RestrictDirectoryForSID(
+		*stateDir,
+		serviceSID,
+	); err != nil {
+		return err
+	}
+
+	// Create the persistent pairing secret and lock only after the final
+	// service-state ACL is installed, so their protected DACLs never include
+	// the elevated installer's individual token SID.
 	pairSecret, err := trust.RotatePairingSecretForService(
 		*stateDir,
 		serviceSID,
 	)
 	if err != nil {
-		return err
-	}
-
-	if err := winservice.RestrictDirectoryForSID(
-		*stateDir,
-		serviceSID,
-	); err != nil {
 		return err
 	}
 

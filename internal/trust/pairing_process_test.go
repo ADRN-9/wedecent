@@ -240,15 +240,26 @@ func TestPairingTrustLifecycleAsServiceAccount(t *testing.T) {
 	if dir == "" {
 		t.Skip("service-account integration is enabled only by the Windows installer CI harness")
 	}
-	secret, err := RotatePairingSecret(dir)
+	secretPath := os.Getenv("WEDECENT_SERVICE_PAIRING_SECRET_FILE")
+	if secretPath == "" {
+		t.Fatal("installer-generated pairing secret file was not supplied to the service-account test")
+	}
+	secretBytes, err := os.ReadFile(secretPath)
 	if err != nil {
-		t.Fatalf("rotate pairing secret: %v", err)
+		t.Fatalf("read installer-generated pairing secret handoff: %v", err)
+	}
+	secret := strings.TrimSpace(string(secretBytes))
+	if secret == "" {
+		t.Fatal("installer-generated pairing secret handoff was empty")
+	}
+	if err := os.Remove(secretPath); err != nil {
+		t.Fatalf("remove pairing secret handoff: %v", err)
 	}
 	if ok, err := ConsumePairingSecret(dir, secret); err != nil || !ok {
-		t.Fatalf("pairing redemption = (%v, %v), want (true, nil)", ok, err)
+		t.Fatalf("installer-generated pairing redemption = (%v, %v), want (true, nil)", ok, err)
 	}
 	if ok, err := ConsumePairingSecret(dir, secret); err != nil || ok {
-		t.Fatalf("pairing replay = (%v, %v), want (false, nil)", ok, err)
+		t.Fatalf("installer-generated pairing replay = (%v, %v), want (false, nil)", ok, err)
 	}
 	store, err := Open(filepath.Join(dir, "trusted-devices.json"))
 	if err != nil {

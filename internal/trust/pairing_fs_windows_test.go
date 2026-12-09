@@ -208,24 +208,23 @@ func TestWindowsStateACLExplicitlyAuthorizesConfiguredServiceSID(t *testing.T) {
 		t.Fatal("installer and service identities must remain distinct")
 	}
 	if !windowsStateACLPrincipalAllowed(serviceSID.String(), installerSID, serviceSID) {
-		t.Fatal("explicitly configured service SID was rejected during installer authorization")
+		t.Fatal("configured service SID was rejected")
+	}
+	if windowsStateACLPrincipalAllowed(installerSID.String(), installerSID, serviceSID) {
+		t.Fatal("installer user SID must not persist in service state")
 	}
 	if windowsStateACLPrincipalAllowed(unexpectedSID.String(), installerSID, serviceSID) {
-		t.Fatal("unexpected service SID was authorized")
+		t.Fatal("unexpected principal SID was authorized")
 	}
-	if windowsStateACLPrincipalAllowed(serviceSID.String(), installerSID, nil) {
-		t.Fatal("configured service SID was authorized outside installer setup")
+	if windowsStateACLPrincipalAllowed(installerSID.String(), installerSID, nil) {
+		t.Fatal("installer SID was accepted during runtime verification")
 	}
-	if windowsStateACLPrincipalAllowed(unexpectedSID.String(), installerSID, nil) {
-		t.Fatal("unrelated user SID was authorized")
-	}
-	if windowsStateOwnerAllowed(serviceSID, installerSID) {
-		t.Fatal("service SID must not become an authorized state owner")
-	}
-	if !windowsStateACLPrincipalAllowed(installerSID.String(), installerSID, nil) {
-		t.Fatal("installer token SID lost its own explicit authorization")
+	if !windowsStateACLPrincipalAllowed("S-1-5-18", installerSID, serviceSID) ||
+		!windowsStateACLPrincipalAllowed("S-1-5-32-544", installerSID, serviceSID) {
+		t.Fatal("SYSTEM and Administrators must remain authorized")
 	}
 }
+
 
 func TestPairingServiceSIDAuthorizationFailsClosed(t *testing.T) {
 	if _, err := RotatePairingSecretForService(t.TempDir(), ""); err == nil {
@@ -236,8 +235,12 @@ func TestPairingServiceSIDAuthorizationFailsClosed(t *testing.T) {
 	}
 }
 
-func TestWindowsStateOwnerAcceptsOnlyProcessUserAndFixedPlatformOwners(t *testing.T) {
-	userSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
+func TestWindowsStateOwnerAcceptsOnlyAdministratorsOrSystem(t *testing.T) {
+	installerSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,13 +260,13 @@ func TestWindowsStateOwnerAcceptsOnlyProcessUserAndFixedPlatformOwners(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, owner := range []*windows.SID{userSID, administrators, system} {
-		if !windowsStateOwnerAllowed(owner, userSID) {
+	for _, owner := range []*windows.SID{administrators, system} {
+		if !windowsStateOwnerAllowed(owner, installerSID) {
 			t.Fatalf("approved owner SID %v was rejected", owner)
 		}
 	}
-	for _, owner := range []*windows.SID{defaultOwnerGroup, unrelatedSID, nil} {
-		if windowsStateOwnerAllowed(owner, userSID) {
+	for _, owner := range []*windows.SID{installerSID, serviceSID, defaultOwnerGroup, unrelatedSID, nil} {
+		if windowsStateOwnerAllowed(owner, installerSID) {
 			t.Fatalf("unapproved owner SID %v was accepted", owner)
 		}
 	}

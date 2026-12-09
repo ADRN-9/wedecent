@@ -36,25 +36,18 @@ func windowsServiceProcessIdentityAllowed(userSID *windows.SID) bool {
 	return true
 }
 
-func windowsStateOwnerAllowed(owner, userSID *windows.SID) bool {
+func windowsStateOwnerAllowed(owner, _ *windows.SID) bool {
 	if owner == nil {
 		return false
 	}
-	if userSID != nil && owner.Equals(userSID) {
-		return true
-	}
-	// Only fixed platform principals may own service state. In particular,
-	// never accept the token's default-owner group: Windows grants owners
-	// implicit WRITE_DAC unless an OWNER RIGHTS ACE explicitly constrains it.
+	// Persistent service state is never owned by the interactive installer
+	// or service user. Only fixed platform principals may own it.
 	administrators, _ := windows.StringToSid("S-1-5-32-544")
 	system, _ := windows.StringToSid("S-1-5-18")
 	return owner.Equals(administrators) || owner.Equals(system)
 }
 
-func windowsStateACLPrincipalAllowed(sid string, userSID, serviceSID *windows.SID) bool {
-	if userSID != nil && sid == userSID.String() {
-		return true
-	}
+func windowsStateACLPrincipalAllowed(sid string, _ *windows.SID, serviceSID *windows.SID) bool {
 	if serviceSID != nil && sid == serviceSID.String() {
 		return true
 	}
@@ -62,6 +55,17 @@ func windowsStateACLPrincipalAllowed(sid string, userSID, serviceSID *windows.SI
 }
 
 func verifyWindowsACL(handle windows.Handle, serviceSID *windows.SID) error {
+	return verifyWindowsACLWithProtection(handle, serviceSID, true)
+}
+
+// Installer migration may encounter inherited, but otherwise restricted,
+// state-file ACLs after the directory ACL migration. Only the installer may
+// validate that transitional shape before replacing/reprotecting the file.
+func verifyWindowsACLForInstallerMigration(handle windows.Handle, serviceSID *windows.SID) error {
+	return verifyWindowsACLWithProtection(handle, serviceSID, false)
+}
+
+func verifyWindowsACLWithProtection(handle windows.Handle, serviceSID *windows.SID, requireProtected bool) error {
 	sd, err := windows.GetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("read state ACL: %w", err)
@@ -77,8 +81,20 @@ func verifyWindowsACL(handle windows.Handle, serviceSID *windows.SID) error {
 	if !windowsServiceProcessIdentityAllowed(userSID) {
 		return fmt.Errorf("state access process is running under a built-in or invalid Windows identity")
 	}
-	if !windowsStateOwnerAllowed(owner, userSID) {
-		return fmt.Errorf("state path owner SID %v is not an approved process or platform owner", owner)
+	if !windowsStateOwnerAllowed(owner, nil) {
+		return fmt.Errorf("state path owner SID %v is not BUILTIN\\Administrators or SYSTEM", owner)
+	}
+	if serviceSID == nil {
+		// Runtime authorization is derived from the actual process token.
+		// Installer calls pass the separately resolved service SID explicitly.
+		serviceSID = userSID
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		return fmt.Errorf("read state DACL protection: %w", err)
+	}
+	if requireProtected && control&windows.SE_DACL_PROTECTED == 0 {
+		return fmt.Errorf("state file DACL must be protected")
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil {
@@ -145,18 +161,25 @@ func verifyWindowsDirectoryACLForService(handle windows.Handle, serviceSID *wind
 }
 
 func applyPrivateWindowsACL(handle windows.Handle, serviceSID *windows.SID) error {
-	userSID, err := currentWindowsUserSID()
+	if serviceSID == nil {
+		var err error
+		serviceSID, err = currentWindowsUserSID()
+		if err != nil {
+			return err
+		}
+	}
+	administrators, err := windows.StringToSid("S-1-5-32-544")
 	if err != nil {
 		return err
 	}
-	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID.String() + ")"
-	if serviceSID != nil && !serviceSID.Equals(userSID) {
-		administrators, _ := windows.StringToSid("S-1-5-32-544")
-		system, _ := windows.StringToSid("S-1-5-18")
-		if !serviceSID.Equals(administrators) && !serviceSID.Equals(system) {
-			sddl += "(A;;FA;;;" + serviceSID.String() + ")"
-		}
+	system, err := windows.StringToSid("S-1-5-18")
+	if err != nil {
+		return err
 	}
+	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
+		return fmt.Errorf("service SID must identify a dedicated service account")
+	}
+	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err
@@ -165,8 +188,10 @@ func applyPrivateWindowsACL(handle windows.Handle, serviceSID *windows.SID) erro
 	if err != nil {
 		return err
 	}
-	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, nil, nil, dacl, nil); err != nil {
-		return fmt.Errorf("apply private state DACL: %w", err)
+	if err := windows.SetSecurityInfo(handle, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		administrators, nil, dacl, nil); err != nil {
+		return fmt.Errorf("apply Administrators-owned service-state ACL: %w", err)
 	}
 	return verifyWindowsACL(handle, serviceSID)
 }
@@ -275,7 +300,7 @@ func openSecureStateDir(path string, create bool, serviceSID *windows.SID) (wind
 		}
 		access := uint32(windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL)
 		if isFinal {
-			access |= windows.WRITE_DAC
+			access |= windows.WRITE_DAC | windows.WRITE_OWNER
 		}
 		child, err := openWindowsRelativeDirectory(parent, part, access)
 		if err != nil {
@@ -340,30 +365,16 @@ func openSecureStateDir(path string, create bool, serviceSID *windows.SID) (wind
 }
 
 func lockWindowsFile(path string, serviceSID *windows.SID) (func(), error) {
-	userSID, err := currentWindowsUserSID()
-	if err != nil {
-		return nil, err
-	}
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID.String() + ")")
-	if err != nil {
-		return nil, err
-	}
-	security := windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: sd,
-	}
-	if serviceSID != nil && !serviceSID.Equals(userSID) {
-		administrators, _ := windows.StringToSid("S-1-5-32-544")
-		system, _ := windows.StringToSid("S-1-5-18")
-		if !serviceSID.Equals(administrators) && !serviceSID.Equals(system) {
-			sd, err = windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID.String() + ")(A;;FA;;;" + serviceSID.String() + ")")
-			if err != nil {
-				return nil, err
-			}
-			security.SecurityDescriptor = sd
+	access := uint32(windows.GENERIC_READ | windows.GENERIC_WRITE | windows.FILE_READ_ATTRIBUTES)
+	h, err := openWindowsPath(path, access|windows.WRITE_DAC|windows.WRITE_OWNER, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL)
+	created := err == nil
+	if err == windows.ERROR_FILE_EXISTS {
+		existingAccess := access
+		if serviceSID != nil {
+			existingAccess |= windows.WRITE_DAC | windows.WRITE_OWNER
 		}
+		h, err = openWindowsPath(path, existingAccess, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
 	}
-	h, err := openWindowsPathWithSecurity(path, windows.GENERIC_READ|windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, &security)
 	if err != nil {
 		return nil, err
 	}
@@ -372,9 +383,26 @@ func lockWindowsFile(path string, serviceSID *windows.SID) (func(), error) {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 {
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		info.NumberOfLinks != 1 {
 		_ = windows.CloseHandle(h)
-		return nil, fmt.Errorf("state lock is not a regular file")
+		return nil, fmt.Errorf("state lock is not a single-link regular file")
+	}
+	if created {
+		if err := applyPrivateWindowsACL(h, serviceSID); err != nil {
+			_ = windows.CloseHandle(h)
+			return nil, err
+		}
+	} else if serviceSID != nil {
+		if err := verifyWindowsACLForInstallerMigration(h, serviceSID); err != nil {
+			_ = windows.CloseHandle(h)
+			return nil, err
+		}
+		if err := applyPrivateWindowsACL(h, serviceSID); err != nil {
+			_ = windows.CloseHandle(h)
+			return nil, err
+		}
 	}
 	if err := verifyWindowsACL(h, serviceSID); err != nil {
 		_ = windows.CloseHandle(h)
@@ -390,7 +418,6 @@ func lockWindowsFile(path string, serviceSID *windows.SID) (func(), error) {
 		_ = windows.CloseHandle(h)
 	}, nil
 }
-
 func rotatePairingSecretFile(dir string, secret string) error {
 	return rotatePairingSecretFileWithSID(dir, secret, nil)
 }
@@ -436,7 +463,7 @@ func rotatePairingSecretFileWithSID(dir string, secret string, serviceSID *windo
 		return err
 	}
 	tmp := filepath.Join(dir, ".pairing-secret-"+hex.EncodeToString(nonce[:]))
-	h, err := openWindowsPath(tmp, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL)
+	h, err := openWindowsPath(tmp, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC|windows.WRITE_OWNER, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL)
 	if err != nil {
 		return err
 	}
@@ -571,5 +598,8 @@ func validateExistingWindowsPairingSecret(path string, serviceSID *windows.SID) 
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 || size == 0 || size > 128 {
 		return fmt.Errorf("existing pairing secret state must be a single-link regular file")
 	}
-	return verifyWindowsACL(h, serviceSID)
+	if serviceSID != nil {
+		return verifyWindowsACLForInstallerMigration(h, serviceSID)
+	}
+	return verifyWindowsACL(h, nil)
 }
