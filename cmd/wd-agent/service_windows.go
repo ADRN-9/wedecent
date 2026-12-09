@@ -209,13 +209,18 @@ func runServiceInstall(args []string) error {
 		)
 	}
 
-	if *listenAddr == "" &&
+ 	if *listenAddr == "" &&
 		*webRelay == "" &&
 		*routeControlListen == "" &&
 		*routeTunnelListen == "" {
 		return errors.New(
 			"at least one terminal, relay, or routing listener transport must be configured",
 		)
+	}
+
+	serviceSID, err := winservice.ResolveAccountSID(*account)
+	if err != nil {
+		return fmt.Errorf("resolve configured service account SID: %w", err)
 	}
 
 	if err := os.MkdirAll(
@@ -245,16 +250,17 @@ func runServiceInstall(args []string) error {
 		return err
 	}
 
-	pairSecret, err := trust.RotatePairingSecret(
+	pairSecret, err := trust.RotatePairingSecretForService(
 		*stateDir,
+		serviceSID,
 	)
 	if err != nil {
 		return err
 	}
 
-	if err := winservice.RestrictDirectory(
+	if err := winservice.RestrictDirectoryForSID(
 		*stateDir,
-		*account,
+		serviceSID,
 	); err != nil {
 		return err
 	}
