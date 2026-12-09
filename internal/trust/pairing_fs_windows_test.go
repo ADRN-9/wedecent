@@ -155,17 +155,51 @@ func TestWindowsStateDACLDoesNotAuthorizeTokenDefaultOwnerGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !windowsStateACLPrincipalAllowed(userSID.String(), userSID) {
+	if !windowsStateACLPrincipalAllowed(userSID.String(), userSID, nil) {
 		t.Fatal("token user was not authorized by the DACL policy")
 	}
-	if !windowsStateACLPrincipalAllowed("SY", userSID) ||
-		!windowsStateACLPrincipalAllowed("S-1-5-18", userSID) ||
-		!windowsStateACLPrincipalAllowed("BA", userSID) ||
-		!windowsStateACLPrincipalAllowed("S-1-5-32-544", userSID) {
+	if !windowsStateACLPrincipalAllowed("SY", userSID, nil) ||
+		!windowsStateACLPrincipalAllowed("S-1-5-18", userSID, nil) ||
+		!windowsStateACLPrincipalAllowed("BA", userSID, nil) ||
+		!windowsStateACLPrincipalAllowed("S-1-5-32-544", userSID, nil) {
 		t.Fatal("fixed SYSTEM/Administrators principals were not authorized")
 	}
-	if windowsStateACLPrincipalAllowed(defaultOwnerGroup.String(), userSID) {
+	if windowsStateACLPrincipalAllowed(defaultOwnerGroup.String(), userSID, nil) {
 		t.Fatal("token default-owner group was implicitly authorized by the DACL policy")
+	}
+}
+
+func TestWindowsStateACLExplicitlyAuthorizesConfiguredServiceSID(t *testing.T) {
+	installerSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
+	if err != nil { t.Fatal(err) }
+	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
+	if err != nil { t.Fatal(err) }
+	unexpectedSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1200")
+	if err != nil { t.Fatal(err) }
+	if installerSID.Equals(serviceSID) { t.Fatal("installer and service identities must remain distinct") }
+	if !windowsStateACLPrincipalAllowed(serviceSID.String(), installerSID, serviceSID) {
+		t.Fatal("explicitly configured service SID was rejected during installer authorization")
+	}
+	if windowsStateACLPrincipalAllowed(unexpectedSID.String(), installerSID, serviceSID) {
+		t.Fatal("unexpected service SID was authorized")
+	}
+	if windowsStateACLPrincipalAllowed(unexpectedSID.String(), installerSID, nil) {
+		t.Fatal("unrelated user SID was authorized")
+	}
+	if windowsStateOwnerAllowed(serviceSID, installerSID) {
+		t.Fatal("service SID must not become an authorized state owner")
+	}
+	if !windowsStateACLPrincipalAllowed(installerSID.String(), installerSID, nil) {
+		t.Fatal("installer token SID lost its own explicit authorization")
+	}
+}
+
+func TestPairingServiceSIDAuthorizationFailsClosed(t *testing.T) {
+	if _, err := RotatePairingSecretForService(t.TempDir(), ""); err == nil {
+		t.Fatal("missing service SID was accepted")
+	}
+	if err := rotatePairingSecretFileForService(t.TempDir(), "test-secret", "not-a-sid"); err == nil {
+		t.Fatal("malformed service SID was accepted")
 	}
 }
 
