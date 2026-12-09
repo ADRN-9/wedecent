@@ -306,8 +306,8 @@ func openSecureStateDir(path string, create bool, serviceSID *windows.SID) (wind
 		return windows.InvalidHandle, err
 	}
 	if control&windows.SE_DACL_PROTECTED == 0 {
-		// Tighten only an already verified current-user/SYSTEM/Administrators ACL.
-		if err := applyPrivateWindowsACL(final); err != nil {
+		// Tighten only an already verified installer/service/SYSTEM/Administrators ACL.
+		if err := applyPrivateWindowsACL(final, serviceSID); err != nil {
 			_ = windows.CloseHandle(final)
 			return windows.InvalidHandle, err
 		}
@@ -337,7 +337,9 @@ func lockWindowsFile(path string, serviceSID *windows.SID) (func(), error) {
 		system, _ := windows.StringToSid("S-1-5-18")
 		if !serviceSID.Equals(administrators) && !serviceSID.Equals(system) {
 			sd, err = windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID.String() + ")(A;;FA;;;" + serviceSID.String() + ")")
-			if err != nil { return nil, err }
+			if err != nil {
+				return nil, err
+			}
 			security.SecurityDescriptor = sd
 		}
 	}
@@ -374,12 +376,18 @@ func rotatePairingSecretFile(dir string, secret string) error {
 }
 
 func rotatePairingSecretFileForService(dir, secret, serviceSIDText string) error {
-	if strings.TrimSpace(serviceSIDText) == "" { return fmt.Errorf("service SID is required") }
+	if strings.TrimSpace(serviceSIDText) == "" {
+		return fmt.Errorf("service SID is required")
+	}
 	serviceSID, err := windows.StringToSid(serviceSIDText)
-	if err != nil || serviceSID.String() != serviceSIDText { return fmt.Errorf("service SID is malformed") }
+	if err != nil || serviceSID.String() != serviceSIDText {
+		return fmt.Errorf("service SID is malformed")
+	}
 	administrators, _ := windows.StringToSid("S-1-5-32-544")
 	system, _ := windows.StringToSid("S-1-5-18")
-	if serviceSID.Equals(administrators) || serviceSID.Equals(system) { return fmt.Errorf("service SID must identify a dedicated service account") }
+	if serviceSID.Equals(administrators) || serviceSID.Equals(system) {
+		return fmt.Errorf("service SID must identify a dedicated service account")
+	}
 	return rotatePairingSecretFileWithSID(dir, secret, serviceSID)
 }
 
