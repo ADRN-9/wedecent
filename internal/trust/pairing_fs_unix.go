@@ -83,6 +83,13 @@ func lockFileAt(dirfd int, name string) (func(), error) {
 	}, nil
 }
 
+func rotatePairingSecretFileForService(dir, secret, serviceSID string) error {
+	if strings.TrimSpace(serviceSID) != "" {
+		return fmt.Errorf("service SID authorization is only supported on Windows")
+	}
+	return rotatePairingSecretFile(dir, secret)
+}
+
 func rotatePairingSecretFile(dir string, secret string) error {
 	dirfd, err := openSecureStateDir(dir, true)
 	if err != nil {
