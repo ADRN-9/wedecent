@@ -19,7 +19,7 @@ func TestPairingStateDirectoryHasRestrictedACL(t *testing.T) {
 	if _, err := RotatePairingSecret(dir); err != nil {
 		t.Fatal(err)
 	}
-	h, err := openSecureStateDir(dir, false)
+	h, err := openSecureStateDir(dir, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,6 +179,24 @@ func TestWindowsStateDACLRequiresExactRuntimeContract(t *testing.T) {
 	}
 }
 
+func TestWindowsStateDACLAcceptsAutoInheritedControlFlags(t *testing.T) {
+	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	protected := "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
+	if err := validateWindowsStateDACL(protected, serviceSID, true, true, []string{""}); err != nil {
+		t.Fatalf("protected auto-inherited ACL rejected: %v", err)
+	}
+	migration := "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;" + serviceSID.String() + ")"
+	if err := validateWindowsStateDACL(migration, serviceSID, false, false, []string{"", "ID"}); err != nil {
+		t.Fatalf("auto-inherited migration ACL rejected: %v", err)
+	}
+	if err := validateWindowsStateDACL("D:PAR(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")", serviceSID, true, true, []string{""}); err == nil {
+		t.Fatal("unexpected protected DACL control flags were accepted")
+	}
+}
+
 func TestWindowsStateDACLAllowsOnlyInheritedMigrationShape(t *testing.T) {
 	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
 	if err != nil {
@@ -197,8 +215,8 @@ func TestWindowsServiceProcessIdentityRejectsBuiltInAccounts(t *testing.T) {
 	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
 		sid, err := windows.StringToSid(sidText)
 		if err != nil {
-		t.Fatal(err)
-	}
+			t.Fatal(err)
+		}
 		if windowsServiceProcessIdentityAllowed(sid) {
 			t.Fatalf("built-in process identity %s was accepted", sidText)
 		}
@@ -214,7 +232,6 @@ func TestWindowsServiceProcessIdentityRejectsBuiltInAccounts(t *testing.T) {
 		t.Fatal("missing process identity was accepted")
 	}
 }
-
 
 func TestPairingServiceSIDAuthorizationFailsClosed(t *testing.T) {
 	if _, err := RotatePairingSecretForService(t.TempDir(), ""); err == nil {
@@ -403,7 +420,6 @@ func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing
 		t.Fatal("default-owner group retained effective WRITE_DAC with fixed administrator ownership")
 	}
 }
-
 
 func TestWindowsServicePairingRejectsEveryBuiltInIdentity(t *testing.T) {
 	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {

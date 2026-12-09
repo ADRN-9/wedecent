@@ -824,6 +824,8 @@ func prohibitedServiceAccountGroupName(sid *windows.SID) string {
 	}
 }
 
+// SCM may grant the broker service-specific launch privileges through the
+// SERVICE group. These remain broker-only; terminal children must strip them.
 var prohibitedServicePrivileges = []string{
 	"SeBackupPrivilege",
 	"SeRestorePrivilege",
@@ -833,7 +835,6 @@ var prohibitedServicePrivileges = []string{
 	"SeLoadDriverPrivilege",
 	"SeTcbPrivilege",
 	"SeCreateTokenPrivilege",
-	"SeAssignPrimaryTokenPrivilege",
 	"SeManageVolumePrivilege",
 	"SeRelabelPrivilege",
 	"SeEnableDelegationPrivilege",
@@ -931,8 +932,11 @@ func localAccountGroupSIDs(username string) ([]*windows.SID, error) {
 		}
 		name := windows.UTF16PtrToString(entry.Name)
 		groupSID, _, _, err := syscall.LookupSID("", name)
-		if err != nil || groupSID == nil {
+		if err != nil {
 			return nil, fmt.Errorf("resolve local group %q to SID: %w", name, err)
+		}
+		if groupSID == nil {
+			return nil, fmt.Errorf("resolve local group %q to SID: lookup returned no SID", name)
 		}
 		groupSIDText, err := groupSID.String()
 		if err != nil {

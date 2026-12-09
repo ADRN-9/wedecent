@@ -140,16 +140,14 @@ func validateWindowsStateDACL(sddl string, serviceSID *windows.SID, protected, r
 		return fmt.Errorf("state DACL has no allow entries")
 	}
 	controlFlags := aclText[:firstACE]
-	if controlFlags != "" && controlFlags != "P" {
-		return fmt.Errorf("state DACL has unsupported control flags %q", controlFlags)
+	if protected {
+		if controlFlags != "P" && controlFlags != "PAI" {
+			return fmt.Errorf("protected state DACL has unsupported control flags %q", controlFlags)
+		}
+	} else if controlFlags != "" && controlFlags != "AI" {
+		return fmt.Errorf("unprotected state DACL has unsupported control flags %q", controlFlags)
 	}
-	if protected && controlFlags != "P" {
-		return fmt.Errorf("state DACL protection flag does not match its security descriptor")
-	}
-	if !protected && controlFlags == "P" {
-		return fmt.Errorf("state DACL claims protection that the security descriptor does not have")
-	}
-	if requireProtected && controlFlags != "P" {
+	if requireProtected && !protected {
 		return fmt.Errorf("state DACL is missing the protected control flag")
 	}
 	aclText = aclText[firstACE:]

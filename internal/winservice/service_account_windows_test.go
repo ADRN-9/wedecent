@@ -150,6 +150,22 @@ func TestServiceTokenPolicyRejectsProhibitedPrivileges(t *testing.T) {
 	}
 }
 
+func TestServiceTokenPolicyAllowsSCMServiceLaunchPrivileges(t *testing.T) {
+	for _, privilegeName := range []string{"SeAssignPrimaryTokenPrivilege", "SeImpersonatePrivilege", "SeIncreaseQuotaPrivilege"} {
+		name, err := windows.UTF16PtrFromString(privilegeName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var luid windows.LUID
+		if err := windows.LookupPrivilegeValue(nil, name, &luid); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateServiceTokenPolicy(nil, []windows.LUIDAndAttributes{{Luid: luid}}); err != nil {
+			t.Fatalf("broker launch privilege %s was rejected: %v", privilegeName, err)
+		}
+	}
+}
+
 func TestDedicatedServiceAccountRejectsAllProhibitedBuiltIns(t *testing.T) {
 	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
 		sid, err := windows.StringToSid(sidText)
