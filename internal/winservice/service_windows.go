@@ -545,7 +545,9 @@ func serviceProcessIdentityAllowed(sid *windows.SID) bool {
 	}
 	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
 		builtin, err := windows.StringToSid(sidText)
-		if err == nil && sid.Equals(builtin) { return false }
+		if err == nil && sid.Equals(builtin) {
+			return false
+		}
 	}
 	return true
 }
@@ -554,7 +556,9 @@ func serviceProcessIdentityAllowed(sid *windows.SID) bool {
 // ACL setup and trust-state authorization use the same immutable principal.
 func ResolveAccountSID(account string) (string, error) {
 	principal, err := accountSIDPrincipal(account)
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	return strings.TrimPrefix(principal, "*"), nil
 }
 
@@ -588,7 +592,9 @@ func accountSIDPrincipal(account string) (string, error) {
 // The caller must be elevated and the directory must already exist.
 func RestrictDirectory(path, account string) error {
 	serviceSID, err := ResolveAccountSID(account)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	return RestrictDirectoryForSID(path, serviceSID)
 }
 
