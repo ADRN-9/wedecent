@@ -211,6 +211,9 @@ func TestWindowsStateACLExplicitlyAuthorizesConfiguredServiceSID(t *testing.T) {
 	if windowsStateACLPrincipalAllowed(unexpectedSID.String(), installerSID, serviceSID) {
 		t.Fatal("unexpected service SID was authorized")
 	}
+	if windowsStateACLPrincipalAllowed(serviceSID.String(), installerSID, nil) {
+		t.Fatal("configured service SID was authorized outside installer setup")
+	}
 	if windowsStateACLPrincipalAllowed(unexpectedSID.String(), installerSID, nil) {
 		t.Fatal("unrelated user SID was authorized")
 	}
