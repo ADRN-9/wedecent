@@ -47,9 +47,13 @@ func TestQualifyAccountForLookup(t *testing.T) {
 
 func TestVerifyServiceSIDRequiresExactRuntimeIdentity(t *testing.T) {
 	configured, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	other, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1200")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := verifyServiceSID(configured.String(), configured); err != nil {
 		t.Fatalf("matching service identity rejected: %v", err)
 	}
@@ -63,7 +67,9 @@ func TestVerifyServiceSIDRequiresExactRuntimeIdentity(t *testing.T) {
 		t.Fatal("missing configured SID was accepted")
 	}
 	system, err := windows.StringToSid("S-1-5-18")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := verifyServiceSID(system.String(), system); err == nil {
 		t.Fatal("LocalSystem was accepted as the dedicated service identity")
 	}
