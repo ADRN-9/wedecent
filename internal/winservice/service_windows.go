@@ -569,9 +569,12 @@ func accountSIDPrincipal(account string) (string, error) {
 		lookupAccount = qualifyAccountForLookup(account, computerName)
 	}
 
-	sid, _, _, err := syscall.LookupSID("", lookupAccount)
+	sid, _, accountType, err := syscall.LookupSID("", lookupAccount)
 	if err != nil {
 		return "", fmt.Errorf("resolve service account %q to SID: %w", account, err)
+	}
+	if accountType != 1 { // SID_NAME_USE: SidTypeUser
+		return "", fmt.Errorf("service principal %q is not a user account", account)
 	}
 	sidText, err := sid.String()
 	if err != nil {
