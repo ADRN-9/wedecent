@@ -16,6 +16,17 @@ import (
 var (
 	kernel32ReplaceStore = syscall.NewLazyDLL("kernel32.dll")
 	procReplaceFileW     = kernel32ReplaceStore.NewProc("ReplaceFileW")
+	replaceFileWCall     = func(dst, src *uint16) (uintptr, error) {
+		result, _, callErr := procReplaceFileW.Call(
+			uintptr(unsafe.Pointer(dst)),
+			uintptr(unsafe.Pointer(src)),
+			0,
+			0,
+			0,
+			0,
+		)
+		return result, callErr
+	}
 )
 
 func replaceStoreFile(source, destination string) error {
@@ -95,14 +106,7 @@ func replaceStoreFile(source, destination string) error {
 		if err != nil {
 			return err
 		}
-		result, _, callErr := procReplaceFileW.Call(
-			uintptr(unsafe.Pointer(dst)),
-			uintptr(unsafe.Pointer(src)),
-			0,
-			0,
-			0,
-			0,
-		)
+		result, callErr := replaceFileWCall(dst, src)
 		runtime.KeepAlive(dst)
 		runtime.KeepAlive(src)
 		if result == 0 {
