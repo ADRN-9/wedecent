@@ -111,7 +111,7 @@ try {
     )
     $null = Write-TestJournal $journalPath $outsideEntries
     Assert-Throws {
-        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity
+        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
     } 'Recovery accepted a target outside the exact service-state root.'
     Assert-True (Test-Path -LiteralPath $journalPath) 'Outside-tree rejection removed the recovery journal.'
     Remove-Item -LiteralPath $journalPath -Force
@@ -126,7 +126,7 @@ try {
     }
     $null = Write-TestJournal $journalPath @($badSddl)
     Assert-Throws {
-        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity
+        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
     } 'Recovery accepted malformed SDDL.'
     Assert-True (Test-Path -LiteralPath $journalPath) 'Malformed-SDDL rejection removed the recovery journal.'
     Remove-Item -LiteralPath $journalPath -Force
@@ -142,7 +142,7 @@ try {
     }
     $null = Write-TestJournal $journalPath @($malformedEntry)
     Assert-Throws {
-        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity
+        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
     } 'Recovery accepted an entry with an unknown schema field.'
     Assert-True (Test-Path -LiteralPath $journalPath) 'Malformed-entry rejection removed the recovery journal.'
     Remove-Item -LiteralPath $journalPath -Force
@@ -153,7 +153,7 @@ try {
     $journalAlias = Join-Path $parent 'journal-alias.json'
     [WeDecentInstallerNative]::CreateHardLinkForTest($journalAlias, $journalPath)
     Assert-Throws {
-        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity
+        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
     } 'Recovery accepted a hard-linked journal.'
     Assert-True (Test-Path -LiteralPath $journalPath) 'Hard-link rejection removed the recovery journal.'
     Remove-Item -LiteralPath $journalAlias -Force
@@ -174,7 +174,7 @@ try {
     }
     $null = Write-TestJournal $journalPath @($rootEntry, $junctionEntry)
     Assert-Throws {
-        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity
+        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
     } 'Recovery accepted a reparse-point target.'
     Assert-True (Test-Path -LiteralPath $journalPath) 'Reparse-point rejection removed the recovery journal.'
     Remove-Item -LiteralPath $journalPath -Force
@@ -189,7 +189,7 @@ try {
     $linkedEntry = New-TestJournalEntry $linkedFile
     $null = Write-TestJournal $journalPath @($rootEntry, $linkedEntry)
     Assert-Throws {
-        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity
+        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
     } 'Recovery accepted a hard-linked state file.'
     Assert-True (Test-Path -LiteralPath $journalPath) 'Hard-linked target rejection removed the recovery journal.'
     Remove-Item -LiteralPath $journalPath -Force
@@ -208,7 +208,7 @@ try {
     Move-Item -LiteralPath $replaceParent -Destination $movedParent
     $null = [IO.Directory]::CreateDirectory($replaceParent)
     Assert-Throws {
-        Restore-WeDecentServiceStateAclJournal -JournalPath $replaceJournal -StateRoot $replaceState -ParentIdentity $replaceParentIdentity
+        Restore-WeDecentServiceStateAclJournal -JournalPath $replaceJournal -StateRoot $replaceState -ParentIdentity $replaceParentIdentity -ServiceSid $serviceSid
     } 'Recovery accepted a replaced journal parent directory.'
     Remove-Item -LiteralPath $replaceParent -Force -Recurse
     Remove-Item -LiteralPath $movedParent -Force -Recurse
@@ -234,14 +234,14 @@ try {
     Set-Item -Path Function:\Set-WeDecentAclByHandle -Value $injectedSetter
     try {
         Assert-Throws {
-            Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity
+            Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
         } 'Recovery failure injection did not fail.'
         Assert-True (Test-Path -LiteralPath $journalPath) 'Failed recovery removed its journal.'
     } finally {
         Set-Item -Path Function:\Set-WeDecentAclByHandle -Value $originalSetter
     }
 
-    Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity
+    Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
     Assert-True (-not (Test-Path -LiteralPath $journalPath)) 'Successful rollback did not remove the recovery journal.'
     $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
         [Security.AccessControl.AccessControlSections]::Group -bor
