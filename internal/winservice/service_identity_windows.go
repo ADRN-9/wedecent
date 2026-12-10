@@ -15,10 +15,10 @@ import (
 )
 
 const (
-	scManagerConnect               = 0x0001
-	serviceQueryConfig             = 0x0001
-	serviceQueryStatus             = 0x0004
-	processQueryLimitedInformation = 0x1000
+	scManagerConnect                = 0x0001
+	serviceQueryConfig              = 0x0001
+	serviceQueryStatus              = 0x0004
+	processQueryLimitedInformation  = 0x1000
 	processSynchronize              = 0x00100000
 	tokenQuery                      = 0x0008
 	waitObject0                     = 0x00000000
@@ -369,8 +369,11 @@ func queryServiceConfigHandle(service windows.Handle) (*queryServiceConfig, erro
 		0,
 		uintptr(unsafe.Pointer(&needed)),
 	)
-	if result != 0 || needed == 0 {
+	if result != 0 || needed < uint32(unsafe.Sizeof(queryServiceConfig{})) {
 		return nil, winCallError("QueryServiceConfigW(size)", callErr)
+	}
+	if needed > 1<<20 {
+		return nil, fmt.Errorf("QueryServiceConfigW returned an excessive configuration size: %d", needed)
 	}
 	buffer := make([]byte, needed)
 	result, _, callErr = procQueryServiceConfigW.Call(
