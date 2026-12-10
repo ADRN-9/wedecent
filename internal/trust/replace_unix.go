@@ -66,37 +66,64 @@ func readStoreFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func replaceStoreFile(source, destination string) error {
-	if err := os.Rename(source, destination); err != nil {
+func validateUnixStoreEntryAt(dirfd int, name string, allowMissing bool) error {
+	fd, err := unix.Openat(
+		dirfd,
+		name,
+		unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK,
+		0,
+	)
+	if err != nil {
+		if allowMissing && errors.Is(err, unix.ENOENT) {
+			return nil
+		}
 		return err
 	}
-
-	directories := []string{filepath.Dir(destination)}
-	sourceDir := filepath.Dir(source)
-	if filepath.Clean(sourceDir) != filepath.Clean(directories[0]) {
-		directories = append(directories, sourceDir)
+	defer unix.Close(fd)
+	var info unix.Stat_t
+	if err := unix.Fstat(fd, &info); err != nil {
+		return err
 	}
-	for _, path := range directories {
-		dir, err := os.Open(path)
-		if err != nil {
-			return &storePublicationError{
-				state: storePublished,
-				err:   fmt.Errorf("trust store was published but parent directory %s could not be opened for sync: %w", path, err),
-			}
-		}
-		syncErr := dir.Sync()
-		closeErr := dir.Close()
-		if syncErr != nil {
-			return &storePublicationError{
-				state: storePublished,
-				err:   fmt.Errorf("trust store was published but parent directory %s could not be synchronized: %w", path, syncErr),
-			}
-		}
-		if closeErr != nil {
-			return &storePublicationError{
-				state: storePublished,
-				err:   fmt.Errorf("trust store was published but parent directory %s close failed: %w", path, closeErr),
-			}
+	if info.Mode&unix.S_IFMT != unix.S_IFREG ||
+		info.Uid != uint32(os.Geteuid()) ||
+		info.Mode&0o077 != 0 ||
+		info.Nlink != 1 {
+		return fmt.Errorf("trust store entry must be a private single-link regular file owned by the current user")
+	}
+	return nil
+}
+
+func replaceStoreFile(source, destination string) error {
+	sourceDir := filepath.Clean(filepath.Dir(source))
+	destinationDir := filepath.Clean(filepath.Dir(destination))
+	if sourceDir != destinationDir {
+		return fmt.Errorf("trust store replacement source and destination must share one directory")
+	}
+	dirfd, err := openSecureStateDir(destinationDir, false)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dirfd)
+
+	sourceName := filepath.Base(source)
+	destinationName := filepath.Base(destination)
+	if sourceName == "." || sourceName == string(filepath.Separator) ||
+		destinationName == "." || destinationName == string(filepath.Separator) {
+		return fmt.Errorf("trust store replacement contains an invalid basename")
+	}
+	if err := validateUnixStoreEntryAt(dirfd, sourceName, false); err != nil {
+		return fmt.Errorf("validate temporary trust store: %w", err)
+	}
+	if err := validateUnixStoreEntryAt(dirfd, destinationName, true); err != nil {
+		return fmt.Errorf("validate existing trust store: %w", err)
+	}
+	if err := unix.Renameat(dirfd, sourceName, dirfd, destinationName); err != nil {
+		return err
+	}
+	if err := unix.Fsync(dirfd); err != nil {
+		return &storePublicationError{
+			state: storePublished,
+			err:   fmt.Errorf("trust store was published but state directory synchronization failed: %w", err),
 		}
 	}
 	return nil
