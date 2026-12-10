@@ -557,15 +557,24 @@ func runServe(args []string) error {
 }
 
 func runAgent(ctx context.Context, cfg serveConfig) error {
-	return runAgentWithReady(ctx, cfg, nil)
+	return runAgentWithReady(ctx, cfg, nil, nil)
 }
 
-func runAgentWithReady(ctx context.Context, cfg serveConfig, onReady func() error) error {
+func runAgentWithReady(ctx context.Context, cfg serveConfig, onReady, onProgress func() error) error {
+	reportProgress := func() error {
+		if onProgress == nil {
+			return nil
+		}
+		return onProgress()
+	}
 	id, err := identity.Ensure(
 		cfg.StateDir,
 		cfg.Name,
 	)
 	if err != nil {
+		return err
+	}
+	if err := reportProgress(); err != nil {
 		return err
 	}
 
@@ -576,6 +585,9 @@ func runAgentWithReady(ctx context.Context, cfg serveConfig, onReady func() erro
 		),
 	)
 	if err != nil {
+		return err
+	}
+	if err := reportProgress(); err != nil {
 		return err
 	}
 
@@ -594,6 +606,9 @@ func runAgentWithReady(ctx context.Context, cfg serveConfig, onReady func() erro
 	}
 	if fileTransferRuntime != nil {
 		defer fileTransferRuntime.Store.Close()
+	}
+	if err := reportProgress(); err != nil {
+		return err
 	}
 
 	server := &session.Server{
@@ -617,6 +632,9 @@ func runAgentWithReady(ctx context.Context, cfg serveConfig, onReady func() erro
 	if err != nil {
 		return err
 	}
+	if err := reportProgress(); err != nil {
+		return err
+	}
 
 	// Bind all configured local sockets before any outbound relay workers are
 	// started. Startup therefore cannot report failure while leaving another
@@ -630,6 +648,9 @@ func runAgentWithReady(ctx context.Context, cfg serveConfig, onReady func() erro
 		return err
 	}
 	defer listeners.close()
+	if err := reportProgress(); err != nil {
+		return err
+	}
 
 	if (cfg.ListenAddr != "" || cfg.RFCOMMChannel != 0 || cfg.SerialDevice != "") &&
 		directAuthorizer == nil {
@@ -679,6 +700,9 @@ func runAgentWithReady(ctx context.Context, cfg serveConfig, onReady func() erro
 		}
 		discoveryIP = tcpAddr.IP
 		discoveryPort = port
+	}
+	if err := reportProgress(); err != nil {
+		return err
 	}
 
 	// The service reports RUNNING only after trust, routing, listeners, and
