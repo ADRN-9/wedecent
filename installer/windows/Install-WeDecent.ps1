@@ -64,39 +64,8 @@ function Get-WeDecentMetadataPath {
 function Protect-WeDecentMetadataAcl {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-    if (($item.Attributes -band [IO.FileAttributes]::Directory) -ne 0 -or
-        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Protected metadata must be a regular non-reparse file: $Path"
-    }
     $identity = Get-WeDecentFileIdentity -Path $Path
-    if ((Get-WeDecentHardLinkCount -Path $Path) -ne 1) {
-        throw "Protected metadata must not have hard-link aliases: $Path"
-    }
-    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
-    if ((Get-WeDecentFileIdentity -Path $Path) -ne $identity) {
-        throw "Protected metadata identity changed while reading its ACL: $Path"
-    }
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($rule in @($acl.Access)) {
-        [void]$acl.RemoveAccessRuleSpecific($rule)
-    }
-    foreach ($sidText in @('S-1-5-18', 'S-1-5-32-544')) {
-        $sid = [Security.Principal.SecurityIdentifier]::new($sidText)
-        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
-            $sid,
-            [Security.AccessControl.FileSystemRights]::FullControl,
-            [Security.AccessControl.AccessControlType]::Allow
-        )
-        [void]$acl.AddAccessRule($rule)
-    }
-    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-    $acl.SetGroup([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-    $sddl = $acl.GetSecurityDescriptorSddlForm(
-        [Security.AccessControl.AccessControlSections]::Owner -bor
-        [Security.AccessControl.AccessControlSections]::Group -bor
-        [Security.AccessControl.AccessControlSections]::Access
-    )
+    $sddl = 'O:BA G:BA D:P(A;;FA;;;SY)(A;;FA;;;BA)'
     Set-WeDecentAclByHandle -Path $Path -Sddl $sddl -Identity $identity -IsDirectory:$false
     Assert-WeDecentProtectedAcl -Path $Path -IsDirectory:$false -ExpectedIdentity $identity
 }
@@ -405,7 +374,6 @@ function Set-WeDecentAclByHandle {
         [Parameter(Mandatory = $true)][string]$Identity,
         [Parameter(Mandatory = $true)][bool]$IsDirectory
     )
-    $null = Get-WeDecentHardLinkCount -Path $Path
     [void][WeDecentInstallerNative]::SetSecurityDescriptorByIdentity(
         $Path, $Sddl, $Identity, $IsDirectory
     )
@@ -419,50 +387,24 @@ function Assert-WeDecentProtectedAcl {
         [string]$ServiceSid = ''
     )
 
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-    $isDirectory = ($item.Attributes -band [IO.FileAttributes]::Directory) -ne 0
-    if ($isDirectory -ne $IsDirectory -or
-        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Protected object type or reparse state is invalid: $Path"
+    $sddl = [WeDecentInstallerNative]::GetSecurityDescriptorByIdentity(
+        $Path, $ExpectedIdentity, $IsDirectory
+    )
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    if ($null -eq $descriptor.Owner -or
+        $null -eq $descriptor.Group -or
+        $null -eq $descriptor.DiscretionaryAcl -or
+        ($descriptor.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) {
+        throw "Protected object has an invalid owner, group, DACL or protection flag: $Path"
     }
-    if (-not $IsDirectory -and (Get-WeDecentHardLinkCount -Path $Path) -ne 1) {
-        throw "Protected file has a hard-link alias: $Path"
-    }
-    if ((Get-WeDecentFileIdentity -Path $Path) -ne $ExpectedIdentity) {
-        throw "Protected object identity changed: $Path"
-    }
-
-    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
-    if ((Get-WeDecentFileIdentity -Path $Path) -ne $ExpectedIdentity) {
-        throw "Protected object identity changed while reading its ACL: $Path"
-    }
-    if (-not $acl.AreAccessRulesProtected) {
-        throw "Protected object DACL is not protected: $Path"
-    }
-    try {
-        $ownerSid = ([Security.Principal.NTAccount]::new($acl.Owner)).Translate(
-            [Security.Principal.SecurityIdentifier]
-        ).Value
-    } catch {
-        throw "Protected object owner cannot be resolved: $Path"
-    }
-    if ($ownerSid -ne 'S-1-5-32-544') {
-        throw "Protected object owner is not BUILTIN\Administrators: $Path"
-    }
-    try {
-        $groupSid = ([Security.Principal.NTAccount]::new($acl.Group)).Translate(
-            [Security.Principal.SecurityIdentifier]
-        ).Value
-    } catch {
-        throw "Protected object group cannot be resolved: $Path"
-    }
-    if ($groupSid -ne 'S-1-5-32-544') {
-        throw "Protected object group is not BUILTIN\Administrators: $Path"
+    if ($descriptor.Owner.Value -ne 'S-1-5-32-544' -or
+        $descriptor.Group.Value -ne 'S-1-5-32-544') {
+        throw "Protected object owner and group must be BUILTIN\Administrators: $Path"
     }
 
     $expectedRights = @{
-        'S-1-5-18' = [Security.AccessControl.FileSystemRights]::FullControl
-        'S-1-5-32-544' = [Security.AccessControl.FileSystemRights]::FullControl
+        'S-1-5-18' = [uint32][Security.AccessControl.FileSystemRights]::FullControl
+        'S-1-5-32-544' = [uint32][Security.AccessControl.FileSystemRights]::FullControl
     }
     if (-not [string]::IsNullOrWhiteSpace($ServiceSid)) {
         $service = [Security.Principal.SecurityIdentifier]::new($ServiceSid)
@@ -470,41 +412,34 @@ function Assert-WeDecentProtectedAcl {
             $ServiceSid -in @('S-1-5-18', 'S-1-5-32-544')) {
             throw 'Protected parent service SID is invalid or collides with a platform principal.'
         }
-        $expectedRights[$ServiceSid] =
+        $expectedRights[$ServiceSid] = [uint32](
             [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
             [Security.AccessControl.FileSystemRights]::ReadPermissions
+        )
     }
 
-    $rules = @($acl.Access)
-    if ($rules.Count -ne $expectedRights.Count) {
+    if ($descriptor.DiscretionaryAcl.Count -ne $expectedRights.Count) {
         throw "Protected object DACL has an unexpected ACE count: $Path"
     }
     $seen = @{}
-    foreach ($rule in $rules) {
-        if ($rule.IsInherited -or
-            $rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
-            $rule.InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]::None -or
-            $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None) {
+    for ($index = 0; $index -lt $descriptor.DiscretionaryAcl.Count; $index++) {
+        $ace = $descriptor.DiscretionaryAcl.GetAce($index)
+        if ($ace -isnot [Security.AccessControl.CommonAce] -or
+            $ace.IsCallback -or
+            $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or
+            $ace.AceFlags -ne [Security.AccessControl.AceFlags]::None) {
             throw "Protected object DACL contains a non-canonical ACE: $Path"
         }
-        try {
-            $sid = $rule.IdentityReference.Translate(
-                [Security.Principal.SecurityIdentifier]
-            ).Value
-        } catch {
-            throw "Protected object DACL contains an unresolved principal: $Path"
-        }
-        if (-not $expectedRights.ContainsKey($sid) -or $seen.ContainsKey($sid) -or
-            $rule.FileSystemRights -ne $expectedRights[$sid]) {
+        $sid = $ace.SecurityIdentifier.Value
+        if (-not $expectedRights.ContainsKey($sid) -or
+            $seen.ContainsKey($sid) -or
+            [uint32]$ace.AccessMask -ne $expectedRights[$sid]) {
             throw "Protected object DACL contains an unauthorized or incorrectly scoped ACE: $Path"
         }
         $seen[$sid] = $true
     }
     if ($seen.Count -ne $expectedRights.Count) {
         throw "Protected object DACL is missing a required principal: $Path"
-    }
-    if ((Get-WeDecentFileIdentity -Path $Path) -ne $ExpectedIdentity) {
-        throw "Protected object identity changed during ACL verification: $Path"
     }
 }
 
@@ -519,47 +454,12 @@ function Protect-WeDecentMigrationParent {
         $ServiceSid -in @('S-1-5-18', 'S-1-5-32-544')) {
         throw 'Migration journal parent service SID is invalid or collides with a platform principal.'
     }
-    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
-    if (($item.Attributes -band [IO.FileAttributes]::Directory) -eq 0 -or
-        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-        throw "Migration journal parent must be a plain directory: $Path"
-    }
     $identity = Get-WeDecentFileIdentity -Path $Path
-    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
-    if ((Get-WeDecentFileIdentity -Path $Path) -ne $identity) {
-        throw "Migration parent identity changed while reading its ACL: $Path"
-    }
-    $acl.SetAccessRuleProtection($true, $false)
-    foreach ($rule in @($acl.Access)) {
-        [void]$acl.RemoveAccessRuleSpecific($rule)
-    }
-    foreach ($sidText in @('S-1-5-18', 'S-1-5-32-544')) {
-        $sid = [Security.Principal.SecurityIdentifier]::new($sidText)
-        $rule = [Security.AccessControl.FileSystemAccessRule]::new(
-            $sid,
-            [Security.AccessControl.FileSystemRights]::FullControl,
-            [Security.AccessControl.InheritanceFlags]::None,
-            [Security.AccessControl.PropagationFlags]::None,
-            [Security.AccessControl.AccessControlType]::Allow
-        )
-        [void]$acl.AddAccessRule($rule)
-    }
-    $serviceRead = [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
+    $serviceRead = [uint32](
+        [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
         [Security.AccessControl.FileSystemRights]::ReadPermissions
-    $serviceRule = [Security.AccessControl.FileSystemAccessRule]::new(
-        $service,
-        $serviceRead,
-        [Security.AccessControl.InheritanceFlags]::None,
-        [Security.AccessControl.PropagationFlags]::None,
-        [Security.AccessControl.AccessControlType]::Allow
     )
-    [void]$acl.AddAccessRule($serviceRule)
-    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-    $acl.SetGroup([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-    $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
-        [Security.AccessControl.AccessControlSections]::Group -bor
-        [Security.AccessControl.AccessControlSections]::Access
-    $sddl = $acl.GetSecurityDescriptorSddlForm($sections)
+    $sddl = 'O:BA G:BA D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x{0:X8};;;{1})' -f $serviceRead, $ServiceSid
     Set-WeDecentAclByHandle -Path $Path -Sddl $sddl -Identity $identity -IsDirectory:$true
     Assert-WeDecentProtectedAcl -Path $Path -IsDirectory:$true -ExpectedIdentity $identity -ServiceSid $ServiceSid
     return $identity
