@@ -180,6 +180,53 @@ function Get-WeDecentFileIdentity {
     return [WeDecentInstallerNative]::GetFileIdentity($Path)
 }
 
+function Get-WeDecentServiceStatePath {
+    param([Parameter(Mandatory = $true)][string]$ServiceCommandLine)
+
+    if (-not ('WeDecentCommandLine' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class WeDecentCommandLine {
+    [DllImport("shell32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr CommandLineToArgvW(string commandLine, out int argc);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    public static string[] Parse(string commandLine) {
+        int count;
+        IntPtr argv = CommandLineToArgvW(commandLine, out count);
+        if (argv == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            string[] result = new string[count];
+            for (int i = 0; i < count; i++) {
+                IntPtr item = Marshal.ReadIntPtr(argv, i * IntPtr.Size);
+                result[i] = Marshal.PtrToStringUni(item);
+            }
+            return result;
+        } finally {
+            LocalFree(argv);
+        }
+    }
+}
+'@ -ErrorAction Stop
+    }
+
+    $arguments = @([WeDecentCommandLine]::Parse($ServiceCommandLine))
+    $stateArguments = @($arguments | Where-Object { $_.StartsWith('--state=', [StringComparison]::Ordinal) })
+    if ($stateArguments.Count -ne 1) {
+        throw 'Existing service command line must contain exactly one --state argument.'
+    }
+    $path = $stateArguments[0].Substring('--state='.Length)
+    if ([string]::IsNullOrWhiteSpace($path)) {
+        throw 'Existing service command line contains an empty --state argument.'
+    }
+    return [IO.Path]::GetFullPath($path)
+}
+
 function Restore-WeDecentServiceStateAclJournal {
     param([Parameter(Mandatory = $true)][string]$JournalPath)
 
