@@ -444,7 +444,7 @@ func runServiceRun(args []string) error {
 	}
 	return winservice.RunWithPreflightReady(serviceName, func() error {
 		return winservice.VerifyCurrentServiceSID(serviceName, serviceSID)
-	}, func(ctx context.Context, ready func() error) error {
+	}, func(ctx context.Context, ready func() error, progress func() error) error {
 		logFile, err := openServiceLog(cfg.StateDir)
 		if err != nil {
 			return err
@@ -453,7 +453,7 @@ func runServiceRun(args []string) error {
 		logger := slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelInfo}))
 		slog.SetDefault(logger)
 		logger.Info("service starting", "service", serviceName, "state", cfg.StateDir)
-		err = runAgentWithReady(ctx, cfg, ready)
+		err = runAgentWithReady(ctx, cfg, ready, progress)
 		if err != nil {
 			logger.Error("service stopped with error", "error", err)
 		} else {
