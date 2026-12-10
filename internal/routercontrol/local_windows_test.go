@@ -170,8 +170,11 @@ func TestWindowsRouterAdminPipeSecurityBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(sddl, windowsRouterAdminClientSDDL) {
-		t.Fatalf("router admin SDDL missing exact client ACE: %q", sddl)
+	expectedClientACE := fmt.Sprintf("(A;;0x%08X;;;AU)", windowsRouterAdminClientAccess)
+	if windowsRouterAdminClientSDDL != expectedClientACE ||
+		!strings.Contains(sddl, expectedClientACE) ||
+		strings.Count(sddl, ";;;AU)") != 1 {
+		t.Fatalf("router admin SDDL client ACE does not exactly match the independently derived access mask %q: %q", expectedClientACE, sddl)
 	}
 	for _, principal := range []string{";;;SY)", ";;;BA)", ";;;AU)"} {
 		if !strings.Contains(sddl, principal) {
@@ -203,12 +206,20 @@ func TestWindowsRouterAdminPipeSecurityBoundary(t *testing.T) {
 			t.Fatalf("authenticated client was denied required pipe access %#08x", access)
 		}
 	}
-	granted, err := routerAdminAccessCheck(restricted, descriptor, windows.FILE_APPEND_DATA)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if granted {
-		t.Fatal("restricted terminal identity can create another router admin pipe instance")
+	for _, forbidden := range []uint32{
+		windows.FILE_APPEND_DATA, // FILE_CREATE_PIPE_INSTANCE alias
+		windows.WRITE_DAC,
+		windows.WRITE_OWNER,
+		windows.READ_CONTROL,
+		windows.DELETE,
+	} {
+		granted, err := routerAdminAccessCheck(restricted, descriptor, forbidden)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if granted {
+			t.Fatalf("restricted terminal identity received forbidden router admin pipe right %#08x", forbidden)
+		}
 	}
 
 	server := routerAdminTestImpersonationToken(t, false)
