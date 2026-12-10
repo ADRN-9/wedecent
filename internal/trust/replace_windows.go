@@ -3,7 +3,10 @@
 package trust
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -28,6 +31,62 @@ var (
 		return result, callErr
 	}
 )
+
+func readStoreFile(path string) ([]byte, error) {
+	dirHandle, err := openSecureStateDir(filepath.Dir(path), false, nil)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_PATH_NOT_FOUND) || errors.Is(err, windows.ERROR_FILE_NOT_FOUND) {
+			return nil, os.ErrNotExist
+		}
+		return nil, err
+	}
+	defer windows.CloseHandle(dirHandle)
+
+	handle, err := openWindowsRelativeFile(
+		dirHandle,
+		filepath.Base(path),
+		windows.FILE_READ_DATA|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
+	)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+			return nil, os.ErrNotExist
+		}
+		return nil, err
+	}
+	info := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, err
+	}
+	size := uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow)
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		info.NumberOfLinks != 1 || size == 0 || size > maxStoreSize {
+		_ = windows.CloseHandle(handle)
+		return nil, fmt.Errorf("trust store must be a bounded, single-link regular file")
+	}
+	if err := verifyWindowsACL(handle, nil); err != nil {
+		_ = windows.CloseHandle(handle)
+		return nil, fmt.Errorf("trust store owner or exact DACL is invalid: %w", err)
+	}
+	file := os.NewFile(uintptr(handle), path)
+	if file == nil {
+		_ = windows.CloseHandle(handle)
+		return nil, fmt.Errorf("wrap trust store handle")
+	}
+	data, readErr := io.ReadAll(io.LimitReader(file, maxStoreSize+1))
+	closeErr := file.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if len(data) == 0 || len(data) > maxStoreSize {
+		return nil, fmt.Errorf("trust store has an invalid size")
+	}
+	return data, nil
+}
 
 func replaceStoreFile(source, destination string) error {
 	sourceDir := filepath.Clean(filepath.Dir(source))
