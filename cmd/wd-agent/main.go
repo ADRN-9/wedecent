@@ -557,11 +557,24 @@ func runServe(args []string) error {
 }
 
 func runAgent(ctx context.Context, cfg serveConfig) error {
+	return runAgentWithReady(ctx, cfg, nil, nil)
+}
+
+func runAgentWithReady(ctx context.Context, cfg serveConfig, onReady, onProgress func() error) error {
+	reportProgress := func() error {
+		if onProgress == nil {
+			return nil
+		}
+		return onProgress()
+	}
 	id, err := identity.Ensure(
 		cfg.StateDir,
 		cfg.Name,
 	)
 	if err != nil {
+		return err
+	}
+	if err := reportProgress(); err != nil {
 		return err
 	}
 
@@ -572,6 +585,9 @@ func runAgent(ctx context.Context, cfg serveConfig) error {
 		),
 	)
 	if err != nil {
+		return err
+	}
+	if err := reportProgress(); err != nil {
 		return err
 	}
 
@@ -590,6 +606,9 @@ func runAgent(ctx context.Context, cfg serveConfig) error {
 	}
 	if fileTransferRuntime != nil {
 		defer fileTransferRuntime.Store.Close()
+	}
+	if err := reportProgress(); err != nil {
+		return err
 	}
 
 	server := &session.Server{
@@ -613,6 +632,9 @@ func runAgent(ctx context.Context, cfg serveConfig) error {
 	if err != nil {
 		return err
 	}
+	if err := reportProgress(); err != nil {
+		return err
+	}
 
 	// Bind all configured local sockets before any outbound relay workers are
 	// started. Startup therefore cannot report failure while leaving another
@@ -626,6 +648,9 @@ func runAgent(ctx context.Context, cfg serveConfig) error {
 		return err
 	}
 	defer listeners.close()
+	if err := reportProgress(); err != nil {
+		return err
+	}
 
 	if (cfg.ListenAddr != "" || cfg.RFCOMMChannel != 0 || cfg.SerialDevice != "") &&
 		directAuthorizer == nil {
@@ -653,6 +678,8 @@ func runAgent(ctx context.Context, cfg serveConfig) error {
 		fmt.Printf("Serial:        %s\n", cfg.SerialDevice)
 	}
 
+	var discoveryIP net.IP
+	var discoveryPort int
 	if cfg.Discover {
 		if listeners.direct == nil {
 			return errors.New(
@@ -660,9 +687,7 @@ func runAgent(ctx context.Context, cfg serveConfig) error {
 			)
 		}
 
-		port, err := listenerPort(
-			listeners.direct.Addr(),
-		)
+		port, err := listenerPort(listeners.direct.Addr())
 		if err != nil {
 			return err
 		}
@@ -673,13 +698,28 @@ func runAgent(ctx context.Context, cfg serveConfig) error {
 				"LAN discovery requires a TCP listener address",
 			)
 		}
+		discoveryIP = tcpAddr.IP
+		discoveryPort = port
+	}
+	if err := reportProgress(); err != nil {
+		return err
+	}
 
+	// The service reports RUNNING only after trust, routing, listeners, and
+	// synchronous startup validation have all completed.
+	if onReady != nil {
+		if err := onReady(); err != nil {
+			return err
+		}
+	}
+
+	if cfg.Discover {
 		go func() {
 			if err := discovery.Advertise(
 				ctx,
 				id,
-				tcpAddr.IP,
-				port,
+				discoveryIP,
+				discoveryPort,
 			); err != nil &&
 				ctx.Err() == nil {
 				slog.Error(

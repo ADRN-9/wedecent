@@ -15,11 +15,12 @@ import (
 	"wedecent.com/wedecent/internal/identity"
 	"wedecent.com/wedecent/internal/mesh"
 	"wedecent.com/wedecent/internal/meshnet"
+	"wedecent.com/wedecent/internal/testutil"
 	"wedecent.com/wedecent/internal/trust"
 )
 
 func TestPrepareRoutedDialerIssuesExactAuthorization(t *testing.T) {
-	stateDir := filepath.Join(t.TempDir(), "client")
+	stateDir := filepath.Join(testutil.PrivateStateDir(t), "client")
 	id, err := identity.Ensure(stateDir, "source")
 	if err != nil {
 		t.Fatal(err)

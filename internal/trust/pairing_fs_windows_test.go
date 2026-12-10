@@ -19,7 +19,7 @@ func TestPairingStateDirectoryHasRestrictedACL(t *testing.T) {
 	if _, err := RotatePairingSecret(dir); err != nil {
 		t.Fatal(err)
 	}
-	h, err := openSecureStateDir(dir, false)
+	h, err := openSecureStateDir(dir, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,31 +146,118 @@ func TestPairingRejectsWindowsSecretAndLockHardLinks(t *testing.T) {
 	})
 }
 
-func TestWindowsStateDACLDoesNotAuthorizeTokenDefaultOwnerGroup(t *testing.T) {
-	userSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
+func TestWindowsStateDACLRequiresExactRuntimeContract(t *testing.T) {
+	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defaultOwnerGroup, err := windows.StringToSid("S-1-5-32-545")
-	if err != nil {
-		t.Fatal(err)
+	valid := "D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
+	if err := validateWindowsStateDACL(valid, serviceSID, true, true, []string{""}); err != nil {
+		t.Fatalf("exact protected ACL rejected: %v", err)
 	}
-	if !windowsStateACLPrincipalAllowed(userSID.String(), userSID) {
-		t.Fatal("token user was not authorized by the DACL policy")
+	invalid := []struct {
+		name string
+		sddl string
+	}{
+		{"unprotected", "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"missing system", "D:P(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"unexpected everyone", "D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")(A;;FA;;;WD)"},
+		{"duplicate system", "D:P(A;;FA;;;SY)(A;;FA;;;S-1-5-18)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"deny ACE", "D:P(D;;FA;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"broad mask", "D:P(A;;GA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"read-only mask", "D:P(A;;FR;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"inherited runtime ACE", "D:P(A;ID;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"object ACE", "D:P(A;;FA;00112233-4455-6677-8899-AABBCCDDEEFF;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
+		{"installer SID", "D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1000-1000-1000-1000)"},
 	}
-	if !windowsStateACLPrincipalAllowed("SY", userSID) ||
-		!windowsStateACLPrincipalAllowed("S-1-5-18", userSID) ||
-		!windowsStateACLPrincipalAllowed("BA", userSID) ||
-		!windowsStateACLPrincipalAllowed("S-1-5-32-544", userSID) {
-		t.Fatal("fixed SYSTEM/Administrators principals were not authorized")
-	}
-	if windowsStateACLPrincipalAllowed(defaultOwnerGroup.String(), userSID) {
-		t.Fatal("token default-owner group was implicitly authorized by the DACL policy")
+	for _, tt := range invalid {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := validateWindowsStateDACL(tt.sddl, serviceSID, true, true, []string{""}); err == nil {
+				t.Fatal("invalid ACL was accepted")
+			}
+		})
 	}
 }
 
-func TestWindowsStateOwnerAcceptsOnlyProcessUserAndFixedPlatformOwners(t *testing.T) {
-	userSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
+func TestWindowsStateDACLAcceptsAutoInheritedControlFlags(t *testing.T) {
+	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	protected := "D:PAI(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
+	if err := validateWindowsStateDACL(protected, serviceSID, true, true, []string{""}); err != nil {
+		t.Fatalf("protected auto-inherited ACL rejected: %v", err)
+	}
+	migration := "D:AI(A;ID;RC;;;OW)(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;" + serviceSID.String() + ")"
+	if err := validateWindowsStateDACL(migration, serviceSID, false, false, []string{"", "ID"}); err != nil {
+		t.Fatalf("auto-inherited migration ACL rejected: %v", err)
+	}
+	if err := validateWindowsStateDACL("D:PAR(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")", serviceSID, true, true, []string{""}); err == nil {
+		t.Fatal("unexpected protected DACL control flags were accepted")
+	}
+}
+
+func TestWindowsStateDACLAllowsOnlyInheritedMigrationShape(t *testing.T) {
+	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	migration := "D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;" + serviceSID.String() + ")"
+	if err := validateWindowsStateDACL(migration, serviceSID, false, false, []string{"", "ID"}); err != nil {
+		t.Fatalf("restricted inherited migration ACL rejected: %v", err)
+	}
+	if err := validateWindowsStateDACL(migration+"(A;ID;FA;;;WD)", serviceSID, false, false, []string{"", "ID"}); err == nil {
+		t.Fatal("migration ACL with unexpected principal was accepted")
+	}
+}
+
+func TestWindowsServiceProcessIdentityRejectsBuiltInAccounts(t *testing.T) {
+	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
+		sid, err := windows.StringToSid(sidText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if windowsServiceProcessIdentityAllowed(sid) {
+			t.Fatalf("built-in process identity %s was accepted", sidText)
+		}
+	}
+	standard, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !windowsServiceProcessIdentityAllowed(standard) {
+		t.Fatal("standard service account SID was rejected")
+	}
+	if windowsServiceProcessIdentityAllowed(nil) {
+		t.Fatal("missing process identity was accepted")
+	}
+}
+
+func TestPairingServiceSIDAuthorizationFailsClosed(t *testing.T) {
+	if _, err := RotatePairingSecretForService(t.TempDir(), ""); err == nil {
+		t.Fatal("missing service SID was accepted")
+	}
+	if err := rotatePairingSecretFileForService(t.TempDir(), "test-secret", "not-a-sid"); err == nil {
+		t.Fatal("malformed service SID was accepted")
+	}
+}
+
+func TestPairingServiceSIDRejectsInstallerIdentity(t *testing.T) {
+	installerSID, err := currentWindowsUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rotatePairingSecretFileForService(t.TempDir(), "test-secret", installerSID.String()); err == nil {
+		t.Fatal("installer identity was accepted as the dedicated service SID")
+	}
+}
+
+func TestWindowsStateOwnerAllowsPlatformOrConfiguredService(t *testing.T) {
+	installerSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serviceSID, err := windows.StringToSid("S-1-5-21-1000-1000-1000-1100")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,15 +277,18 @@ func TestWindowsStateOwnerAcceptsOnlyProcessUserAndFixedPlatformOwners(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, owner := range []*windows.SID{userSID, administrators, system} {
-		if !windowsStateOwnerAllowed(owner, userSID) {
+	for _, owner := range []*windows.SID{administrators, system, serviceSID} {
+		if !windowsStateOwnerAllowed(owner, serviceSID) {
 			t.Fatalf("approved owner SID %v was rejected", owner)
 		}
 	}
-	for _, owner := range []*windows.SID{defaultOwnerGroup, unrelatedSID, nil} {
-		if windowsStateOwnerAllowed(owner, userSID) {
+	for _, owner := range []*windows.SID{installerSID, defaultOwnerGroup, unrelatedSID, nil} {
+		if windowsStateOwnerAllowed(owner, serviceSID) {
 			t.Fatalf("unapproved owner SID %v was accepted", owner)
 		}
+	}
+	if windowsStateOwnerAllowed(serviceSID, installerSID) {
+		t.Fatal("service SID was accepted when a different service identity was configured")
 	}
 }
 
@@ -280,7 +370,11 @@ func tokenWithoutBuiltinAdministrators(token windows.Token) (windows.Token, erro
 }
 
 func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing.T) {
-	processToken := windows.GetCurrentProcessToken()
+	var processToken windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE, &processToken); err != nil {
+		t.Fatal(err)
+	}
+	defer processToken.Close()
 	var token windows.Token
 	if err := windows.DuplicateTokenEx(
 		processToken,
@@ -303,7 +397,7 @@ func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing
 
 	// BUILTIN\Users is a normal enabled group in an interactive token.
 	// If it becomes the object owner, Windows implicitly grants WRITE_DAC.
-	unconstrainedOwner, err := windows.SecurityDescriptorFromString("O:BU D:P(A;;FA;;;SY)")
+	unconstrainedOwner, err := windows.SecurityDescriptorFromString("O:BUG:SYD:P(A;;FA;;;SY)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +411,7 @@ func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing
 
 	// The same token must not gain WRITE_DAC when the installer fixes the
 	// object owner to BUILTIN Administrators and does not grant Users access.
-	fixedOwner, err := windows.SecurityDescriptorFromString("O:BA D:P(A;;FA;;;SY)")
+	fixedOwner, err := windows.SecurityDescriptorFromString("O:BAG:SYD:P(A;;FA;;;SY)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,5 +421,20 @@ func TestWindowsEffectiveAccessDoesNotGrantDefaultOwnerGroupWriteDACL(t *testing
 	}
 	if granted {
 		t.Fatal("default-owner group retained effective WRITE_DAC with fixed administrator ownership")
+	}
+}
+
+func TestWindowsServicePairingRejectsEveryBuiltInIdentity(t *testing.T) {
+	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
+		sid, err := windows.StringToSid(sidText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if windowsServiceProcessIdentityAllowed(sid) {
+			t.Fatalf("prohibited service SID %s was accepted", sidText)
+		}
+		if err := validateWindowsStateDACL("D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;"+sidText+")", sid, true, true, []string{""}); err == nil {
+			t.Fatalf("ACL validation accepted prohibited service SID %s", sidText)
+		}
 	}
 }

@@ -36,6 +36,8 @@ func runServiceCommand(args []string) error {
 	switch args[0] {
 	case "install":
 		return runServiceInstall(args[1:])
+	case "validate-account":
+		return runServiceValidateAccount(args[1:])
 	case "run":
 		return runServiceRun(args[1:])
 	case "start":
@@ -50,6 +52,23 @@ func runServiceCommand(args []string) error {
 		serviceUsage()
 		return fmt.Errorf("unknown service subcommand %q", args[0])
 	}
+}
+
+func runServiceValidateAccount(args []string) error {
+	fs := flag.NewFlagSet("service validate-account", flag.ContinueOnError)
+	account := fs.String("account", "", "dedicated standard local service account")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("unexpected arguments to service validate-account")
+	}
+	sid, err := winservice.ResolveAccountSID(*account)
+	if err != nil {
+		return err
+	}
+	fmt.Println(sid)
+	return nil
 }
 
 func runServiceInstall(args []string) error {
@@ -218,6 +237,11 @@ func runServiceInstall(args []string) error {
 		)
 	}
 
+	serviceSID, err := winservice.ResolveAccountSID(*account)
+	if err != nil {
+		return fmt.Errorf("resolve configured service account SID: %w", err)
+	}
+
 	if err := os.MkdirAll(
 		*stateDir,
 		0o700,
@@ -228,12 +252,28 @@ func runServiceInstall(args []string) error {
 		)
 	}
 
+	// Establish the final protected directory owner and ACL before opening,
+	// creating or migrating any identity, trust or pairing state.
+	if err := winservice.RestrictDirectoryForSID(
+		*stateDir,
+		serviceSID,
+	); err != nil {
+		return fmt.Errorf("secure service state directory before initialization: %w", err)
+	}
+
 	id, err := identity.Ensure(
 		*stateDir,
 		*deviceName,
 	)
 	if err != nil {
 		return err
+	}
+
+	// Identity creation runs as the elevated installer. Normalize ownership
+	// again before opening trust state so newly-created identity files cannot
+	// retain the installer's implicit owner WRITE_DAC authority.
+	if err := winservice.RestrictDirectoryForSID(*stateDir, serviceSID); err != nil {
+		return fmt.Errorf("normalize service-state ownership after identity initialization: %w", err)
 	}
 
 	if _, err := trust.Open(
@@ -245,17 +285,14 @@ func runServiceInstall(args []string) error {
 		return err
 	}
 
-	pairSecret, err := trust.RotatePairingSecret(
+	// Create the persistent pairing secret and lock only after the final
+	// service-state ACL is installed, so their protected DACLs never include
+	// the elevated installer's individual token SID.
+	pairSecret, err := trust.RotatePairingSecretForService(
 		*stateDir,
+		serviceSID,
 	)
 	if err != nil {
-		return err
-	}
-
-	if err := winservice.RestrictDirectory(
-		*stateDir,
-		*account,
-	); err != nil {
 		return err
 	}
 
@@ -298,6 +335,7 @@ func runServiceInstall(args []string) error {
 		"service",
 		"run",
 		"--service-name=" + *serviceName,
+		"--service-account-sid=" + serviceSID,
 		"--state=" + *stateDir,
 		"--name=" + *deviceName,
 		"--listen=" + *listenAddr,
@@ -392,6 +430,10 @@ func runServiceInstall(args []string) error {
 }
 
 func runServiceRun(args []string) error {
+	serviceSID, args, err := extractServiceSID(args)
+	if err != nil {
+		return err
+	}
 	serviceName, serveArgs, err := extractServiceName(args)
 	if err != nil {
 		return err
@@ -400,16 +442,22 @@ func runServiceRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	logFile, err := openServiceLog(cfg.StateDir)
-	if err != nil {
-		return err
-	}
-	defer logFile.Close()
-	logger := slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	slog.SetDefault(logger)
-	return winservice.Run(serviceName, func(ctx context.Context) error {
+	return winservice.RunWithPreflightReady(serviceName, func() error {
+		return winservice.VerifyCurrentServiceSID(serviceName, serviceSID)
+	}, func(ctx context.Context, ready func() error, progress func() error) error {
+		logFile, err := openServiceLog(cfg.StateDir)
+		if err != nil {
+			return err
+		}
+		defer logFile.Close()
+		logger := slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		slog.SetDefault(logger)
 		logger.Info("service starting", "service", serviceName, "state", cfg.StateDir)
-		err := runAgent(ctx, cfg)
+		if err := progress(); err != nil {
+			logger.Error("service startup progress reporting failed", "error", err)
+			return err
+		}
+		err = runAgentWithReady(ctx, cfg, ready, progress)
 		if err != nil {
 			logger.Error("service stopped with error", "error", err)
 		} else {
@@ -463,6 +511,40 @@ func serviceNameOnlyFlags(name string, args []string) (string, error) {
 		return "", err
 	}
 	return *serviceName, nil
+}
+
+func extractServiceSID(args []string) (string, []string, error) {
+	serviceSID := ""
+	seen := false
+	rest := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--service-account-sid" {
+			if i+1 >= len(args) {
+				return "", nil, errors.New("--service-account-sid requires a value")
+			}
+			if seen {
+				return "", nil, errors.New("--service-account-sid was specified more than once")
+			}
+			seen = true
+			serviceSID = args[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "--service-account-sid=") {
+			if seen {
+				return "", nil, errors.New("--service-account-sid was specified more than once")
+			}
+			seen = true
+			serviceSID = strings.TrimPrefix(arg, "--service-account-sid=")
+			continue
+		}
+		rest = append(rest, arg)
+	}
+	if strings.TrimSpace(serviceSID) == "" {
+		return "", nil, errors.New("--service-account-sid is required")
+	}
+	return serviceSID, rest, nil
 }
 
 func extractServiceName(args []string) (string, []string, error) {
@@ -548,6 +630,7 @@ func serviceUsage() {
 
 Commands:
   install      Install the native Windows service under a dedicated account
+  validate-account  Validate a dedicated standard local service account
   start        Start the Windows service
   stop         Stop the Windows service
   status       Show Windows service status

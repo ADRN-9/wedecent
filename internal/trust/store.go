@@ -23,6 +23,29 @@ type Peer struct {
 
 const maxStoreSize = 1 << 20
 
+type storePublicationState uint8
+
+const (
+	storeNotPublished storePublicationState = iota
+	storePublished
+	storePublicationUnknown
+)
+
+type storePublicationError struct {
+	state storePublicationState
+	err   error
+}
+
+func (e *storePublicationError) Error() string {
+	return e.err.Error()
+}
+
+func (e *storePublicationError) Unwrap() error {
+	return e.err
+}
+
+var storeReplaceFileCall = replaceStoreFile
+
 type Store struct {
 	mu    sync.Mutex
 	path  string
@@ -79,6 +102,22 @@ func (s *Store) Put(p Peer) error {
 	previous, existed := s.Peers[p.ID]
 	s.Peers[p.ID] = p
 	if err := s.saveLocked(); err != nil {
+		var publicationErr *storePublicationError
+		if errors.As(err, &publicationErr) {
+			switch publicationErr.state {
+			case storePublished:
+				// The replacement is visible. Keep memory aligned with the new file,
+				// while still reporting that its durability/verification failed.
+				return err
+			case storePublicationUnknown:
+				// A native replacement can fail after changing one of its names. Re-read the
+				// actual file rather than assuming the old destination survived.
+				if reconcileErr := s.reloadLocked(); reconcileErr != nil {
+					return errors.Join(err, fmt.Errorf("reconcile trust store after ambiguous publication: %w", reconcileErr))
+				}
+				return err
+			}
+		}
 		if existed {
 			s.Peers[p.ID] = previous
 		} else {
@@ -125,6 +164,19 @@ func (s *Store) DeletePeer(id string) (Peer, bool, error) {
 	}
 	delete(s.Peers, id)
 	if err := s.saveLocked(); err != nil {
+		var publicationErr *storePublicationError
+		if errors.As(err, &publicationErr) {
+			switch publicationErr.state {
+			case storePublished:
+				return peer, true, err
+			case storePublicationUnknown:
+				if reconcileErr := s.reloadLocked(); reconcileErr != nil {
+					return Peer{}, false, errors.Join(err, fmt.Errorf("reconcile trust store after ambiguous publication: %w", reconcileErr))
+				}
+				_, remains := s.Peers[id]
+				return peer, !remains, err
+			}
+		}
 		s.Peers[id] = peer
 		return Peer{}, false, err
 	}
@@ -132,31 +184,20 @@ func (s *Store) DeletePeer(id string) (Peer, bool, error) {
 }
 
 func (s *Store) reloadLocked() error {
-	info, err := os.Lstat(s.path)
+	data, err := readStoreFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		s.Peers = map[string]Peer{}
 		return nil
 	}
 	if err != nil {
+		s.Peers = map[string]Peer{}
 		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("trust store must not be a symbolic link")
-	}
-	if info.Size() <= 0 || info.Size() > maxStoreSize {
-		return errors.New("trust store has an invalid size")
-	}
-	data, err := os.ReadFile(s.path)
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(s.path, 0o600); err != nil {
-		return fmt.Errorf("secure trust store permissions: %w", err)
 	}
 	var snapshot struct {
 		Peers map[string]Peer `json:"peers"`
 	}
 	if err := json.Unmarshal(data, &snapshot); err != nil {
+		s.Peers = map[string]Peer{}
 		return fmt.Errorf("parse trust store: %w", err)
 	}
 	if snapshot.Peers == nil {
@@ -168,9 +209,6 @@ func (s *Store) reloadLocked() error {
 
 func (s *Store) saveLocked() error {
 	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
@@ -203,11 +241,11 @@ func (s *Store) saveLocked() error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := replaceStoreFile(tmpPath, s.path); err != nil {
+	if err := storeReplaceFileCall(tmpPath, s.path); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	return os.Chmod(s.path, 0o600)
+	return nil
 }
 
 func HashSecret(secret string) string {
