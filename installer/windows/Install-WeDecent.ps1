@@ -611,10 +611,82 @@ function Assert-WeDecentJournalFile {
     return $identity
 }
 
+function Assert-WeDecentRollbackSddl {
+    param(
+        [Parameter(Mandatory = $true)][string]$Sddl,
+        [Parameter(Mandatory = $true)][string]$ServiceSid,
+        [Parameter(Mandatory = $true)][string]$Path
+    )
+
+    try {
+        $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($Sddl)
+        if ($null -eq $descriptor.Owner -or
+            $null -eq $descriptor.Group -or
+            $null -eq $descriptor.DiscretionaryAcl) {
+            throw 'SDDL must contain owner, group and a non-null DACL.'
+        }
+        $ownerSid = $descriptor.Owner.Value
+        $groupSid = $descriptor.Group.Value
+        $trustedOwners = @('S-1-5-18', 'S-1-5-32-544', $ServiceSid)
+        $trustedGroups = @('S-1-5-18', 'S-1-5-32-544', $ServiceSid, 'S-1-5-11', 'S-1-5-32-545')
+        if ($ownerSid -notin $trustedOwners -or $groupSid -notin $trustedGroups) {
+            throw 'SDDL owner or group is outside the installer trust domain.'
+        }
+
+        $allowedPrincipals = @(
+            'S-1-5-18',
+            'S-1-5-32-544',
+            $ServiceSid,
+            'S-1-3-4',
+            'S-1-3-0',
+            'S-1-5-11',
+            'S-1-5-32-545',
+            'S-1-1-0'
+        )
+        $broadPrincipals = @('S-1-3-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-1-0')
+        $forbiddenBroadMask = [uint32](
+            0x00000002 -bor # FILE_WRITE_DATA / FILE_ADD_FILE
+            0x00000004 -bor # FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+            0x00000010 -bor # FILE_WRITE_EA
+            0x00000040 -bor # FILE_DELETE_CHILD
+            0x00000100 -bor # FILE_WRITE_ATTRIBUTES
+            0x00010000 -bor # DELETE
+            0x00040000 -bor # WRITE_DAC
+            0x00080000 -bor # WRITE_OWNER
+            0x10000000 -bor # GENERIC_ALL
+            0x40000000     # GENERIC_WRITE
+        )
+        for ($index = 0; $index -lt $descriptor.DiscretionaryAcl.Count; $index++) {
+            $ace = $descriptor.DiscretionaryAcl.GetAce($index)
+            if ($ace -isnot [Security.AccessControl.CommonAce] -or
+                $ace.IsCallback -or
+                $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed) {
+                throw 'DACL contains a deny, object-specific, callback or unsupported ACE.'
+            }
+            $sid = $ace.SecurityIdentifier.Value
+            if ($sid -notin $allowedPrincipals) {
+                throw "DACL contains an untrusted principal: $sid"
+            }
+            if ($sid -in $broadPrincipals -and
+                (([uint32]$ace.AccessMask -band $forbiddenBroadMask) -ne 0)) {
+                throw "DACL grants broad write or ownership rights to $sid"
+            }
+        }
+        $null = $descriptor.GetSddlForm(
+            [Security.AccessControl.AccessControlSections]::Owner -bor
+            [Security.AccessControl.AccessControlSections]::Group -bor
+            [Security.AccessControl.AccessControlSections]::Access
+        )
+    } catch {
+        throw "Recovery SDDL is not an approved rollback descriptor for $Path : $($_.Exception.Message)"
+    }
+}
+
 function Assert-WeDecentJournalSchema {
     param(
         [Parameter(Mandatory = $true)]$Journal,
-        [Parameter(Mandatory = $true)][string]$StateRoot
+        [Parameter(Mandatory = $true)][string]$StateRoot,
+        [Parameter(Mandatory = $true)][string]$ServiceSid
     )
 
     $topProperties = @($Journal.PSObject.Properties.Name | Sort-Object)
@@ -674,15 +746,7 @@ function Assert-WeDecentJournalSchema {
             ([string]$entry.sddl).Length -gt 65535) {
             throw "Service-state ACL recovery journal has an invalid SDDL value: $canonical"
         }
-        try {
-            $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new([string]$entry.sddl)
-            if ($null -eq $descriptor.Owner -or $null -eq $descriptor.DiscretionaryAcl) {
-                throw 'SDDL must contain an owner and a non-null DACL.'
-            }
-            $null = $descriptor.GetSddlForm($sections)
-        } catch {
-            throw "Service-state ACL recovery journal contains malformed SDDL for $canonical : $($_.Exception.Message)"
-        }
+        Assert-WeDecentRollbackSddl -Sddl ([string]$entry.sddl) -ServiceSid $ServiceSid -Path $canonical
     }
     if (-not $rootSeen) {
         throw 'Service-state ACL recovery journal does not contain the state-root entry.'
@@ -747,7 +811,7 @@ function Restore-WeDecentServiceStateAclJournal {
     } catch {
         throw "Service-state ACL recovery journal is malformed; refusing recovery: $($_.Exception.Message)"
     }
-    $entries = Assert-WeDecentJournalSchema -Journal $journal -StateRoot $rootFull
+    $entries = Assert-WeDecentJournalSchema -Journal $journal -StateRoot $rootFull -ServiceSid $ServiceSid
 
     # Validate every target and descriptor before the first recovery write.
     $validated = New-Object System.Collections.Generic.List[object]
