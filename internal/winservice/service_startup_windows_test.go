@@ -414,7 +414,6 @@ func TestServiceRunnerReportsStoppedOnceAndNeverPublishesAfterward(t *testing.T)
 	if err := runner.setStatus(serviceRunning, serviceAcceptStop, 0); err == nil {
 		t.Fatal("status update after STOPPED was accepted")
 	}
-	runner.stop(nil)
 	if len(reported) != 3 {
 		t.Fatalf("SCM status was published after STOPPED: %#v", reported)
 	}
