@@ -120,6 +120,12 @@ func replaceStoreFile(source, destination string) error {
 	if err := unix.Renameat(dirfd, sourceName, dirfd, destinationName); err != nil {
 		return err
 	}
+	if err := validateUnixStoreEntryAt(dirfd, destinationName, false); err != nil {
+		return &storePublicationError{
+			state: storePublished,
+			err:   fmt.Errorf("trust store was published but resulting file validation failed: %w", err),
+		}
+	}
 	if err := unix.Fsync(dirfd); err != nil {
 		return &storePublicationError{
 			state: storePublished,
