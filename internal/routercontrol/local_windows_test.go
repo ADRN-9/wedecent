@@ -154,7 +154,7 @@ func withRouterAdminThreadToken(token windows.Token, action func() error) error 
 }
 
 func TestWindowsRouterAdminPipeSecurityBoundary(t *testing.T) {
-	if windowsRouterAdminPipe != \`\\.\pipe\WeDecent.RouterAdmin.v1\` {
+	if windowsRouterAdminPipe != `\\.\pipe\WeDecent.RouterAdmin.v1` {
 		t.Fatalf("router admin pipe = %q", windowsRouterAdminPipe)
 	}
 	if windowsRouterAdminClientAccess != uint32(
@@ -212,7 +212,7 @@ func TestWindowsRouterAdminPipeSecurityBoundary(t *testing.T) {
 	}
 
 	server := routerAdminTestImpersonationToken(t, false)
-	granted, err = routerAdminAccessCheck(server, descriptor, windows.FILE_CREATE_PIPE_INSTANCE)
+	granted, err = routerAdminAccessCheck(server, descriptor, windows.FILE_APPEND_DATA)
 	if err != nil {
 		t.Fatal(err)
 	}
