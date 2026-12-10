@@ -108,7 +108,7 @@ func (s *Store) Put(p Peer) error {
 				// while still reporting that its durability/verification failed.
 				return err
 			case storePublicationUnknown:
-				// ReplaceFileW can fail after changing one of its names. Re-read the
+				// A native replacement can fail after changing one of its names. Re-read the
 				// actual file rather than assuming the old destination survived.
 				if reconcileErr := s.reloadLocked(); reconcileErr != nil {
 					return errors.Join(err, fmt.Errorf("reconcile trust store after ambiguous publication: %w", reconcileErr))
@@ -188,12 +188,14 @@ func (s *Store) reloadLocked() error {
 		return nil
 	}
 	if err != nil {
+		s.Peers = map[string]Peer{}
 		return err
 	}
 	var snapshot struct {
 		Peers map[string]Peer `json:"peers"`
 	}
 	if err := json.Unmarshal(data, &snapshot); err != nil {
+		s.Peers = map[string]Peer{}
 		return fmt.Errorf("parse trust store: %w", err)
 	}
 	if snapshot.Peers == nil {
