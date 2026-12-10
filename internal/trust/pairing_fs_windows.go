@@ -440,6 +440,40 @@ func openWindowsRelativeDirectory(parent windows.Handle, name string, access uin
 	return handle, nil
 }
 
+func openWindowsRelativeFile(parent windows.Handle, name string, access uint32) (windows.Handle, error) {
+	name16, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	var objectName windows.NTUnicodeString
+	windows.RtlInitUnicodeString(&objectName, name16)
+	attributes := windows.OBJECT_ATTRIBUTES{
+		RootDirectory: parent,
+		ObjectName:    &objectName,
+		Attributes:    windows.OBJ_CASE_INSENSITIVE,
+	}
+	attributes.Length = uint32(unsafe.Sizeof(attributes))
+	var ioStatus windows.IO_STATUS_BLOCK
+	var handle windows.Handle
+	err = windows.NtCreateFile(
+		&handle,
+		access|windows.SYNCHRONIZE,
+		&attributes,
+		&ioStatus,
+		nil,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		windows.FILE_OPEN,
+		windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT,
+		0,
+		0,
+	)
+	if err != nil {
+		return windows.InvalidHandle, fmt.Errorf("open state file relative to directory handle: %w", err)
+	}
+	return handle, nil
+}
+
 func openSecureStateDir(path string, create bool, serviceSID *windows.SID) (windows.Handle, error) {
 	abs, err := resolveWindowsStateDir(path)
 	if err != nil {
