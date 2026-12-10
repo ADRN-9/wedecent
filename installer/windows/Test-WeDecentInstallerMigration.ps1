@@ -159,6 +159,42 @@ try {
     Remove-Item -LiteralPath $journalAlias -Force
     Remove-Item -LiteralPath $journalPath -Force
 
+    # Journal path reparse substitutions are rejected.
+    $journalTargetDirectory = Join-Path $testProgramData 'journal-target'
+    $null = [IO.Directory]::CreateDirectory($journalTargetDirectory)
+    & $env:ComSpec /c ('mklink /J "' + $journalPath + '" "' + $journalTargetDirectory + '"') | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) 'Could not create the journal reparse-point fixture.'
+    Assert-Throws {
+        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
+    } 'Recovery accepted a reparse-point journal path.'
+    & $env:ComSpec /c ('rmdir "' + $journalPath + '"') | Out-Null
+
+    # Replacing the journal after its identity is captured must be detected.
+    $rootEntry = New-TestJournalEntry $stateRoot
+    $null = Write-TestJournal $journalPath @($rootEntry)
+    $replacementJournalPath = Join-Path $parent 'replacement-journal.json'
+    $null = Write-TestJournal $replacementJournalPath @($rootEntry)
+    $didReplaceJournal = $false
+    $interceptGetContent = {
+        [CmdletBinding()]
+        param([string]$LiteralPath, [switch]$Raw)
+        if ($LiteralPath -eq $journalPath -and -not $didReplaceJournal) {
+            $didReplaceJournal = $true
+            Move-Item -LiteralPath $replacementJournalPath -Destination $journalPath -Force
+        }
+        Microsoft.PowerShell.Management\Get-Content -LiteralPath $LiteralPath -Raw:$Raw -ErrorAction Stop
+    }.GetNewClosure()
+    Set-Item -Path Function:\Get-Content -Value $interceptGetContent
+    try {
+        Assert-Throws {
+            Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
+        } 'Recovery did not detect replacement of its journal during read.'
+        Assert-True (Test-Path -LiteralPath $journalPath) 'Journal replacement rejection lost the replacement journal.'
+    } finally {
+        Remove-Item -Path Function:\Get-Content -ErrorAction SilentlyContinue
+    }
+    Remove-Item -LiteralPath $journalPath -Force
+
     # Reparse-point targets are rejected before restoration.
     $outsideDirectory = Join-Path $testProgramData 'outside-directory'
     $null = [IO.Directory]::CreateDirectory($outsideDirectory)
