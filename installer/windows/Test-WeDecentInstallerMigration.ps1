@@ -118,7 +118,7 @@ try {
     $probeSource = $probeSource.Replace('__PARENT__', $probeParent).Replace('__STATE__', $probeState)
     [IO.File]::WriteAllText($probeScript, $probeSource, [Text.UTF8Encoding]::new($false))
     $childPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $process = Start-Process -FilePath $childPowerShell -Credential $Credential -LoadUserProfile -WorkingDirectory $StateRoot -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $probeScript + '"')) -Wait -PassThru
+    $process = Start-Process -FilePath $childPowerShell -Credential $Credential -WorkingDirectory $StateRoot -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $probeScript + '"')) -Wait -PassThru
     Remove-Item -LiteralPath $probeScript -Force -ErrorAction Stop
     if ($process.ExitCode -ne 0) {
         throw "Effective service-token access check failed for state root '$StateRoot' (exit=$($process.ExitCode))."
