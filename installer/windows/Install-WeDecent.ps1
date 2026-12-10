@@ -244,6 +244,57 @@ public static class WeDecentInstallerNative {
         }
     }
 
+    public static string GetSecurityDescriptorByIdentity(
+        string path, string expectedIdentity, bool expectDirectory) {
+        const uint FILE_READ_ATTRIBUTES = 0x80;
+        const uint READ_CONTROL = 0x00020000;
+        const uint SHARE_ALL = 0x1 | 0x2 | 0x4;
+        const uint OPEN_EXISTING = 3;
+        const uint OPEN_REPARSE_POINT = 0x00200000;
+        const uint BACKUP_SEMANTICS = 0x02000000;
+        const uint OWNER_SECURITY_INFORMATION = 0x1;
+        const uint GROUP_SECURITY_INFORMATION = 0x2;
+        const uint DACL_SECURITY_INFORMATION = 0x4;
+        const uint SE_FILE_OBJECT = 1;
+
+        using (SafeFileHandle handle = CreateFile(
+            path, FILE_READ_ATTRIBUTES | READ_CONTROL,
+            SHARE_ALL, IntPtr.Zero, OPEN_EXISTING,
+            OPEN_REPARSE_POINT | BACKUP_SEMANTICS, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(handle, out info))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            bool isDirectory = (info.Attributes & 0x10) != 0;
+            if ((info.Attributes & 0x400) != 0 || isDirectory != expectDirectory ||
+                (!isDirectory && info.NumberOfLinks != 1))
+                throw new InvalidOperationException("ACL read target type, reparse state, or hard-link count is invalid: " + path);
+            if (!String.Equals(FileIdentity(info), expectedIdentity, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("ACL read target file identity changed: " + path);
+
+            IntPtr owner, group, dacl, sacl, descriptor;
+            uint result = GetSecurityInfo(
+                handle, SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                out owner, out group, out dacl, out sacl, out descriptor);
+            if (result != 0) throw new Win32Exception((int)result);
+            try {
+                if (owner == IntPtr.Zero || group == IntPtr.Zero || dacl == IntPtr.Zero)
+                    throw new InvalidOperationException("ACL read target has a missing owner, group, or DACL: " + path);
+                if (!GetFileInformationByHandle(handle, out info) ||
+                    !String.Equals(FileIdentity(info), expectedIdentity, StringComparison.OrdinalIgnoreCase) ||
+                    (info.Attributes & 0x400) != 0 ||
+                    (((info.Attributes & 0x10) != 0) != expectDirectory) ||
+                    (!expectDirectory && info.NumberOfLinks != 1))
+                    throw new InvalidOperationException("ACL read target identity or link count changed: " + path);
+                return ToSddl(descriptor);
+            } finally {
+                LocalFree(descriptor);
+            }
+        }
+    }
+
     public static string SetSecurityDescriptorByIdentity(
         string path, string sddl, string expectedIdentity, bool expectDirectory) {
         const uint FILE_READ_ATTRIBUTES = 0x80;
