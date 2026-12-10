@@ -25,6 +25,9 @@ type windowsFileRenameInformation struct {
 var renameWindowsFileAtCall = renameWindowsFileAt
 
 func renameWindowsFileAt(handle, directory windows.Handle, name string, replace bool) error {
+	if err := validateWindowsStateBaseName(name); err != nil {
+		return err
+	}
 	name16, err := windows.UTF16FromString(name)
 	if err != nil {
 		return err
