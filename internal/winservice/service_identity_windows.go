@@ -5,7 +5,6 @@ package winservice
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -432,10 +431,7 @@ func (windowsServiceIdentityOps) inspectProcessToken(handle windows.Handle) (str
 	if err != nil {
 		return "", false, err
 	}
-	sid, err := user.User.Sid.String()
-	if err != nil {
-		return "", false, err
-	}
+	sid := user.User.Sid.String()
 	groups, err := token.GetTokenGroups()
 	if err != nil {
 		return "", false, err
