@@ -565,6 +565,25 @@ func openSecureStateDir(path string, create bool, serviceSID *windows.SID) (wind
 	return final, nil
 }
 
+func markWindowsFileForDeletion(handle windows.Handle) error {
+	type dispositionInformation struct {
+		DeleteFile uint8
+	}
+	info := dispositionInformation{DeleteFile: 1}
+	var ioStatus windows.IO_STATUS_BLOCK
+	if err := windows.NtSetInformationFile(
+		handle,
+		&ioStatus,
+		(*byte)(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+		windows.FileDispositionInformation,
+	); err != nil {
+		return fmt.Errorf("mark state file for deletion: %w", err)
+	}
+	runtime.KeepAlive(&info)
+	return nil
+}
+
 func lockWindowsFile(path string, serviceSID *windows.SID) (func(), error) {
 	installerMigration := serviceSID != nil
 	if serviceSID == nil {
@@ -752,14 +771,19 @@ func rotatePairingSecretFileWithSID(dir string, secret string, serviceSID *windo
 	if err != nil {
 		return err
 	}
-	_ = windows.CloseHandle(dirHandle)
-	unlock, err := lockWindowsFile(filepath.Join(dir, "pairing-secret.sha256.lock"), serviceSID)
+	defer windows.CloseHandle(dirHandle)
+	parentBefore := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(dirHandle, &parentBefore); err != nil {
+		return err
+	}
+
+	unlock, err := lockWindowsFileAt(dirHandle, "pairing-secret.sha256.lock", serviceSID)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	if err := validateExistingWindowsPairingSecret(filepath.Join(dir, "pairing-secret.sha256"), serviceSID); err != nil {
+	if err := validateExistingWindowsPairingSecretAt(dirHandle, "pairing-secret.sha256", serviceSID); err != nil {
 		return err
 	}
 
@@ -767,14 +791,42 @@ func rotatePairingSecretFileWithSID(dir string, secret string, serviceSID *windo
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, ".pairing-secret-"+hex.EncodeToString(nonce[:]))
-	h, err := openWindowsPath(tmp, windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC|windows.WRITE_OWNER, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL)
+	tmpName := ".pairing-secret-" + hex.EncodeToString(nonce[:])
+	h, created, err := openWindowsRelativeFileWithDisposition(
+		dirHandle,
+		tmpName,
+		windows.GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER|windows.DELETE,
+		windows.FILE_CREATE,
+		nil,
+	)
 	if err != nil {
 		return err
 	}
-	if err := applyPrivateWindowsACL(h, serviceSID); err != nil {
+	if !created {
 		_ = windows.CloseHandle(h)
-		_ = os.Remove(tmp)
+		return fmt.Errorf("temporary pairing secret name unexpectedly already exists")
+	}
+	cleanupTemp := func() {
+		_ = markWindowsFileForDeletion(h)
+		_ = windows.CloseHandle(h)
+	}
+	info := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		cleanupTemp()
+		return err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		info.NumberOfLinks != 1 {
+		cleanupTemp()
+		return fmt.Errorf("temporary pairing secret is not a single-link regular file")
+	}
+	if err := applyPrivateWindowsACL(h, serviceSID); err != nil {
+		cleanupTemp()
+		return err
+	}
+	if err := verifyWindowsACL(h, serviceSID); err != nil {
+		cleanupTemp()
 		return err
 	}
 	data := []byte(HashSecret(secret) + "\n")
@@ -785,30 +837,48 @@ func rotatePairingSecretFileWithSID(dir string, secret string, serviceSID *windo
 	if err == nil {
 		err = windows.FlushFileBuffers(h)
 	}
-	closeErr := windows.CloseHandle(h)
 	if err != nil {
-		_ = os.Remove(tmp)
+		cleanupTemp()
 		return err
 	}
-	if closeErr != nil {
-		_ = os.Remove(tmp)
-		return closeErr
+	if err := renameWindowsFileAtCall(h, dirHandle, "pairing-secret.sha256", true); err != nil {
+		// Rename failure is ambiguous. Do not delete by the old name: the
+		// handle may already refer to the published destination.
+		_ = windows.CloseHandle(h)
+		return fmt.Errorf("publish pairing secret with state unknown: %w", err)
 	}
-	dst, err := windows.UTF16PtrFromString(filepath.Join(dir, "pairing-secret.sha256"))
+	if err := windows.CloseHandle(h); err != nil {
+		return err
+	}
+
+	parentAfter := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(dirHandle, &parentAfter); err != nil {
+		return fmt.Errorf("pairing secret is visible but state directory identity verification failed: %w", err)
+	}
+	if parentBefore.VolumeSerialNumber != parentAfter.VolumeSerialNumber ||
+		parentBefore.FileIndexHigh != parentAfter.FileIndexHigh ||
+		parentBefore.FileIndexLow != parentAfter.FileIndexLow {
+		return fmt.Errorf("pairing secret is visible but state directory identity changed")
+	}
+	published, err := openWindowsRelativeFile(
+		dirHandle,
+		"pairing-secret.sha256",
+		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
+	)
 	if err != nil {
-		_ = os.Remove(tmp)
+		return fmt.Errorf("pairing secret is visible but cannot be reopened: %w", err)
+	}
+	defer windows.CloseHandle(published)
+	publishedInfo := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(published, &publishedInfo); err != nil {
 		return err
 	}
-	src, err := windows.UTF16PtrFromString(tmp)
-	if err != nil {
-		_ = os.Remove(tmp)
-		return err
+	if publishedInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		publishedInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		publishedInfo.NumberOfLinks != 1 {
+		return fmt.Errorf("published pairing secret has an invalid file type or link count")
 	}
-	if err := windows.MoveFileEx(src, dst, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return verifyWindowsACL(published, serviceSID)
 }
 
 func consumePairingSecretFile(dir string, secret string) (bool, error) {
@@ -821,15 +891,22 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 		return false, err
 	}
 	defer windows.CloseHandle(dirHandle)
-	unlock, err := lockWindowsFile(filepath.Join(dir, "pairing-secret.sha256.lock"), nil)
+	parentBefore := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(dirHandle, &parentBefore); err != nil {
+		return false, err
+	}
+	unlock, err := lockWindowsFileAt(dirHandle, "pairing-secret.sha256.lock", nil)
 	if err != nil {
 		return false, err
 	}
 	defer unlock()
 
-	path := filepath.Join(dir, "pairing-secret.sha256")
-	h, err := openWindowsPath(path, windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
-	if err == windows.ERROR_FILE_NOT_FOUND || err == windows.ERROR_PATH_NOT_FOUND {
+	h, err := openWindowsRelativeFile(
+		dirHandle,
+		"pairing-secret.sha256",
+		windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.DELETE,
+	)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
 		return false, nil
 	}
 	if err != nil {
@@ -840,9 +917,11 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 		_ = windows.CloseHandle(h)
 		return false, err
 	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 {
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		info.NumberOfLinks != 1 {
 		_ = windows.CloseHandle(h)
-		return false, fmt.Errorf("pairing secret state is not a regular file")
+		return false, fmt.Errorf("pairing secret state is not a single-link regular file")
 	}
 	if err := verifyWindowsACL(h, nil); err != nil {
 		_ = windows.CloseHandle(h)
@@ -853,37 +932,79 @@ func consumePairingSecretFile(dir string, secret string) (bool, error) {
 		_ = windows.CloseHandle(h)
 		return false, fmt.Errorf("pairing secret state has invalid size")
 	}
-	f := os.NewFile(uintptr(h), path)
-	data, readErr := io.ReadAll(io.LimitReader(f, 129))
-	_ = f.Close()
+	data := make([]byte, size)
+	n, readErr := windows.Read(h, data)
 	if readErr != nil {
+		_ = windows.CloseHandle(h)
 		return false, readErr
 	}
-	if len(data) > 128 {
-		return false, fmt.Errorf("pairing secret state has invalid size")
+	if n != len(data) {
+		_ = windows.CloseHandle(h)
+		return false, fmt.Errorf("short pairing secret read")
 	}
 	if !SecretMatches(strings.TrimSpace(string(data)), secret) {
+		_ = windows.CloseHandle(h)
 		return false, nil
 	}
 
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
+		_ = windows.CloseHandle(h)
 		return false, err
 	}
-	tombstone := filepath.Join(dir, ".pairing-consumed-"+hex.EncodeToString(nonce[:]))
-	src, err := windows.UTF16PtrFromString(path)
-	if err != nil {
-		return false, err
+	tombstone := ".pairing-consumed-" + hex.EncodeToString(nonce[:])
+	if err := renameWindowsFileAtCall(h, dirHandle, tombstone, false); err != nil {
+		_ = windows.CloseHandle(h)
+		return false, fmt.Errorf("consume pairing secret with state unknown: %w", err)
 	}
-	dst, err := windows.UTF16PtrFromString(tombstone)
-	if err != nil {
-		return false, err
+	parentAfter := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(dirHandle, &parentAfter); err != nil {
+		_ = windows.CloseHandle(h)
+		return false, fmt.Errorf("pairing secret was consumed but directory verification failed: %w", err)
 	}
-	if err := windows.MoveFileEx(src, dst, windows.MOVEFILE_WRITE_THROUGH); err != nil {
-		return false, fmt.Errorf("consume pairing secret: %w", err)
+	if parentBefore.VolumeSerialNumber != parentAfter.VolumeSerialNumber ||
+		parentBefore.FileIndexHigh != parentAfter.FileIndexHigh ||
+		parentBefore.FileIndexLow != parentAfter.FileIndexLow {
+		_ = windows.CloseHandle(h)
+		return false, fmt.Errorf("pairing secret was consumed but state directory identity changed")
 	}
-	_ = os.Remove(tombstone)
+	if err := markWindowsFileForDeletion(h); err != nil {
+		_ = windows.CloseHandle(h)
+		return true, fmt.Errorf("pairing secret was consumed but tombstone cleanup failed: %w", err)
+	}
+	if err := windows.CloseHandle(h); err != nil {
+		return true, fmt.Errorf("pairing secret was consumed but tombstone close failed: %w", err)
+	}
 	return true, nil
+}
+
+func validateExistingWindowsPairingSecretAt(dirHandle windows.Handle, name string, serviceSID *windows.SID) error {
+	h, err := openWindowsRelativeFile(
+		dirHandle,
+		name,
+		windows.FILE_READ_DATA|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
+	)
+	if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	info := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return err
+	}
+	size := uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow)
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		info.NumberOfLinks != 1 || size == 0 || size > 128 {
+		return fmt.Errorf("existing pairing secret state must be a single-link regular file")
+	}
+	if serviceSID != nil {
+		return verifyWindowsACLForInstallerMigration(h, serviceSID)
+	}
+	return verifyWindowsACL(h, nil)
 }
 
 func validateExistingWindowsPairingSecret(path string, serviceSID *windows.SID) error {
