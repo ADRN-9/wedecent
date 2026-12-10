@@ -623,6 +623,7 @@ try {
     $installDirExisted = $true
     $AddToMachinePath = $false
     $ServiceAccountName = $serviceAccountName
+    $ServiceName = 'WeDecentMigrationAcceptanceService'
     $localUser = [pscustomobject]@{ SID = [pscustomobject]@{ Value = $serviceSid } }
     $attemptedBinaryNames = @()
     $binaryOriginalState = @{}
