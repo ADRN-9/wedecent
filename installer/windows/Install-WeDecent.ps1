@@ -690,6 +690,32 @@ function Assert-WeDecentJournalSchema {
     return $entries
 }
 
+function Assert-WeDecentJournalCoversTree {
+    param(
+        [Parameter(Mandatory = $true)][string]$StateRoot,
+        [Parameter(Mandatory = $true)][object[]]$Entries
+    )
+
+    $rootFull = [IO.Path]::GetFullPath($StateRoot).TrimEnd('\', '/')
+    $currentItems = @((Get-Item -LiteralPath $rootFull -Force)) +
+        @(Get-ChildItem -LiteralPath $rootFull -Force -Recurse -ErrorAction Stop)
+    if ($currentItems.Count -ne $Entries.Count) {
+        throw 'Service-state tree no longer matches the complete recovery journal.'
+    }
+    $entryByPath = @{}
+    foreach ($entry in $Entries) {
+        $entryByPath[[string]$entry.Path] = $entry
+    }
+    foreach ($item in $currentItems) {
+        $path = [IO.Path]::GetFullPath($item.FullName)
+        if (-not $entryByPath.ContainsKey($path)) {
+            throw "Unjournaled service-state entry prevents safe recovery: $path"
+        }
+        $entry = $entryByPath[$path]
+        $null = Assert-WeDecentMigrationTarget -Entry $entry -StateRoot $rootFull
+    }
+}
+
 function Restore-WeDecentServiceStateAclJournal {
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
@@ -734,11 +760,17 @@ function Restore-WeDecentServiceStateAclJournal {
             Sddl = [string]$entry.sddl
         })
     }
+    Assert-WeDecentJournalCoversTree -StateRoot $rootFull -Entries @($validated)
 
     $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
         [Security.AccessControl.AccessControlSections]::Group -bor
         [Security.AccessControl.AccessControlSections]::Access
     foreach ($entry in @($validated | Sort-Object { $_.Path.Length } -Descending)) {
+        if ($entry.Path.Equals($rootFull, [StringComparison]::OrdinalIgnoreCase)) {
+            # The root DACL is restored last. Recheck coverage while the root
+            # remains locked so no unjournaled entry becomes reachable.
+            Assert-WeDecentJournalCoversTree -StateRoot $rootFull -Entries @($validated)
+        }
         Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity -ServiceSid $ServiceSid
         if ((Assert-WeDecentJournalFile -Path $JournalPath) -ne $journalIdentity) {
             throw 'Service-state recovery journal was replaced during recovery.'
