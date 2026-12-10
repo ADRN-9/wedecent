@@ -998,16 +998,37 @@ if ($service) {
         $managed = [bool]$metadata.managed_service_account
     }
 
+    # Upgrade only the state tree already configured on this service. An
+    # explicit -StateDir must match it; never migrate a different directory.
+    $serviceStateDir = Get-WeDecentServiceStatePath -ServiceCommandLine $service.PathName
+    $serviceStateDir = Assert-SafeChildPath -Path $serviceStateDir -Root (Join-Path $env:ProgramData 'WeDecent') -Label 'Existing service StateDir'
+    if ($PSBoundParameters.ContainsKey('StateDir')) {
+        $requestedStateDir = [IO.Path]::GetFullPath($StateDir).TrimEnd('\\', '/')
+        if (-not $requestedStateDir.Equals($serviceStateDir, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Explicit -StateDir does not match the existing service state path $serviceStateDir"
+        }
+    }
+    $StateDir = $serviceStateDir
+
     if (-not $PSCmdlet.ShouldProcess("$InstallDir and service '$ServiceName'", "Upgrade WeDecent to $version")) { return }
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     Write-Host "Upgrading existing $ServiceName service; state and service account will be preserved."
+    $serviceWasRunning = $service.State -eq 'Running'
     if ($service.State -ne 'Stopped') {
         Stop-Service -Name $ServiceName -Force
         (Get-Service -Name $ServiceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
     }
     $attemptedBinaryNames = [System.Collections.Generic.List[string]]::new()
     $binaryOriginalState = @{}
+    $stateMigrationAttempted = $false
+    $stateMigrationComplete = $false
     try {
+        # Existing-service upgrades must run the same preflight, migration and
+        # post-migration ACL verification as fresh installs before SCM restart.
+        $stateMigrationAttempted = $true
+        Initialize-WeDecentServiceState -Path $StateDir -ServiceSid $accountSid
+        $stateMigrationComplete = $true
+
         Install-Binaries -SourceDirectory $BundlePath -Destinations $binaryDestinations -AttemptedNames $attemptedBinaryNames -OriginalState $binaryOriginalState
         Assert-InstalledBinaries -Destinations $binaryDestinations
         Start-Service -Name $ServiceName
@@ -1019,9 +1040,13 @@ if ($service) {
         Invoke-RollbackStep 'restore installed binaries' {
             Rollback-Binaries -AttemptedNames $attemptedBinaryNames -OriginalState $binaryOriginalState -Destinations $binaryDestinations
         }
-        Invoke-RollbackStep 'restart previous agent service' {
-            Start-Service -Name $ServiceName
-            (Get-Service -Name $ServiceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+        if ($serviceWasRunning -and $stateMigrationComplete) {
+            Invoke-RollbackStep 'restart previous agent service after verified state migration' {
+                Start-Service -Name $ServiceName
+                (Get-Service -Name $ServiceName).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+            }
+        } elseif ($stateMigrationAttempted) {
+            Write-Warning 'Service remains stopped because state migration did not complete and verify. Preserve the recovery journal and resolve it before service startup.'
         }
         throw "Upgrade failed; rollback was attempted: $($failed.Exception.Message)"
     }
