@@ -10,27 +10,47 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-var (
-	kernel32ReplaceStore = syscall.NewLazyDLL("kernel32.dll")
-	procReplaceFileW     = kernel32ReplaceStore.NewProc("ReplaceFileW")
-	replaceFileWCall     = func(dst, src *uint16) (uintptr, error) {
-		result, _, callErr := procReplaceFileW.Call(
-			uintptr(unsafe.Pointer(dst)),
-			uintptr(unsafe.Pointer(src)),
-			0,
-			0,
-			0,
-			0,
-		)
-		return result, callErr
+type windowsFileRenameInformation struct {
+	ReplaceIfExists uint8
+	RootDirectory   windows.Handle
+	FileNameLength  uint32
+	FileName        [1]uint16
+}
+
+var renameWindowsFileAtCall = renameWindowsFileAt
+
+func renameWindowsFileAt(handle, directory windows.Handle, name string) error {
+	name16, err := windows.UTF16FromString(name)
+	if err != nil {
+		return err
 	}
-)
+	name16 = name16[:len(name16)-1]
+	var information windowsFileRenameInformation
+	offset := unsafe.Offsetof(information.FileName)
+	buffer := make([]byte, offset+uintptr(len(name16))*2)
+	info := (*windowsFileRenameInformation)(unsafe.Pointer(&buffer[0]))
+	info.ReplaceIfExists = 1
+	info.RootDirectory = directory
+	info.FileNameLength = uint32(len(name16) * 2)
+	copy(unsafe.Slice(&info.FileName[0], len(name16)), name16)
+
+	var ioStatus windows.IO_STATUS_BLOCK
+	err = windows.NtSetInformationFile(
+		handle,
+		&ioStatus,
+		&buffer[0],
+		uint32(len(buffer)),
+		windows.FileRenameInformation,
+	)
+	runtime.KeepAlive(buffer)
+	runtime.KeepAlive(name16)
+	return err
+}
 
 func readStoreFile(path string) ([]byte, error) {
 	dirHandle, err := openSecureStateDir(filepath.Dir(path), false, nil)
@@ -94,15 +114,19 @@ func replaceStoreFile(source, destination string) error {
 	if !strings.EqualFold(sourceDir, destinationDir) {
 		return fmt.Errorf("trust store replacement source and destination must share one directory")
 	}
+	sourceName := filepath.Base(source)
+	destinationName := filepath.Base(destination)
+	if sourceName == "." || destinationName == "." ||
+		sourceName == string(filepath.Separator) || destinationName == string(filepath.Separator) {
+		return fmt.Errorf("trust store replacement contains an invalid basename")
+	}
 
-	// Hold and validate the state directory throughout publication. The
-	// directory's exact ACL prevents untrusted users from substituting names.
+	// All file opens and the atomic rename are relative to this verified handle.
 	dirHandle, err := openSecureStateDir(destinationDir, false, nil)
 	if err != nil {
 		return fmt.Errorf("open protected trust-store directory: %w", err)
 	}
 	defer windows.CloseHandle(dirHandle)
-
 	parentBefore := windows.ByHandleFileInformation{}
 	if err := windows.GetFileInformationByHandle(dirHandle, &parentBefore); err != nil {
 		return fmt.Errorf("read trust-store directory identity: %w", err)
@@ -112,14 +136,13 @@ func replaceStoreFile(source, destination string) error {
 		return fmt.Errorf("trust-store parent is not a plain directory")
 	}
 
-	sourceHandle, err := openWindowsPath(
-		source,
-		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER,
-		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
+	sourceHandle, err := openWindowsRelativeFile(
+		dirHandle,
+		sourceName,
+		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER|windows.DELETE,
 	)
 	if err != nil {
-		return fmt.Errorf("open temporary trust store: %w", err)
+		return fmt.Errorf("open temporary trust store relative to protected directory: %w", err)
 	}
 	defer windows.CloseHandle(sourceHandle)
 	sourceInfo := windows.ByHandleFileInformation{}
@@ -138,14 +161,12 @@ func replaceStoreFile(source, destination string) error {
 		return fmt.Errorf("temporary trust store ACL is not the exact service-state contract: %w", err)
 	}
 
-	destinationHandle, destinationErr := openWindowsPath(
-		destination,
-		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
-		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
+	destinationHandle, destinationErr := openWindowsRelativeFile(
+		dirHandle,
+		destinationName,
+		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.DELETE,
 	)
-	destinationExists := destinationErr == nil
-	if destinationExists {
+	if destinationErr == nil {
 		defer windows.CloseHandle(destinationHandle)
 		destinationInfo := windows.ByHandleFileInformation{}
 		if err := windows.GetFileInformationByHandle(destinationHandle, &destinationInfo); err != nil {
@@ -159,47 +180,16 @@ func replaceStoreFile(source, destination string) error {
 		if err := verifyWindowsACL(destinationHandle, nil); err != nil {
 			return fmt.Errorf("existing trust store owner or exact DACL is invalid: %w", err)
 		}
+	} else if !errors.Is(destinationErr, windows.ERROR_FILE_NOT_FOUND) &&
+		!errors.Is(destinationErr, windows.ERROR_PATH_NOT_FOUND) {
+		return fmt.Errorf("open existing trust store for ACL verification: %w", destinationErr)
+	}
 
-		dst, err := windows.UTF16PtrFromString(destination)
-		if err != nil {
-			return err
-		}
-		src, err := windows.UTF16PtrFromString(source)
-		if err != nil {
-			return err
-		}
-		result, callErr := replaceFileWCall(dst, src)
-		runtime.KeepAlive(dst)
-		runtime.KeepAlive(src)
-		if result == 0 {
-			if callErr == syscall.Errno(0) {
-				callErr = syscall.EINVAL
-			}
-			// ReplaceFileW failure does not guarantee that the old destination
-			// remains in place. Force the caller to reconcile the actual file.
-			return &storePublicationError{
-				state: storePublicationUnknown,
-				err:   fmt.Errorf("ReplaceFileW returned failure with publication state unknown: %w", callErr),
-			}
-		}
-	} else {
-		if destinationErr != windows.ERROR_FILE_NOT_FOUND &&
-			destinationErr != windows.ERROR_PATH_NOT_FOUND {
-			return fmt.Errorf("open existing trust store for ACL verification: %w", destinationErr)
-		}
-		src, err := windows.UTF16PtrFromString(source)
-		if err != nil {
-			return err
-		}
-		dst, err := windows.UTF16PtrFromString(destination)
-		if err != nil {
-			return err
-		}
-		if err := windows.MoveFileEx(src, dst, windows.MOVEFILE_WRITE_THROUGH); err != nil {
-			return &storePublicationError{
-				state: storePublicationUnknown,
-				err:   fmt.Errorf("publish new trust store with state unknown: %w", err),
-			}
+	if err := renameWindowsFileAtCall(sourceHandle, dirHandle, destinationName); err != nil {
+		// A failed native rename is treated as ambiguous; reload the actual file.
+		return &storePublicationError{
+			state: storePublicationUnknown,
+			err:   fmt.Errorf("publish trust store with publication state unknown: %w", err),
 		}
 	}
 
@@ -219,11 +209,10 @@ func replaceStoreFile(source, destination string) error {
 		}
 	}
 
-	publishedHandle, err := openWindowsPath(
-		destination,
+	publishedHandle, err := openWindowsRelativeFile(
+		dirHandle,
+		destinationName,
 		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
-		windows.OPEN_EXISTING,
-		windows.FILE_ATTRIBUTE_NORMAL,
 	)
 	if err != nil {
 		return &storePublicationError{
