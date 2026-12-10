@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -416,6 +417,59 @@ func TestServiceRunnerReportsStoppedOnceAndNeverPublishesAfterward(t *testing.T)
 	}
 	if len(reported) != 3 {
 		t.Fatalf("SCM status was published after STOPPED: %#v", reported)
+	}
+}
+
+
+func TestWaitForReadyStatusRequiresBothControls(t *testing.T) {
+	statuses := []serviceStatusProcess{
+		{CurrentState: serviceStartPending},
+		{CurrentState: serviceRunning, ControlsAccepted: serviceAcceptStop},
+		{CurrentState: serviceRunning, ControlsAccepted: serviceAcceptStop | serviceAcceptShutdown},
+	}
+	calls := 0
+	err := waitForReadyStatus(func() (serviceStatusProcess, error) {
+		status := statuses[calls]
+		calls++
+		return status, nil
+	}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != len(statuses) {
+		t.Fatalf("status queries = %d, want %d", calls, len(statuses))
+	}
+}
+
+func TestWaitForReadyStatusReturnsStoppedExitCode(t *testing.T) {
+	err := waitForReadyStatus(func() (serviceStatusProcess, error) {
+		return serviceStatusProcess{
+			CurrentState:            serviceStopped,
+			Win32ExitCode:            serviceErrorSpecific,
+			ServiceSpecificExitCode: serviceSpecificStartupFailure,
+		}, nil
+	}, time.Second)
+	if err == nil {
+		t.Fatal("stopped service was reported ready")
+	}
+}
+
+func TestWaitForReadyStatusPropagatesQueryFailure(t *testing.T) {
+	queryErr := errors.New("QueryServiceStatusEx failed")
+	err := waitForReadyStatus(func() (serviceStatusProcess, error) {
+		return serviceStatusProcess{}, queryErr
+	}, time.Second)
+	if !errors.Is(err, queryErr) {
+		t.Fatalf("query error = %v, want %v", err, queryErr)
+	}
+}
+
+func TestWaitForReadyStatusTimesOutWhilePending(t *testing.T) {
+	err := waitForReadyStatus(func() (serviceStatusProcess, error) {
+		return serviceStatusProcess{CurrentState: serviceStartPending}, nil
+	}, 0)
+	if err == nil {
+		t.Fatal("START_PENDING service unexpectedly became ready")
 	}
 }
 
