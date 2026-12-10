@@ -18,6 +18,51 @@ function Assert-Throws([scriptblock]$Action, [string]$Message) {
     Assert-True $threw $Message
 }
 
+function Assert-TestProtectedMigrationParent([string]$Path, [string]$ServiceSid) {
+    $identity = Get-WeDecentFileIdentity -Path $Path
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    Assert-True (($item.Attributes -band [IO.FileAttributes]::Directory) -ne 0) "Protected parent is not a directory: $Path"
+    Assert-True (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) "Protected parent is a reparse point: $Path"
+
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    Assert-True $acl.AreAccessRulesProtected "Protected parent DACL is inheritable: $Path"
+    $ownerSid = ([Security.Principal.NTAccount]::new($acl.Owner)).Translate(
+        [Security.Principal.SecurityIdentifier]
+    ).Value
+    $groupSid = ([Security.Principal.NTAccount]::new($acl.Group)).Translate(
+        [Security.Principal.SecurityIdentifier]
+    ).Value
+    Assert-True ($ownerSid -eq 'S-1-5-32-544') "Protected parent owner is not BUILTIN\Administrators: $Path"
+    Assert-True ($groupSid -eq 'S-1-5-32-544') "Protected parent group is not BUILTIN\Administrators: $Path"
+
+    $serviceRead = [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
+        [Security.AccessControl.FileSystemRights]::ReadPermissions
+    $expectedRights = @{}
+    $expectedRights['S-1-5-18'] = [Security.AccessControl.FileSystemRights]::FullControl
+    $expectedRights['S-1-5-32-544'] = [Security.AccessControl.FileSystemRights]::FullControl
+    $expectedRights[$ServiceSid] = $serviceRead
+    $rules = @($acl.Access)
+    Assert-True ($rules.Count -eq $expectedRights.Count) "Protected parent DACL has an unexpected ACE count: $Path"
+
+    $seen = @{}
+    foreach ($rule in $rules) {
+        $sid = $rule.IdentityReference.Translate(
+            [Security.Principal.SecurityIdentifier]
+        ).Value
+        Assert-True ($expectedRights.ContainsKey($sid)) "Protected parent DACL contains an unexpected principal: $sid"
+        Assert-True (-not $seen.ContainsKey($sid)) "Protected parent DACL duplicates a principal: $sid"
+        Assert-True (-not $rule.IsInherited) "Protected parent DACL contains an inherited ACE: $Path"
+        Assert-True ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow) "Protected parent DACL contains a non-allow ACE: $Path"
+        Assert-True ($rule.InheritanceFlags -eq [Security.AccessControl.InheritanceFlags]::None) "Protected parent ACE inherits permissions: $Path"
+        Assert-True ($rule.PropagationFlags -eq [Security.AccessControl.PropagationFlags]::None) "Protected parent ACE has propagation flags: $Path"
+        Assert-True ($rule.FileSystemRights -eq $expectedRights[$sid]) "Protected parent ACE has unexpected rights for $sid : $Path"
+        $seen[$sid] = $true
+    }
+    Assert-True ($seen.Count -eq $expectedRights.Count) "Protected parent DACL is missing a required principal: $Path"
+    Assert-True ((Get-WeDecentFileIdentity -Path $Path) -eq $identity) "Protected parent identity changed while checking its ACL: $Path"
+    return $identity
+}
+
 function New-TestJournalEntry([string]$Path) {
     $attributes = [IO.File]::GetAttributes($Path)
     $isDirectory = ($attributes -band [IO.FileAttributes]::Directory) -ne 0
@@ -95,12 +140,55 @@ $trustedRoot = Join-Path $testProgramData 'WeDecent'
 $stateRoot = Join-Path $trustedRoot 'agent'
 $parent = Split-Path -Parent $stateRoot
 $journalPath = Join-Path $parent '.wedecent-state-acl-migration.json'
+$nestedParent = Join-Path $trustedRoot 'nested'
+$nestedStateRoot = Join-Path $nestedParent 'agent'
 $serviceSid = $identity.User.Value
+$capturedParentIdentities = @{}
 
 try {
     $null = [IO.Directory]::CreateDirectory($testProgramData)
-    Initialize-WeDecentServiceState -Path $stateRoot -ServiceSid $serviceSid
-    $parentIdentity = Get-WeDecentFileIdentity -Path $parent
+
+    # Capture the exact parent identity passed into recovery for each layout.
+    $originalRestore = (Get-Command Restore-WeDecentServiceStateAclJournal -CommandType Function).ScriptBlock
+    $capturingRestore = {
+        param(
+            [string]$JournalPath,
+            [string]$StateRoot,
+            [string]$ParentIdentity,
+            [string]$ServiceSid
+        )
+        $key = [IO.Path]::GetFullPath($StateRoot).TrimEnd('\', '/')
+        $capturedParentIdentities[$key] = $ParentIdentity
+        & $originalRestore -JournalPath $JournalPath -StateRoot $StateRoot -ParentIdentity $ParentIdentity -ServiceSid $ServiceSid
+    }.GetNewClosure()
+    Set-Item -Path Function:\Restore-WeDecentServiceStateAclJournal -Value $capturingRestore
+    try {
+        # Default layout: ProgramData\WeDecent\agent.
+        Initialize-WeDecentServiceState -Path $stateRoot -ServiceSid $serviceSid
+        $parentIdentity = Assert-TestProtectedMigrationParent -Path $trustedRoot -ServiceSid $serviceSid
+        $defaultParentKey = [IO.Path]::GetFullPath($stateRoot).TrimEnd('\', '/')
+        Assert-True ($capturedParentIdentities.ContainsKey($defaultParentKey)) 'Default layout did not pass a parent identity into recovery.'
+        Assert-True ($capturedParentIdentities[$defaultParentKey] -eq $parentIdentity) 'Default layout did not retain the trusted-root identity for recovery.'
+
+        # Nested layout: ProgramData\WeDecent\nested\agent.
+        Initialize-WeDecentServiceState -Path $nestedStateRoot -ServiceSid $serviceSid
+        $nestedParentIdentity = Assert-TestProtectedMigrationParent -Path $nestedParent -ServiceSid $serviceSid
+        $nestedParentKey = [IO.Path]::GetFullPath($nestedStateRoot).TrimEnd('\', '/')
+        Assert-True ($capturedParentIdentities.ContainsKey($nestedParentKey)) 'Nested layout did not pass a parent identity into recovery.'
+        Assert-True ($capturedParentIdentities[$nestedParentKey] -eq $nestedParentIdentity) 'Nested layout did not retain the nested-parent identity for recovery.'
+    } finally {
+        Set-Item -Path Function:\Restore-WeDecentServiceStateAclJournal -Value $originalRestore
+    }
+
+    # A replacement default parent must fail against the identity captured during initialization.
+    $movedTrustedRoot = "$trustedRoot.moved"
+    Move-Item -LiteralPath $trustedRoot -Destination $movedTrustedRoot -ErrorAction Stop
+    $null = [IO.Directory]::CreateDirectory($trustedRoot)
+    Assert-Throws {
+        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
+    } 'Recovery accepted a replaced default trusted root.'
+    Remove-Item -LiteralPath $trustedRoot -Force -Recurse -ErrorAction Stop
+    Move-Item -LiteralPath $movedTrustedRoot -Destination $trustedRoot -ErrorAction Stop
 
     # Outside-tree targets must be rejected before any recovery write.
     $outsideFile = Join-Path $testProgramData 'outside-state.json'

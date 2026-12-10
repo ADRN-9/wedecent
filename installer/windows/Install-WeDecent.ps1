@@ -882,7 +882,10 @@ function Initialize-WeDecentServiceState {
         [Security.AccessControl.AccessControlSections]::Access
 
     $trustedRoot = Join-Path $env:ProgramData 'WeDecent'
+    $null = [IO.Directory]::CreateDirectory($trustedRoot)
     $trustedRoot = [IO.Path]::GetFullPath($trustedRoot).TrimEnd('\', '/')
+    $trustedRootIdentity = Protect-WeDecentMigrationParent -Path $trustedRoot -ServiceSid $ServiceSid
+
     $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
     if (-not $rootFull.StartsWith($trustedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Service state directory must be a descendant of ProgramData\WeDecent.'
@@ -892,9 +895,7 @@ function Initialize-WeDecentServiceState {
         if (-not $parentFull.StartsWith($trustedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
             throw 'Service-state journal parent is outside ProgramData\WeDecent.'
         }
-        $null = [IO.Directory]::CreateDirectory($trustedRoot)
-    $trustedRootIdentity = Protect-WeDecentMigrationParent -Path $trustedRoot -ServiceSid $ServiceSid
-    $relativeParent = $parentFull.Substring($trustedRoot.Length).TrimStart('\')
+        $relativeParent = $parentFull.Substring($trustedRoot.Length).TrimStart('\')
         $cursor = $trustedRoot
         foreach ($component in ($relativeParent -split '\\')) {
             if ([string]::IsNullOrWhiteSpace($component) -or $component -in @('.', '..')) {
