@@ -112,11 +112,10 @@ try {
             throw 'Temporary test root owner, group, or protected DACL is incorrect.'
         }
 
-        $expectedRights = @{
-            'S-1-5-18' = [Security.AccessControl.FileSystemRights]::FullControl
-            'S-1-5-32-544' = [Security.AccessControl.FileSystemRights]::FullControl
-            $ServiceSid = [Security.AccessControl.FileSystemRights]::ReadAndExecute
-        }
+        $expectedRights = @{}
+        $expectedRights['S-1-5-18'] = [Security.AccessControl.FileSystemRights]::FullControl
+        $expectedRights['S-1-5-32-544'] = [Security.AccessControl.FileSystemRights]::FullControl
+        $expectedRights[$ServiceSid] = [Security.AccessControl.FileSystemRights]::ReadAndExecute
         $expectedInheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
             [Security.AccessControl.InheritanceFlags]::ObjectInherit
         $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
