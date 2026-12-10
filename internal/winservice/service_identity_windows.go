@@ -367,7 +367,6 @@ func queryServiceConfigHandle(service windows.Handle) (*queryServiceConfig, erro
 		uintptr(service),
 		0,
 		0,
-		0,
 		uintptr(unsafe.Pointer(&needed)),
 	)
 	if result != 0 || needed == 0 {
