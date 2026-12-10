@@ -140,8 +140,9 @@ func TestRunServicePreflightStatusFailureSkipsIdentityAndStops(t *testing.T) {
 
 func TestVerifyCurrentServiceSIDRejectsStatusTypeAndSecondObservationChanges(t *testing.T) {
 	tests := []struct {
-		name   string
-		mutate func(*fakeServiceIdentityOps)
+		name       string
+		closeCalls int
+		mutate     func(*fakeServiceIdentityOps)
 	}{
 		{
 			name: "status reports shared process",
@@ -151,18 +152,21 @@ func TestVerifyCurrentServiceSIDRejectsStatusTypeAndSecondObservationChanges(t *
 		},
 		{
 			name: "status service type changes",
+			closeCalls: 1,
 			mutate: func(ops *fakeServiceIdentityOps) {
 				ops.observations[1].statusServiceType = 0x20
 			},
 		},
 		{
 			name: "binary path changes between observations",
+			closeCalls: 1,
 			mutate: func(ops *fakeServiceIdentityOps) {
 				ops.observations[1].binaryPathName = windows.ComposeCommandLine([]string{"C:\\Windows\\System32\\cmd.exe"})
 			},
 		},
 		{
 			name: "service type changes between observations",
+			closeCalls: 1,
 			mutate: func(ops *fakeServiceIdentityOps) {
 				ops.observations[1].serviceType = 0x20
 			},
@@ -175,8 +179,8 @@ func TestVerifyCurrentServiceSIDRejectsStatusTypeAndSecondObservationChanges(t *
 			if err := verifyCurrentServiceIdentity(testServiceName, testServiceSID, testServiceBinary, testServicePID, ops); err == nil {
 				t.Fatal("changed SCM identity observation was accepted")
 			}
-			if ops.closeCalls != 1 {
-				t.Fatalf("retained process handles closed = %d, want 1", ops.closeCalls)
+			if ops.closeCalls != tc.closeCalls {
+				t.Fatalf("retained process handles closed = %d, want %d", ops.closeCalls, tc.closeCalls)
 			}
 		})
 	}
