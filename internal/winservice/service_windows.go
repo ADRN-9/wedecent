@@ -523,9 +523,9 @@ func Run(name string, execute func(context.Context) error) error {
 	return RunWithPreflight(name, nil, execute)
 }
 
-// RunWithPreflight enters the SCM dispatcher before running SCM-dependent
-// identity checks. A non-nil preflight runs while the service reports RUNNING
-// with no accepted controls; execute is unreachable until preflight succeeds.
+// RunWithPreflight runs the preflight while the service remains START_PENDING.
+// This compatibility wrapper reports RUNNING immediately before execute begins;
+// use RunWithPreflightReady when application initialization defines readiness.
 func RunWithPreflight(name string, preflight func() error, execute func(context.Context) error) error {
 	if execute == nil {
 		return errors.New("Windows service execute callback is required")
