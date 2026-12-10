@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"unsafe"
@@ -474,6 +475,11 @@ func openWindowsRelativeFileWithDisposition(
 		0,
 		0,
 	)
+	runtime.KeepAlive(name16)
+	runtime.KeepAlive(&objectName)
+	runtime.KeepAlive(&attributes)
+	runtime.KeepAlive(&ioStatus)
+	runtime.KeepAlive(security)
 	if err != nil {
 		return windows.InvalidHandle, false, fmt.Errorf("open state file relative to directory handle: %w", err)
 	}
