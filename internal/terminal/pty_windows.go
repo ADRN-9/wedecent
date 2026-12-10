@@ -20,10 +20,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const (
-	procThreadAttributePseudoConsole = 0x00020016
-	createRestrictedTokenDisableMaxPrivilege = 0x00000001
-)
+const procThreadAttributePseudoConsole = 0x00020016
 
 var (
 	brokerProtectionOnce sync.Once
@@ -430,19 +427,32 @@ func createRestrictedTerminalToken() (windows.Token, *windows.SID, *windows.SID,
 	}
 	restrictedPtr = uintptr(unsafe.Pointer(&restricted[0]))
 
+	// DISABLE_MAX_PRIVILEGE only disables privileges; a child can re-enable
+	// existing privileges with AdjustTokenPrivileges. Delete broker privileges
+	// instead, retaining only SeChangeNotifyPrivilege.
+	privilegesToDelete, err := terminalPrivilegesToDelete(processToken)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	var privilegesToDeletePtr uintptr
+	if len(privilegesToDelete) > 0 {
+		privilegesToDeletePtr = uintptr(unsafe.Pointer(&privilegesToDelete[0]))
+	}
+
 	var restrictedToken windows.Token
 	result, _, callErr := procCreateRestrictedToken.Call(
 		uintptr(processToken),
-		createRestrictedTokenDisableMaxPrivilege,
+		0,
 		uintptr(len(disabled)),
 		disabledPtr,
-		0,
-		0,
+		uintptr(len(privilegesToDelete)),
+		privilegesToDeletePtr,
 		uintptr(len(restricted)),
 		restrictedPtr,
 		uintptr(unsafe.Pointer(&restrictedToken)),
 	)
 	runtime.KeepAlive(disabled)
+	runtime.KeepAlive(privilegesToDelete)
 	runtime.KeepAlive(restricted)
 	if result == 0 {
 		if callErr != syscall.Errno(0) {
@@ -486,6 +496,40 @@ func tokenHasEnabledGroup(groups *windows.Tokengroups, sid *windows.SID) bool {
 		}
 	}
 	return false
+}
+
+func terminalPrivilegesToDelete(token windows.Token) ([]windows.LUIDAndAttributes, error) {
+	buffer := make([]byte, 64*1024)
+	var returned uint32
+	if err := windows.GetTokenInformation(
+		token,
+		windows.TokenPrivileges,
+		&buffer[0],
+		uint32(len(buffer)),
+		&returns,
+	); err != nil {
+		return nil, fmt.Errorf("read broker token privileges: %w", err)
+	}
+	if returned < uint32(unsafe.Sizeof(windows.Tokenprivileges{})) || returned > uint32(len(buffer)) {
+		return nil, errors.New("broker token privilege information has an invalid size")
+	}
+	privileges := (*windows.Tokenprivileges)(unsafe.Pointer(&buffer[0]))
+	changeNotifyName, err := windows.UTF16PtrFromString("SeChangeNotifyPrivilege")
+	if err != nil {
+		return nil, err
+	}
+	var changeNotify windows.LUID
+	if err := windows.LookupPrivilegeValue(nil, changeNotifyName, &changeNotify); err != nil {
+		return nil, fmt.Errorf("resolve SeChangeNotifyPrivilege: %w", err)
+	}
+	deleteList := make([]windows.LUIDAndAttributes, 0, len(privileges.AllPrivileges()))
+	for _, privilege := range privileges.AllPrivileges() {
+		if privilege.Luid != changeNotify {
+			deleteList = append(deleteList, windows.LUIDAndAttributes{Luid: privilege.Luid})
+		}
+	}
+	runtime.KeepAlive(buffer)
+	return deleteList, nil
 }
 
 func newTerminalIsolationSID() (*windows.SID, error) {
@@ -602,8 +646,8 @@ func verifyRestrictedTerminalToken(token windows.Token, serviceSID, terminalSID,
 		return fmt.Errorf("resolve SeChangeNotifyPrivilege: %w", err)
 	}
 	for _, privilege := range privileges.AllPrivileges() {
-		if privilege.Attributes&windows.SE_PRIVILEGE_ENABLED != 0 && privilege.Luid != changeNotify {
-			return fmt.Errorf("restricted terminal token retains enabled privilege LUID %d:%d", privilege.Luid.HighPart, privilege.Luid.LowPart)
+		if privilege.Luid != changeNotify {
+			return fmt.Errorf("restricted terminal token retains broker privilege LUID %d:%d", privilege.Luid.HighPart, privilege.Luid.LowPart)
 		}
 	}
 	runtime.KeepAlive(privilegeBuffer)
