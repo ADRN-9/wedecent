@@ -124,6 +124,44 @@ public static class WeDecentInstallerNative {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool CreateHardLink(string newName, string existingName, IntPtr securityAttributes);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(
+        string sddl, uint revision, out IntPtr descriptor, out uint size);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ConvertSecurityDescriptorToStringSecurityDescriptor(
+        IntPtr descriptor, uint revision, uint information, out IntPtr sddl, out uint size);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetSecurityDescriptorOwner(
+        IntPtr descriptor, out IntPtr owner, out bool defaulted);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetSecurityDescriptorGroup(
+        IntPtr descriptor, out IntPtr group, out bool defaulted);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetSecurityDescriptorDacl(
+        IntPtr descriptor, out bool present, out IntPtr dacl, out bool defaulted);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetSecurityDescriptorControl(
+        IntPtr descriptor, out ushort control, out uint revision);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint SetSecurityInfo(
+        SafeFileHandle handle, uint objectType, uint information,
+        IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern uint GetSecurityInfo(
+        SafeFileHandle handle, uint objectType, uint information,
+        out IntPtr owner, out IntPtr group, out IntPtr dacl,
+        out IntPtr sacl, out IntPtr descriptor);
+
     public static void CreateHardLinkForTest(string newName, string existingName) {
         if (!CreateHardLink(newName, existingName, IntPtr.Zero))
             throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -165,6 +203,115 @@ public static class WeDecentInstallerNative {
                 throw new InvalidOperationException("Refusing reparse-point state entry: " + path);
             return info.VolumeSerialNumber.ToString("X8") + ":" +
                 info.FileIndexHigh.ToString("X8") + info.FileIndexLow.ToString("X8");
+        }
+    }
+
+    private static string FileIdentity(BY_HANDLE_FILE_INFORMATION info) {
+        return info.VolumeSerialNumber.ToString("X8") + ":" +
+            info.FileIndexHigh.ToString("X8") + info.FileIndexLow.ToString("X8");
+    }
+
+    private static string ToSddl(IntPtr descriptor) {
+        IntPtr text;
+        uint length;
+        if (!ConvertSecurityDescriptorToStringSecurityDescriptor(
+            descriptor, 1, 0x7, out text, out length))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            return Marshal.PtrToStringUni(text);
+        } finally {
+            LocalFree(text);
+        }
+    }
+
+    public static string SetSecurityDescriptorByIdentity(
+        string path, string sddl, string expectedIdentity, bool expectDirectory) {
+        const uint FILE_READ_ATTRIBUTES = 0x80;
+        const uint READ_CONTROL = 0x00020000;
+        const uint WRITE_DAC = 0x00040000;
+        const uint WRITE_OWNER = 0x00080000;
+        const uint SHARE_ALL = 0x1 | 0x2 | 0x4;
+        const uint OPEN_EXISTING = 3;
+        const uint OPEN_REPARSE_POINT = 0x00200000;
+        const uint BACKUP_SEMANTICS = 0x02000000;
+        const uint OWNER_SECURITY_INFORMATION = 0x1;
+        const uint GROUP_SECURITY_INFORMATION = 0x2;
+        const uint DACL_SECURITY_INFORMATION = 0x4;
+        const uint UNPROTECTED_DACL_SECURITY_INFORMATION = 0x20000000;
+        const uint PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000;
+        const ushort SE_DACL_PROTECTED = 0x1000;
+        const uint SE_FILE_OBJECT = 1;
+
+        using (SafeFileHandle handle = CreateFile(
+            path, FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+            SHARE_ALL, IntPtr.Zero, OPEN_EXISTING,
+            OPEN_REPARSE_POINT | BACKUP_SEMANTICS, IntPtr.Zero)) {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            BY_HANDLE_FILE_INFORMATION info;
+            if (!GetFileInformationByHandle(handle, out info))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            bool isDirectory = (info.Attributes & 0x10) != 0;
+            if ((info.Attributes & 0x400) != 0 || isDirectory != expectDirectory ||
+                (!isDirectory && info.NumberOfLinks != 1))
+                throw new InvalidOperationException("ACL target type, reparse state, or hard-link count changed: " + path);
+            if (!String.Equals(FileIdentity(info), expectedIdentity, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("ACL target file identity changed: " + path);
+
+            IntPtr desiredDescriptor;
+            uint descriptorSize;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptor(
+                sddl, 1, out desiredDescriptor, out descriptorSize))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            try {
+                IntPtr owner, group, dacl;
+                bool ownerDefaulted, groupDefaulted, daclPresent, daclDefaulted;
+                if (!GetSecurityDescriptorOwner(desiredDescriptor, out owner, out ownerDefaulted) || owner == IntPtr.Zero)
+                    throw new InvalidOperationException("ACL descriptor has no owner.");
+                if (!GetSecurityDescriptorGroup(desiredDescriptor, out group, out groupDefaulted))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (!GetSecurityDescriptorDacl(desiredDescriptor, out daclPresent, out dacl, out daclDefaulted) ||
+                    !daclPresent || dacl == IntPtr.Zero)
+                    throw new InvalidOperationException("ACL descriptor has a missing or null DACL.");
+                ushort control;
+                uint revision;
+                if (!GetSecurityDescriptorControl(desiredDescriptor, out control, out revision))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+
+                uint securityInformation = OWNER_SECURITY_INFORMATION |
+                    GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+                securityInformation |= (control & SE_DACL_PROTECTED) != 0
+                    ? PROTECTED_DACL_SECURITY_INFORMATION
+                    : UNPROTECTED_DACL_SECURITY_INFORMATION;
+                uint setResult = SetSecurityInfo(
+                    handle, SE_FILE_OBJECT, securityInformation,
+                    owner, group, dacl, IntPtr.Zero);
+                if (setResult != 0) throw new Win32Exception((int)setResult);
+
+                IntPtr actualOwner, actualGroup, actualDacl, actualSacl, actualDescriptor;
+                uint getResult = GetSecurityInfo(
+                    handle, SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    out actualOwner, out actualGroup, out actualDacl, out actualSacl, out actualDescriptor);
+                if (getResult != 0) throw new Win32Exception((int)getResult);
+                try {
+                    string expected = ToSddl(desiredDescriptor);
+                    string actual = ToSddl(actualDescriptor);
+                    if (!String.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("Applied ACL differs from the requested security descriptor: " + path);
+                    if (!GetFileInformationByHandle(handle, out info) ||
+                        !String.Equals(FileIdentity(info), expectedIdentity, StringComparison.OrdinalIgnoreCase) ||
+                        (info.Attributes & 0x400) != 0 ||
+                        (((info.Attributes & 0x10) != 0) != expectDirectory) ||
+                        (!expectDirectory && info.NumberOfLinks != 1))
+                        throw new InvalidOperationException("ACL target identity or link count changed during update: " + path);
+                    return actual;
+                } finally {
+                    LocalFree(actualDescriptor);
+                }
+            } finally {
+                LocalFree(desiredDescriptor);
+            }
         }
     }
 }
