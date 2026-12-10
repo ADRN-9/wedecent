@@ -238,7 +238,7 @@ function Assert-WeDecentScmIdentity {
 }
 
 if (-not ('WeDecentServiceProcessToken' -as [type])) {
-    Add-Type -TypeDefinition @'
+    $tokenSource = @'
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -296,7 +296,8 @@ public static class WeDecentServiceProcessToken
         }
     }
 }
-'@ -ErrorAction Stop
+'@
+    Add-Type -TypeDefinition $tokenSource -ErrorAction Stop
 }
 
 
