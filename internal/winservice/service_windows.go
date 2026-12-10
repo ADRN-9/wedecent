@@ -527,6 +527,20 @@ func Run(name string, execute func(context.Context) error) error {
 // identity checks. A non-nil preflight runs while the service reports RUNNING
 // with no accepted controls; execute is unreachable until preflight succeeds.
 func RunWithPreflight(name string, preflight func() error, execute func(context.Context) error) error {
+	if execute == nil {
+		return errors.New("Windows service execute callback is required")
+	}
+	return RunWithPreflightReady(name, preflight, func(ctx context.Context, ready func() error) error {
+		if err := ready(); err != nil {
+			return err
+		}
+		return execute(ctx)
+	})
+}
+
+// RunWithPreflightReady keeps the service START_PENDING until execute reports
+// that its application-specific initialization has completed successfully.
+func RunWithPreflightReady(name string, preflight func() error, execute func(context.Context, func() error) error) error {
 	if strings.TrimSpace(name) == "" {
 		return errors.New("Windows service name is required")
 	}
@@ -568,7 +582,7 @@ type serviceRunner struct {
 	name         string
 	namePtr      *uint16
 	preflight    func() error
-	execute      func(context.Context) error
+	execute      func(context.Context, func() error) error
 	statusHandle  uintptr
 	status        serviceStatus
 	cancel        context.CancelFunc
@@ -577,6 +591,7 @@ type serviceRunner struct {
 	reportStatus  func(uintptr, *serviceStatus) error
 	terminal      bool
 	stopRequested bool
+	readyReported bool
 }
 
 var (
@@ -629,11 +644,15 @@ func serviceMain(argc, argv uintptr) uintptr {
 		return 0
 	}
 
-	err = r.execute(ctx)
+	err = r.execute(ctx, r.reportRunning)
 	cancel()
 	r.mu.Lock()
 	stopRequested := r.stopRequested
+	readyReported := r.readyReported
 	r.mu.Unlock()
+	if !readyReported && err == nil {
+		err = errors.New("service execution returned before reporting application readiness")
+	}
 	if stopRequested && errors.Is(err, context.Canceled) {
 		err = nil
 	}
@@ -667,18 +686,16 @@ func runServicePreflight(reportStatus func(uint32, uint32, uint32) error, prefli
 	if reportStatus == nil {
 		return errors.New("SCM service status reporter is required")
 	}
-	if preflight != nil {
-		// Keep the service START_PENDING until its SCM-dispatched process and
-		// configured account have been independently verified.
-		if err := reportStatus(serviceStartPending, 0, 30_000); err != nil {
-			return fmt.Errorf("refresh SCM start-pending state before identity verification: %w", err)
-		}
-		if err := preflight(); err != nil {
-			return fmt.Errorf("SCM service identity preflight: %w", err)
-		}
+	if preflight == nil {
+		return nil
 	}
-	if err := reportStatus(serviceRunning, serviceAcceptStop|serviceAcceptShutdown, 0); err != nil {
-		return fmt.Errorf("report SCM running state after identity verification: %w", err)
+	// Keep the service START_PENDING until its SCM-dispatched process and
+	// configured account have been independently verified.
+	if err := reportStatus(serviceStartPending, 0, 30_000); err != nil {
+		return fmt.Errorf("refresh SCM start-pending state before identity verification: %w", err)
+	}
+	if err := preflight(); err != nil {
+		return fmt.Errorf("SCM service identity preflight: %w", err)
 	}
 	return nil
 }
@@ -693,7 +710,7 @@ func serviceControlHandler(control, _, _, _ uintptr) uintptr {
 	switch uint32(control) {
 	case serviceControlStop, serviceControlShutdown:
 		r.mu.Lock()
-		if r.stopRequested || !serviceControlAccepted(r.status, uint32(control)) || r.terminal {
+		if !r.readyReported || r.stopRequested || !serviceControlAccepted(r.status, uint32(control)) || r.terminal {
 			r.mu.Unlock()
 			return uintptr(serviceErrorCannotAcceptCtrl)
 		}
@@ -747,23 +764,49 @@ func (r *serviceRunner) setStatusLocked(state, accepts, waitHint uint32) error {
 	if state == serviceStopped {
 		return errors.New("use the terminal SCM stop transition")
 	}
+	next := r.status
 	if state == serviceStartPending || state == serviceStopPending {
-		r.status.CheckPoint++
+		next.CheckPoint++
 	} else {
-		r.status.CheckPoint = 0
+		next.CheckPoint = 0
 	}
-	r.status.ServiceType = serviceWin32OwnProcess
-	r.status.CurrentState = state
-	r.status.ControlsAccepted = accepts
-	r.status.WaitHint = waitHint
-	return r.publishStatusLocked()
+	next.ServiceType = serviceWin32OwnProcess
+	next.CurrentState = state
+	next.ControlsAccepted = accepts
+	next.WaitHint = waitHint
+	if err := r.publishStatusLocked(&next); err != nil {
+		// Pending transitions must remain visible internally so controls cannot
+		// be accepted again after a failed STOP_PENDING publication.
+		if state == serviceStartPending || state == serviceStopPending {
+			r.status = next
+		}
+		return err
+	}
+	r.status = next
+	return nil
 }
 
-func (r *serviceRunner) publishStatusLocked() error {
-	if r.reportStatus != nil {
-		return r.reportStatus(r.statusHandle, &r.status)
+func (r *serviceRunner) reportRunning() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.terminal || r.stopRequested {
+		return errors.New("service cannot report readiness after shutdown has begun")
 	}
-	result, _, callErr := procSetServiceStatus.Call(r.statusHandle, uintptr(unsafe.Pointer(&r.status)))
+	if r.status.CurrentState != serviceStartPending {
+		return fmt.Errorf("service cannot report readiness from state %s", stateName(r.status.CurrentState))
+	}
+	if err := r.setStatusLocked(serviceRunning, serviceAcceptStop|serviceAcceptShutdown, 0); err != nil {
+		return err
+	}
+	r.readyReported = true
+	return nil
+}
+
+func (r *serviceRunner) publishStatusLocked(status *serviceStatus) error {
+	if r.reportStatus != nil {
+		return r.reportStatus(r.statusHandle, status)
+	}
+	result, _, callErr := procSetServiceStatus.Call(r.statusHandle, uintptr(unsafe.Pointer(status)))
 	if result == 0 {
 		return winCallError("SetServiceStatus", callErr)
 	}
@@ -776,7 +819,7 @@ func (r *serviceRunner) interrogate() uintptr {
 	if r.statusHandle == 0 || r.terminal {
 		return 0
 	}
-	if err := r.publishStatusLocked(); err != nil {
+	if err := r.publishStatusLocked(&r.status); err != nil {
 		return uintptr(serviceErrorGenFailure)
 	}
 	return 0
@@ -825,7 +868,7 @@ func (r *serviceRunner) setStoppedLocked(err error) error {
 		r.status.Win32ExitCode = serviceErrorSpecific
 		r.status.ServiceSpecificExitCode = serviceSpecificStartupFailure
 	}
-	return r.publishStatusLocked()
+	return r.publishStatusLocked(&r.status)
 }
 
 func (r *serviceRunner) finish(err error) {
