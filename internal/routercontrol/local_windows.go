@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	windowsRouterAdminPipe = `\\\\.\\pipe\\WeDecent.RouterAdmin.v1`
+	windowsRouterAdminPipe = `\\.\pipe\WeDecent.RouterAdmin.v1`
 
 	// FILE_APPEND_DATA aliases FILE_CREATE_PIPE_INSTANCE for named pipes.
 	// Clients receive only the rights needed to exchange bytes and query pipe
