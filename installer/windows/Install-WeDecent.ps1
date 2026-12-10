@@ -622,8 +622,9 @@ function Assert-WeDecentRollbackSddl {
         $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($Sddl)
         if ($null -eq $descriptor.Owner -or
             $null -eq $descriptor.Group -or
-            $null -eq $descriptor.DiscretionaryAcl) {
-            throw 'SDDL must contain owner, group and a non-null DACL.'
+            $null -eq $descriptor.DiscretionaryAcl -or
+            $null -ne $descriptor.SystemAcl) {
+            throw 'SDDL must contain owner, group and a non-null DACL, and must not contain a SACL.'
         }
         $ownerSid = $descriptor.Owner.Value
         $groupSid = $descriptor.Group.Value
@@ -644,18 +645,8 @@ function Assert-WeDecentRollbackSddl {
             'S-1-1-0'
         )
         $broadPrincipals = @('S-1-3-0', 'S-1-5-11', 'S-1-5-32-545', 'S-1-1-0')
-        $forbiddenBroadMask = [uint32](
-            0x00000002 -bor # FILE_WRITE_DATA / FILE_ADD_FILE
-            0x00000004 -bor # FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
-            0x00000010 -bor # FILE_WRITE_EA
-            0x00000040 -bor # FILE_DELETE_CHILD
-            0x00000100 -bor # FILE_WRITE_ATTRIBUTES
-            0x00010000 -bor # DELETE
-            0x00040000 -bor # WRITE_DAC
-            0x00080000 -bor # WRITE_OWNER
-            0x10000000 -bor # GENERIC_ALL
-            0x40000000     # GENERIC_WRITE
-        )
+        # Broad principals may retain read-only access, never data or ACL mutation.
+        $forbiddenBroadMask = [uint32](0x00000002 -bor 0x00000004 -bor 0x00000010 -bor 0x00000040 -bor 0x00000100 -bor 0x00010000 -bor 0x00040000 -bor 0x00080000 -bor 0x10000000 -bor 0x40000000)
         for ($index = 0; $index -lt $descriptor.DiscretionaryAcl.Count; $index++) {
             $ace = $descriptor.DiscretionaryAcl.GetAce($index)
             if ($ace -isnot [Security.AccessControl.CommonAce] -or
