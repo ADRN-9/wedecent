@@ -453,6 +453,10 @@ func runServiceRun(args []string) error {
 		logger := slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelInfo}))
 		slog.SetDefault(logger)
 		logger.Info("service starting", "service", serviceName, "state", cfg.StateDir)
+		if err := progress(); err != nil {
+			logger.Error("service startup progress reporting failed", "error", err)
+			return err
+		}
 		err = runAgentWithReady(ctx, cfg, ready, progress)
 		if err != nil {
 			logger.Error("service stopped with error", "error", err)
