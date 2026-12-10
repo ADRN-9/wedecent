@@ -780,10 +780,7 @@ function Initialize-WeDecentServiceState {
         [Security.AccessControl.AccessControlSections]::Access
 
     $trustedRoot = Join-Path $env:ProgramData 'WeDecent'
-    $null = [IO.Directory]::CreateDirectory($trustedRoot)
     $trustedRoot = [IO.Path]::GetFullPath($trustedRoot).TrimEnd('\', '/')
-    $trustedRootIdentity = Protect-WeDecentMigrationParent -Path $trustedRoot -ServiceSid $ServiceSid
-
     $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
     if (-not $rootFull.StartsWith($trustedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Service state directory must be a descendant of ProgramData\WeDecent.'
@@ -793,7 +790,9 @@ function Initialize-WeDecentServiceState {
         if (-not $parentFull.StartsWith($trustedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
             throw 'Service-state journal parent is outside ProgramData\WeDecent.'
         }
-        $relativeParent = $parentFull.Substring($trustedRoot.Length).TrimStart('\')
+        $null = [IO.Directory]::CreateDirectory($trustedRoot)
+    $trustedRootIdentity = Protect-WeDecentMigrationParent -Path $trustedRoot -ServiceSid $ServiceSid
+    $relativeParent = $parentFull.Substring($trustedRoot.Length).TrimStart('\')
         $cursor = $trustedRoot
         foreach ($component in ($relativeParent -split '\\')) {
             if ([string]::IsNullOrWhiteSpace($component) -or $component -in @('.', '..')) {
@@ -902,17 +901,54 @@ function Initialize-WeDecentServiceState {
     $journalIdentity = Assert-WeDecentJournalFile -Path $journalPath
 
     try {
-        foreach ($plan in $plans) {
+        # Lock every directory before touching files so untrusted users cannot
+        # create new entries during the remainder of the migration.
+        foreach ($plan in @($plans | Where-Object { $_.IsDirectory } | Sort-Object { $_.Path.Length })) {
             Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity -ServiceSid $ServiceSid
             if ((Assert-WeDecentJournalFile -Path $journalPath) -ne $journalIdentity) {
-                throw 'Service-state migration journal was replaced before ACL update.'
+                throw 'Service-state migration journal was replaced before directory ACL update.'
             }
             $target = Assert-WeDecentMigrationTarget -Entry ([pscustomobject]@{
                 path = $plan.Path
                 identity = $plan.Identity
+                isDirectory = $true
+            }) -StateRoot $rootFull
+            Set-WeDecentAclByHandle -Path $target.Path -Sddl $plan.ExpectedSddl -Identity $plan.Identity -IsDirectory:$true
+        }
+
+        # Re-enumerate after all directory DACLs are closed. Any entry added,
+        # removed, replaced or reparse-substituted since preflight aborts.
+        $currentItems = @((Get-Item -LiteralPath $rootFull -Force)) +
+            @(Get-ChildItem -LiteralPath $rootFull -Force -Recurse -ErrorAction Stop)
+        if ($currentItems.Count -ne $plans.Count) {
+            throw 'Service-state tree changed between preflight and directory lockdown.'
+        }
+        $planByPath = @{}
+        foreach ($plan in $plans) { $planByPath[$plan.Path] = $plan }
+        foreach ($current in $currentItems) {
+            $currentPath = [IO.Path]::GetFullPath($current.FullName)
+            if (-not $planByPath.ContainsKey($currentPath)) {
+                throw "Unexpected service-state entry appeared during migration: $currentPath"
+            }
+            $plan = $planByPath[$currentPath]
+            $null = Assert-WeDecentMigrationTarget -Entry ([pscustomobject]@{
+                path = $plan.Path
+                identity = $plan.Identity
                 isDirectory = $plan.IsDirectory
             }) -StateRoot $rootFull
-            Set-WeDecentAclByHandle -Path $target.Path -Sddl $plan.ExpectedSddl -Identity $plan.Identity -IsDirectory:$plan.IsDirectory
+        }
+
+        foreach ($plan in @($plans | Where-Object { -not $_.IsDirectory })) {
+            Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity -ServiceSid $ServiceSid
+            if ((Assert-WeDecentJournalFile -Path $journalPath) -ne $journalIdentity) {
+                throw 'Service-state migration journal was replaced before file ACL update.'
+            }
+            $target = Assert-WeDecentMigrationTarget -Entry ([pscustomobject]@{
+                path = $plan.Path
+                identity = $plan.Identity
+                isDirectory = $false
+            }) -StateRoot $rootFull
+            Set-WeDecentAclByHandle -Path $target.Path -Sddl $plan.ExpectedSddl -Identity $plan.Identity -IsDirectory:$false
         }
 
         foreach ($plan in $plans) {
