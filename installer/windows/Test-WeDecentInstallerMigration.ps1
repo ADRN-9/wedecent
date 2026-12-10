@@ -101,14 +101,15 @@ function Remove-TestMigrationFixtures {
         if (-not $rootItem.PSIsContainer) {
             throw 'Test fixture root exists but is not a directory.'
         }
-        $rootIdentity = Get-WeDecentFileIdentity -Path $Root
+        $removal = Assert-WeDecentSafeRecursiveRemoval -Path $Root
         $journals = @(Get-TestMigrationRecoveryJournals -Root $Root)
         if ($journals.Count -gt 0) {
             Write-Warning "Preserving isolated test fixtures because recovery journals appeared during cleanup: $($journals -join ', ')"
             return $false
         }
-        if ((Get-WeDecentFileIdentity -Path $Root) -ne $rootIdentity) {
-            throw 'Isolated test root identity changed before recursive cleanup.'
+        if ((Get-WeDecentFileIdentity -Path $removal.Path) -ne $removal.Identity -or
+            (Get-WeDecentFileIdentity -Path $removal.ParentPath) -ne $removal.ParentIdentity) {
+            throw 'Isolated test root or parent identity changed before recursive cleanup.'
         }
         Remove-Item -LiteralPath $Root -Force -Recurse -ErrorAction Stop
         if (Test-Path -LiteralPath $Root -ErrorAction Stop) {
@@ -129,6 +130,52 @@ function Remove-TestMigrationFixtures {
         Remove-LocalUser -Name $ServiceAccountName -ErrorAction Stop
     }
     return $true
+}
+
+function Remove-TestMigrationTree {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Root
+    )
+
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/') + '\'
+    $pathFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    if (-not $pathFull.StartsWith($rootFull, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing test fixture deletion outside the isolated root: $pathFull"
+    }
+
+    $journals = @(Get-TestMigrationRecoveryJournals -Root $Root)
+    if ($journals.Count -gt 0) {
+        throw "Refusing recursive fixture deletion while recovery journals remain: $($journals -join ', ')"
+    }
+
+    $item = $null
+    try {
+        $item = Get-Item -LiteralPath $pathFull -Force -ErrorAction Stop
+    } catch {
+        if ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+            return
+        }
+        throw
+    }
+    if (-not $item.PSIsContainer) {
+        throw "Test fixture cleanup target is not a directory: $pathFull"
+    }
+
+    $removal = Assert-WeDecentSafeRecursiveRemoval -Path $pathFull
+    $journals = @(Get-TestMigrationRecoveryJournals -Root $Root)
+    if ($journals.Count -gt 0) {
+        throw "Recovery journal appeared before fixture deletion: $($journals -join ', ')"
+    }
+    if ((Get-WeDecentFileIdentity -Path $removal.Path) -ne $removal.Identity -or
+        (Get-WeDecentFileIdentity -Path $removal.ParentPath) -ne $removal.ParentIdentity) {
+        throw "Test fixture identity changed immediately before recursive deletion: $pathFull"
+    }
+
+    Remove-Item -LiteralPath $pathFull -Force -Recurse -ErrorAction Stop
+    if (Test-Path -LiteralPath $pathFull -ErrorAction Stop) {
+        throw "Test fixture directory remains after cleanup: $pathFull"
+    }
 }
 
 function Invoke-TestActualInstallerCatch([string]$Message) {
@@ -429,7 +476,7 @@ try {
     Assert-Throws {
         Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
     } 'Recovery accepted a replaced default trusted root.'
-    Remove-Item -LiteralPath $trustedRoot -Force -Recurse -ErrorAction Stop
+    Remove-TestMigrationTree -Path $trustedRoot -Root $testProgramData
     Move-Item -LiteralPath $movedTrustedRoot -Destination $trustedRoot -ErrorAction Stop
 
     # Consistency-status failures are fail-closed even when the path is invalid.
@@ -576,12 +623,15 @@ try {
     Assert-Throws {
         Restore-WeDecentServiceStateAclJournal -JournalPath $replaceJournal -StateRoot $replaceState -ParentIdentity $replaceParentIdentity -ServiceSid $serviceSid
     } 'Recovery accepted a replaced journal parent directory.'
-    Remove-Item -LiteralPath $replaceParent -Force -Recurse
-    Remove-Item -LiteralPath $movedParent -Force -Recurse
+    # This is an intentionally rejected tampered journal fixture, not pending recovery.
+    $movedJournalPath = Join-Path $movedParent '.wedecent-state-acl-migration.json'
+    Remove-Item -LiteralPath $movedJournalPath -Force -ErrorAction Stop
+    Remove-TestMigrationTree -Path $replaceParent -Root $testProgramData
+    Remove-TestMigrationTree -Path $movedParent -Root $testProgramData
 
     # Remove earlier fixture trees before exercising cleanup of a newly created install root.
-    Remove-Item -LiteralPath $stateRoot -Recurse -Force -ErrorAction Stop
-    Remove-Item -LiteralPath $nestedParent -Recurse -Force -ErrorAction Stop
+    Remove-TestMigrationTree -Path $stateRoot -Root $testProgramData
+    Remove-TestMigrationTree -Path $nestedParent -Root $testProgramData
 
     # Fail migration and its ACL rollback, then execute the actual installer catch.
     $freshParentExisted = Test-Path -LiteralPath $freshParent
@@ -725,7 +775,7 @@ try {
         Assert-WeDecentSafeRecursiveRemoval -Path $cleanupGuardRoot
     } 'Recursive state cleanup accepted a hard-linked file.'
     Remove-Item -LiteralPath $cleanupGuardAlias -Force -ErrorAction Stop
-    Remove-Item -LiteralPath $cleanupGuardRoot -Force -Recurse -ErrorAction Stop
+    Remove-TestMigrationTree -Path $cleanupGuardRoot -Root $testProgramData
 
     $cleanupReparseRoot = Join-Path $trustedRoot 'recursive-cleanup-reparse'
     $null = [IO.Directory]::CreateDirectory($cleanupReparseRoot)
@@ -736,7 +786,7 @@ try {
         Assert-WeDecentSafeRecursiveRemoval -Path $cleanupReparseRoot
     } 'Recursive state cleanup accepted a reparse point.'
     & $env:ComSpec /c ('rmdir "' + $cleanupJunction + '"') | Out-Null
-    Remove-Item -LiteralPath $cleanupReparseRoot -Force -Recurse -ErrorAction Stop
+    Remove-TestMigrationTree -Path $cleanupReparseRoot -Root $testProgramData
 
     # Execute the same installer catch after successful recovery; state and identity can now be removed.
     $script:InstallerCatchRollbackFailureObserved = $false
