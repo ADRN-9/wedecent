@@ -46,6 +46,24 @@ func TestServiceMainNameRejectsMissingArguments(t *testing.T) {
 	}
 }
 
+
+func TestServiceMainNameRejectsNullAndEmptySCMName(t *testing.T) {
+	nullArgv := [1]*uint16{nil}
+	if _, err := serviceMainServiceName(1, uintptr(unsafe.Pointer(&nullArgv[0]))); err == nil {
+		t.Fatal("null SCM service-name pointer was accepted")
+	}
+	empty, err := windows.UTF16PtrFromString("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyArgv := [1]*uint16{empty}
+	if _, err := serviceMainServiceName(1, uintptr(unsafe.Pointer(&emptyArgv[0]))); err == nil {
+		t.Fatal("empty SCM service name was accepted")
+	}
+	runtime.KeepAlive(nullArgv)
+	runtime.KeepAlive(emptyArgv)
+}
+
 func TestValidateServiceMainNameRejectsSubstitution(t *testing.T) {
 	if err := validateServiceMainName("wedecentagent", testServiceName); err != nil {
 		t.Fatalf("case-insensitive SCM service name rejected: %v", err)
@@ -59,15 +77,13 @@ func TestValidateServiceMainNameRejectsSubstitution(t *testing.T) {
 }
 
 func TestRunServicePreflightKeepsStartPendingUntilIdentitySucceeds(t *testing.T) {
-	type statusCall struct {
-		state    uint32
-		controls uint32
-		waitHint uint32
-	}
 	var events []string
-	var statuses []statusCall
-	report := func(state, controls, waitHint uint32) error {
-		statuses = append(statuses, statusCall{state: state, controls: controls, waitHint: waitHint})
+	var statuses []uint32
+	report := func(state, controls, _ uint32) error {
+		statuses = append(statuses, state)
+		if controls != 0 {
+			t.Fatalf("controls %#x accepted during identity preflight", controls)
+		}
 		events = append(events, "status")
 		return nil
 	}
@@ -78,15 +94,11 @@ func TestRunServicePreflightKeepsStartPendingUntilIdentitySucceeds(t *testing.T)
 	if err := runServicePreflight(report, preflight); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(events, []string{"status", "identity", "status"}) {
+	if !reflect.DeepEqual(events, []string{"status", "identity"}) {
 		t.Fatalf("callback order = %v", events)
 	}
-	want := []statusCall{
-		{state: serviceStartPending, controls: 0, waitHint: 30_000},
-		{state: serviceRunning, controls: serviceAcceptStop | serviceAcceptShutdown, waitHint: 0},
-	}
-	if !reflect.DeepEqual(statuses, want) {
-		t.Fatalf("SCM status sequence = %#v, want %#v", statuses, want)
+	if !reflect.DeepEqual(statuses, []uint32{serviceStartPending}) {
+		t.Fatalf("SCM status sequence = %v, want START_PENDING only", statuses)
 	}
 }
 
@@ -138,29 +150,61 @@ func TestRunServicePreflightStatusFailureSkipsIdentity(t *testing.T) {
 	}
 }
 
-func TestRunServicePreflightRunningStatusFailureReturnsError(t *testing.T) {
+func TestServiceRunnerReportsRunningOnlyAfterReadyCallback(t *testing.T) {
+	var reported []serviceStatus
+	runner := &serviceRunner{
+		statusHandle: 1,
+		status: serviceStatus{
+			ServiceType:  serviceWin32OwnProcess,
+			CurrentState: serviceStartPending,
+		},
+		reportStatus: func(_ uintptr, status *serviceStatus) error {
+			reported = append(reported, *status)
+			return nil
+		},
+	}
+	if serviceReady(runner.status) {
+		t.Fatal("START_PENDING was considered ready")
+	}
+	if runner.readyReported {
+		t.Fatal("service marked ready before application initialization")
+	}
+	if err := runner.reportRunning(); err != nil {
+		t.Fatal(err)
+	}
+	if !runner.readyReported || len(reported) != 1 || !serviceReady(reported[0]) {
+		t.Fatalf("ready transition = ready:%v statuses:%#v", runner.readyReported, reported)
+	}
+}
+
+func TestServiceRunnerReadyPublicationFailureKeepsStartPending(t *testing.T) {
 	statusErr := errors.New("SetServiceStatus RUNNING failed")
-	var states []uint32
-	identityCalled := false
-	report := func(state, _, _ uint32) error {
-		states = append(states, state)
-		if state == serviceRunning {
-			return statusErr
-		}
-		return nil
+	var reported []serviceStatus
+	runner := &serviceRunner{
+		statusHandle: 1,
+		status: serviceStatus{
+			ServiceType:  serviceWin32OwnProcess,
+			CurrentState: serviceStartPending,
+		},
+		reportStatus: func(_ uintptr, status *serviceStatus) error {
+			reported = append(reported, *status)
+			if status.CurrentState == serviceRunning {
+				return statusErr
+			}
+			return nil
+		},
 	}
-	err := runServicePreflight(report, func() error {
-		identityCalled = true
-		return nil
-	})
-	if !errors.Is(err, statusErr) {
-		t.Fatalf("status error = %v, want %v", err, statusErr)
+	if err := runner.reportRunning(); !errors.Is(err, statusErr) {
+		t.Fatalf("ready status error = %v, want %v", err, statusErr)
 	}
-	if !identityCalled {
-		t.Fatal("identity callback did not run before RUNNING status publication")
+	if runner.readyReported || runner.status.CurrentState != serviceStartPending {
+		t.Fatalf("failed ready publication changed internal state: ready=%v state=%d", runner.readyReported, runner.status.CurrentState)
 	}
-	if !reflect.DeepEqual(states, []uint32{serviceStartPending, serviceRunning}) {
-		t.Fatalf("SCM status sequence = %v, want START_PENDING then failed RUNNING publication", states)
+	if got := runner.interrogate(); got != 0 {
+		t.Fatalf("INTERROGATE returned %d", got)
+	}
+	if len(reported) != 2 || reported[1].CurrentState != serviceStartPending {
+		t.Fatalf("INTERROGATE published stale readiness: %#v", reported)
 	}
 }
 
@@ -271,6 +315,7 @@ func TestServiceControlHandlerRejectsStopAndShutdownUntilIdentityVerified(t *tes
 			runner.mu.Lock()
 			runner.status.CurrentState = serviceRunning
 			runner.status.ControlsAccepted = serviceAcceptStop | serviceAcceptShutdown
+			runner.readyReported = true
 			runner.mu.Unlock()
 			if got := serviceControlHandler(uintptr(tc.control), 0, 0, 0); got != 0 {
 				t.Fatalf("verified control %s returned %d, want success", tc.name, got)
@@ -299,6 +344,7 @@ func TestServiceControlHandlerSerializesInterrogateWithStop(t *testing.T) {
 			CurrentState:     serviceRunning,
 			ControlsAccepted: serviceAcceptStop | serviceAcceptShutdown,
 		},
+		readyReported: true,
 		cancel: func() {},
 		reportStatus: func(_ uintptr, status *serviceStatus) error {
 			snapshot := *status
@@ -353,7 +399,7 @@ func TestServiceRunnerReportsStoppedOnceAndNeverPublishesAfterward(t *testing.T)
 	if err := runner.setStatus(serviceStartPending, 0, 30_000); err != nil {
 		t.Fatal(err)
 	}
-	if err := runner.setStatus(serviceRunning, serviceAcceptStop|serviceAcceptShutdown, 0); err != nil {
+	if err := runner.reportRunning(); err != nil {
 		t.Fatal(err)
 	}
 	runner.stop(errors.New("identity initialization failed"))
