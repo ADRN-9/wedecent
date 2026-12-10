@@ -1596,6 +1596,78 @@ function Invoke-RollbackStep {
     }
 }
 
+function Test-WeDecentServiceStateRecoveryPending {
+    param(
+        [Parameter(Mandatory = $true)][string]$StateDir,
+        [string]$FailureMessage = ''
+    )
+    if ($FailureMessage -match '(?i)(journal|rollback (?:failed|remains|did not complete))') { return $true }
+    try {
+        $stateFull = [IO.Path]::GetFullPath($StateDir).TrimEnd('\', '/')
+        $stateParent = Split-Path -Parent $stateFull
+        $journalPath = Join-Path $stateParent '.wedecent-state-acl-migration.json'
+        return [bool](Test-Path -LiteralPath $journalPath -ErrorAction Stop)
+    } catch {
+        Write-Warning "Cannot establish service-state recovery status for '$StateDir'; preserving state and service identity: $($_.Exception.Message)"
+        return $true
+    }
+}
+
+function Invoke-WeDecentFreshInstallStateCleanup {
+    param(
+        [Parameter(Mandatory = $true)][string]$StateDir,
+        [Parameter(Mandatory = $true)][bool]$StateExisted,
+        [Parameter(Mandatory = $true)][bool]$StateParentExisted,
+        [Parameter(Mandatory = $true)][bool]$StateInitializationComplete,
+        [Parameter(Mandatory = $true)][bool]$CreatedAccount,
+        [Parameter(Mandatory = $true)][string]$ServiceAccountName,
+        [string]$ServiceAccountSid = '',
+        [string]$FailureMessage = ''
+    )
+
+    $recoveryPending = Test-WeDecentServiceStateRecoveryPending -StateDir $StateDir -FailureMessage $FailureMessage
+    $stateCleanupComplete = $true
+    if ($recoveryPending) {
+        Write-Warning "Preserving service-state directory '$StateDir' and its recovery material."
+    } elseif (-not $StateExisted) {
+        try {
+            Remove-Item -LiteralPath $StateDir -Recurse -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $StateDir -ErrorAction Stop) { throw 'Installer-created state directory remains after cleanup.' }
+        } catch {
+            $stateCleanupComplete = $false
+            Write-Warning "Cannot safely remove installer-created state directory '$StateDir': $($_.Exception.Message)"
+        }
+        if (-not $StateParentExisted -and $stateCleanupComplete) {
+            $stateParent = Split-Path -Parent ([IO.Path]::GetFullPath($StateDir))
+            try {
+                Remove-EmptyDirectory -Path $stateParent
+                if (Test-Path -LiteralPath $stateParent -ErrorAction Stop) {
+                    $remaining = Get-ChildItem -LiteralPath $stateParent -Force -ErrorAction Stop | Select-Object -First 1
+                    if ($remaining) { throw 'Installer-created state parent contains unexpected recovery material.' }
+                }
+            } catch {
+                $stateCleanupComplete = $false
+                Write-Warning "Cannot establish cleanup of installer-created state parent '$stateParent': $($_.Exception.Message)"
+            }
+        }
+    }
+
+    $preserveServiceIdentity = $recoveryPending -or
+        ($StateExisted -and $StateInitializationComplete) -or
+        (-not $stateCleanupComplete)
+    if ($CreatedAccount) {
+        if ($preserveServiceIdentity) {
+            Write-Warning "Preserving installer-created service identity '$ServiceAccountName' (SID '$ServiceAccountSid') because state may still depend on it."
+            Write-Warning "Its generated password was not persisted. After recovery, reset the password and use -AdoptExistingServiceAccount with an explicit PSCredential for a later installer retry."
+        } else {
+            Invoke-RollbackStep 'remove installer-created service account' {
+                Remove-LocalUser -Name $ServiceAccountName -ErrorAction Stop
+            }
+        }
+    }
+    return $preserveServiceIdentity
+}
+
 Assert-Administrator
 if ([string]::IsNullOrWhiteSpace($BundlePath)) { $BundlePath = $PSScriptRoot }
 if ([string]::IsNullOrWhiteSpace($BundlePath)) { throw 'Cannot determine installer bundle path.' }
@@ -1703,6 +1775,7 @@ if ($service) {
     $stateExisted = Test-Path -LiteralPath $StateDir -PathType Container
     $createdAccount = $false
     $hadLogonRight = $false
+    $stateInitializationComplete = $false
     $originalMachinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $managed = $false
     $password = $null
@@ -1753,6 +1826,7 @@ if ($service) {
         # Provision or migrate state before the service starts, using a fixed
         # owner and an explicit DACL for the dedicated service identity.
         Initialize-WeDecentServiceState -Path $StateDir -ServiceSid $localUser.SID.Value
+        $stateInitializationComplete = $true
 
         Install-Binaries -SourceDirectory $BundlePath -Destinations $binaryDestinations -AttemptedNames $attemptedBinaryNames -OriginalState $binaryOriginalState
         Assert-InstalledBinaries -Destinations $binaryDestinations
@@ -1788,16 +1862,6 @@ if ($service) {
                 [Environment]::SetEnvironmentVariable('Path', $originalMachinePath, 'Machine')
             }
         }
-        if (-not $stateExisted) {
-            Invoke-RollbackStep 'remove installer-created state directory' {
-                Remove-Item -LiteralPath $StateDir -Recurse -Force -ErrorAction Stop
-            }
-            if (-not $stateParentExisted) {
-                Invoke-RollbackStep 'remove empty installer-created state parent' {
-                    Remove-EmptyDirectory -Path $stateParent
-                }
-            }
-        }
         if (-not $installDirExisted) {
             Invoke-RollbackStep 'remove empty installer-created install directory' {
                 Remove-EmptyDirectory -Path $InstallDir
@@ -1808,11 +1872,7 @@ if ($service) {
                 Set-ServiceLogonRight -Sid $localUser.SID.Value -Present $false
             }
         }
-        if ($createdAccount) {
-            Invoke-RollbackStep 'remove installer-created service account' {
-                Remove-LocalUser -Name $ServiceAccountName -ErrorAction Stop
-            }
-        }
+        $null = Invoke-WeDecentFreshInstallStateCleanup -StateDir $StateDir -StateExisted $stateExisted -StateParentExisted $stateParentExisted -StateInitializationComplete $stateInitializationComplete -CreatedAccount $createdAccount -ServiceAccountName $ServiceAccountName -ServiceAccountSid $(if ($localUser) { $localUser.SID.Value } else { '' }) -FailureMessage $failed.Exception.Message
         throw "Fresh installation failed; rollback was attempted: $($failed.Exception.Message)"
     }
 }

@@ -18,6 +18,113 @@ function Assert-Throws([scriptblock]$Action, [string]$Message) {
     Assert-True $threw $Message
 }
 
+function Assert-TestProtectedMigrationParent([string]$Path, [string]$ServiceSid) {
+    $identity = Get-WeDecentFileIdentity -Path $Path
+    $sddl = [WeDecentInstallerNative]::GetSecurityDescriptorByIdentity($Path, $identity, $true)
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    Assert-True ($descriptor.Owner.Value -eq 'S-1-5-32-544') "Trusted parent owner is not BUILTIN\Administrators: $Path"
+    Assert-True ($descriptor.Group.Value -eq 'S-1-5-32-544') "Trusted parent group is not BUILTIN\Administrators: $Path"
+    Assert-True (($descriptor.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -ne 0) "Trusted parent DACL is not protected: $Path"
+
+    $serviceRead = [uint32](
+        [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
+        [Security.AccessControl.FileSystemRights]::ReadPermissions
+    )
+    $expectedRights = @{}
+    $expectedRights['S-1-5-18'] = [uint32][Security.AccessControl.FileSystemRights]::FullControl
+    $expectedRights['S-1-5-32-544'] = [uint32][Security.AccessControl.FileSystemRights]::FullControl
+    $expectedRights[$ServiceSid] = $serviceRead
+    Assert-True ($descriptor.DiscretionaryAcl.Count -eq $expectedRights.Count) "Trusted parent DACL has an unexpected ACE count: $Path"
+    $seen = @{}
+    foreach ($ace in $descriptor.DiscretionaryAcl) {
+        Assert-True ($ace -is [Security.AccessControl.CommonAce]) "Trusted parent DACL contains a non-canonical ACE: $Path"
+        Assert-True (-not $ace.IsCallback) "Trusted parent DACL contains a callback ACE: $Path"
+        Assert-True ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed) "Trusted parent DACL contains a non-allow ACE: $Path"
+        Assert-True ($ace.AceFlags -eq [Security.AccessControl.AceFlags]::None) "Trusted parent ACE has unexpected inheritance flags: $Path"
+        $sid = $ace.SecurityIdentifier.Value
+        Assert-True ($expectedRights.ContainsKey($sid)) "Trusted parent DACL contains an unexpected SID: $sid"
+        Assert-True (-not $seen.ContainsKey($sid)) "Trusted parent DACL duplicates SID: $sid"
+        Assert-True ([uint32]$ace.AccessMask -eq $expectedRights[$sid]) "Trusted parent DACL has incorrect rights for SID $sid"
+        $seen[$sid] = $true
+    }
+    Assert-True ($seen.Count -eq $expectedRights.Count) "Trusted parent DACL is missing a required SID: $Path"
+    Assert-True ((Get-WeDecentFileIdentity -Path $Path) -eq $identity) "Trusted parent identity changed during ACL verification: $Path"
+    return $identity
+}
+
+function Assert-TestStateRootAcl([string]$Path, [string]$ServiceSid) {
+    $identity = Get-WeDecentFileIdentity -Path $Path
+    $sddl = [WeDecentInstallerNative]::GetSecurityDescriptorByIdentity($Path, $identity, $true)
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    Assert-True ($descriptor.Owner.Value -eq 'S-1-5-32-544') "State root owner is not BUILTIN\Administrators: $Path"
+    Assert-True ($descriptor.Group.Value -eq 'S-1-5-32-544') "State root group is not BUILTIN\Administrators: $Path"
+    Assert-True (($descriptor.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -ne 0) "State root DACL is not protected: $Path"
+
+    $inherit = [Security.AccessControl.AceFlags]::ObjectInherit -bor [Security.AccessControl.AceFlags]::ContainerInherit
+    $expected = @{}
+    $expected['S-1-3-4'] = @{ Rights = [uint32][Security.AccessControl.FileSystemRights]::ReadPermissions; Flags = $inherit }
+    $expected['S-1-5-18'] = @{ Rights = [uint32][Security.AccessControl.FileSystemRights]::FullControl; Flags = $inherit }
+    $expected['S-1-5-32-544'] = @{ Rights = [uint32][Security.AccessControl.FileSystemRights]::FullControl; Flags = $inherit }
+    $expected[$ServiceSid] = @{ Rights = [uint32][Security.AccessControl.FileSystemRights]::FullControl; Flags = $inherit }
+    Assert-True ($descriptor.DiscretionaryAcl.Count -eq $expected.Count) "State root DACL has an unexpected ACE count: $Path"
+    $seen = @{}
+    foreach ($ace in $descriptor.DiscretionaryAcl) {
+        Assert-True ($ace -is [Security.AccessControl.CommonAce]) "State root DACL contains a non-canonical ACE: $Path"
+        Assert-True (-not $ace.IsCallback) "State root DACL contains a callback ACE: $Path"
+        Assert-True ($ace.AceQualifier -eq [Security.AccessControl.AceQualifier]::AccessAllowed) "State root DACL contains a non-allow ACE: $Path"
+        $sid = $ace.SecurityIdentifier.Value
+        Assert-True ($expected.ContainsKey($sid)) "State root DACL contains an unexpected SID: $sid"
+        Assert-True (-not $seen.ContainsKey($sid)) "State root DACL duplicates SID: $sid"
+        Assert-True ($ace.AceFlags -eq $expected[$sid].Flags) "State root ACE has incorrect inheritance flags for SID $sid"
+        Assert-True ([uint32]$ace.AccessMask -eq $expected[$sid].Rights) "State root ACE has incorrect rights for SID $sid"
+        $seen[$sid] = $true
+    }
+    Assert-True ($seen.Count -eq $expected.Count) "State root DACL is missing a required SID: $Path"
+    Assert-True ((Get-WeDecentFileIdentity -Path $Path) -eq $identity) "State root identity changed during ACL verification: $Path"
+}
+
+function Assert-TestServiceTokenAccess([string]$ParentPath, [string]$StateRoot, [PSCredential]$Credential) {
+    $probeScript = Join-Path $StateRoot ('.service-token-probe-' + [Guid]::NewGuid().ToString('N') + '.ps1')
+    $probeParent = $ParentPath.Replace("'", "''")
+    $probeState = $StateRoot.Replace("'", "''")
+    $probeSource = @'
+$ErrorActionPreference = 'Stop'
+try {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Migration service identity unexpectedly has an administrator token.'
+    }
+    Get-ChildItem -LiteralPath '__PARENT__' -Force | Out-Null
+    $parentProbe = Join-Path '__PARENT__' ('service-write-' + [Guid]::NewGuid().ToString('N'))
+    $writeDenied = $false
+    try {
+        [IO.File]::WriteAllText($parentProbe, 'unexpected')
+    } catch [UnauthorizedAccessException] {
+        $writeDenied = $true
+    }
+    if (-not $writeDenied) { throw 'Service token unexpectedly wrote to the protected parent.' }
+
+    $stateProbe = Join-Path '__STATE__' ('service-write-' + [Guid]::NewGuid().ToString('N'))
+    [IO.File]::WriteAllText($stateProbe, 'service-token')
+    if ([IO.File]::ReadAllText($stateProbe) -ne 'service-token') { throw 'Service token could not read its state file.' }
+    Remove-Item -LiteralPath $stateProbe -Force -ErrorAction Stop
+    exit 0
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+'@
+    $probeSource = $probeSource.Replace('__PARENT__', $probeParent).Replace('__STATE__', $probeState)
+    [IO.File]::WriteAllText($probeScript, $probeSource, [Text.UTF8Encoding]::new($false))
+    $childPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $process = Start-Process -FilePath $childPowerShell -Credential $Credential -LoadUserProfile -WorkingDirectory $StateRoot -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $probeScript + '"')) -Wait -PassThru
+    Remove-Item -LiteralPath $probeScript -Force -ErrorAction Stop
+    if ($process.ExitCode -ne 0) {
+        throw "Effective service-token access check failed for state root '$StateRoot' (exit=$($process.ExitCode))."
+    }
+}
+
 function New-TestJournalEntry([string]$Path) {
     $attributes = [IO.File]::GetAttributes($Path)
     $isDirectory = ($attributes -band [IO.FileAttributes]::Directory) -ne 0
@@ -72,6 +179,8 @@ function Set-TestPrivateFileAcl([string]$Path) {
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 Assert-True $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) 'Run this isolated installer migration test elevated.'
+$installerSid = $identity.User.Value
+Import-Module Microsoft.PowerShell.LocalAccounts -ErrorAction Stop
 
 $installerPath = Join-Path $PSScriptRoot 'Install-WeDecent.ps1'
 $tokens = $null
@@ -95,12 +204,97 @@ $trustedRoot = Join-Path $testProgramData 'WeDecent'
 $stateRoot = Join-Path $trustedRoot 'agent'
 $parent = Split-Path -Parent $stateRoot
 $journalPath = Join-Path $parent '.wedecent-state-acl-migration.json'
-$serviceSid = $identity.User.Value
+$nestedParent = Join-Path $trustedRoot 'nested'
+$nestedStateRoot = Join-Path $nestedParent 'agent'
+$replaceParent = Join-Path $trustedRoot 'replace-parent'
+$replaceState = Join-Path $replaceParent 'agent'
+$replaceJournal = Join-Path $replaceParent '.wedecent-state-acl-migration.json'
+$freshParent = Join-Path $trustedRoot 'fresh-install-recovery'
+$freshStateRoot = Join-Path $freshParent 'agent'
+$freshJournalPath = Join-Path $freshParent '.wedecent-state-acl-migration.json'
+$serviceAccountName = 'WdMig' + [Guid]::NewGuid().ToString('N').Substring(0, 10)
+$serviceUser = $null
+$servicePassword = $null
+$servicePasswordText = $null
+$serviceCredential = $null
+$serviceSid = ''
+$parentIdentity = ''
+$nestedParentIdentity = ''
+$capturedParentIdentities = @{}
+$originalRestore = $null
 
 try {
     $null = [IO.Directory]::CreateDirectory($testProgramData)
-    Initialize-WeDecentServiceState -Path $stateRoot -ServiceSid $serviceSid
-    $parentIdentity = Get-WeDecentFileIdentity -Path $parent
+    $randomPasswordBytes = New-Object byte[] 32
+    $randomGenerator = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $randomGenerator.GetBytes($randomPasswordBytes)
+        $servicePasswordText = [Convert]::ToBase64String($randomPasswordBytes) + 'aA1!'
+    } finally {
+        $randomGenerator.Dispose()
+        [Array]::Clear($randomPasswordBytes, 0, $randomPasswordBytes.Length)
+    }
+    $servicePassword = ConvertTo-SecureString $servicePasswordText -AsPlainText -Force
+    $servicePasswordText = $null
+    $serviceUser = New-LocalUser -Name $serviceAccountName -Password $servicePassword -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'WeDecent installer migration regression test'
+    $serviceSid = $serviceUser.SID.Value
+    Assert-True ($serviceSid -ne $installerSid) 'Migration test service identity must differ from the elevated installer identity.'
+    $serviceCredential = [PSCredential]::new(".\$serviceAccountName", $servicePassword)
+
+    # Capture the parent identity supplied to recovery independently for each layout.
+    $originalRestore = (Get-Command Restore-WeDecentServiceStateAclJournal -CommandType Function).ScriptBlock
+    $capturingRestore = {
+        param([string]$JournalPath, [string]$StateRoot, [string]$ParentIdentity, [string]$ServiceSid)
+        $key = [IO.Path]::GetFullPath($StateRoot).TrimEnd('\', '/')
+        $capturedParentIdentities[$key] = $ParentIdentity
+        & $originalRestore -JournalPath $JournalPath -StateRoot $StateRoot -ParentIdentity $ParentIdentity -ServiceSid $ServiceSid
+    }.GetNewClosure()
+    Set-Item -Path Function:\Restore-WeDecentServiceStateAclJournal -Value $capturingRestore
+    try {
+        # Default ProgramData layout. The test script runs with StrictMode Latest.
+        Initialize-WeDecentServiceState -Path $stateRoot -ServiceSid $serviceSid
+        $parentIdentity = Assert-TestProtectedMigrationParent -Path $trustedRoot -ServiceSid $serviceSid
+        Assert-TestStateRootAcl -Path $stateRoot -ServiceSid $serviceSid
+        $defaultKey = [IO.Path]::GetFullPath($stateRoot).TrimEnd('\', '/')
+        Assert-True ($capturedParentIdentities.ContainsKey($defaultKey)) 'Default layout did not pass its parent identity into recovery.'
+        Assert-True ($capturedParentIdentities[$defaultKey] -eq $parentIdentity) 'Default layout did not retain the trusted-root identity for recovery.'
+        Assert-TestServiceTokenAccess -ParentPath $trustedRoot -StateRoot $stateRoot -Credential $serviceCredential
+
+        # Nested ProgramData layout is initialized and checked independently.
+        Initialize-WeDecentServiceState -Path $nestedStateRoot -ServiceSid $serviceSid
+        $nestedParentIdentity = Assert-TestProtectedMigrationParent -Path $nestedParent -ServiceSid $serviceSid
+        Assert-TestStateRootAcl -Path $nestedStateRoot -ServiceSid $serviceSid
+        $nestedKey = [IO.Path]::GetFullPath($nestedStateRoot).TrimEnd('\', '/')
+        Assert-True ($capturedParentIdentities.ContainsKey($nestedKey)) 'Nested layout did not pass its parent identity into recovery.'
+        Assert-True ($capturedParentIdentities[$nestedKey] -eq $nestedParentIdentity) 'Nested layout did not retain its nested-parent identity for recovery.'
+        Assert-TestServiceTokenAccess -ParentPath $nestedParent -StateRoot $nestedStateRoot -Credential $serviceCredential
+    } finally {
+        Set-Item -Path Function:\Restore-WeDecentServiceStateAclJournal -Value $originalRestore
+    }
+
+    # Existing state remains bound to a newly configured service SID after migration succeeds.
+    $null = Invoke-WeDecentFreshInstallStateCleanup -StateDir $stateRoot -StateExisted $true -StateParentExisted $true -StateInitializationComplete $true -CreatedAccount $true -ServiceAccountName $serviceAccountName -ServiceAccountSid $serviceSid -FailureMessage 'Later install step failed after state migration.'
+    Assert-True (Test-Path -LiteralPath $stateRoot) 'Cleanup deleted an existing state root after successful migration.'
+    $retainedMigratedUser = Get-LocalUser -Name $serviceAccountName -ErrorAction Stop
+    Assert-True ($retainedMigratedUser.SID.Value -eq $serviceSid) 'Cleanup removed the service identity still referenced by migrated state.'
+
+    $null = Invoke-WeDecentFreshInstallStateCleanup -StateDir ([string][char]0) -StateExisted $false -StateParentExisted $false -StateInitializationComplete $false -CreatedAccount $true -ServiceAccountName $serviceAccountName -ServiceAccountSid $serviceSid -FailureMessage ''
+    Assert-True (Test-Path -LiteralPath $stateRoot) 'Unknown recovery status deleted existing state.'
+    $failClosedUser = Get-LocalUser -Name $serviceAccountName -ErrorAction Stop
+    Assert-True ($failClosedUser.SID.Value -eq $serviceSid) 'Unknown recovery status removed the service identity.'
+
+    # Replacing the default trusted root must fail against its captured identity.
+    $movedTrustedRoot = "$trustedRoot.moved"
+    Move-Item -LiteralPath $trustedRoot -Destination $movedTrustedRoot -ErrorAction Stop
+    $null = [IO.Directory]::CreateDirectory($trustedRoot)
+    Assert-Throws {
+        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
+    } 'Recovery accepted a replaced default trusted root.'
+    Remove-Item -LiteralPath $trustedRoot -Force -Recurse -ErrorAction Stop
+    Move-Item -LiteralPath $movedTrustedRoot -Destination $trustedRoot -ErrorAction Stop
+
+    # Consistency-status failures are fail-closed even when the path is invalid.
+    Assert-True (Test-WeDecentServiceStateRecoveryPending -StateDir ([string][char]0)) 'Recovery-status path failure did not fail closed.'
 
     # Outside-tree targets must be rejected before any recovery write.
     $outsideFile = Join-Path $testProgramData 'outside-state.json'
@@ -233,11 +427,8 @@ try {
     Remove-Item -LiteralPath $linkedFile -Force
 
     # A replaced journal parent must not be accepted under the old identity.
-    $replaceParent = Join-Path $trustedRoot 'replace-parent'
-    $replaceState = Join-Path $replaceParent 'agent'
     Initialize-WeDecentServiceState -Path $replaceState -ServiceSid $serviceSid
     $replaceParentIdentity = Get-WeDecentFileIdentity -Path $replaceParent
-    $replaceJournal = Join-Path $replaceParent '.wedecent-state-acl-migration.json'
     $replaceRootEntry = New-TestJournalEntry $replaceState
     $null = Write-TestJournal $replaceJournal @($replaceRootEntry)
     $movedParent = "$replaceParent.moved"
@@ -249,19 +440,24 @@ try {
     Remove-Item -LiteralPath $replaceParent -Force -Recurse
     Remove-Item -LiteralPath $movedParent -Force -Recurse
 
-    # An interrupted migration is rolled back from a validated journal.
-    $rollbackFile = Join-Path $stateRoot 'rollback-state.json'
-    [IO.File]::WriteAllText($rollbackFile, 'rollback')
-    $rollbackRootEntry = New-TestJournalEntry $stateRoot
-    $rollbackFileEntry = New-TestJournalEntry $rollbackFile
-    $originalFileSddl = $rollbackFileEntry.sddl
-    Set-TestPrivateFileAcl -Path $rollbackFile
-    $null = Write-TestJournal $journalPath @($rollbackRootEntry, $rollbackFileEntry)
+    # Remove earlier fixture trees before exercising cleanup of a newly created install root.
+    Remove-Item -LiteralPath $stateRoot -Recurse -Force -ErrorAction Stop
+    Remove-Item -LiteralPath $nestedParent -Recurse -Force -ErrorAction Stop
 
-    # Inject a recovery write failure. The journal must remain available for
-    # a later successful retry rather than being discarded.
+    # Failed rollback must survive the fresh-install cleanup boundary.
+    $freshParentExisted = Test-Path -LiteralPath $freshParent
+    $freshStateExisted = Test-Path -LiteralPath $freshStateRoot
+    Initialize-WeDecentServiceState -Path $freshStateRoot -ServiceSid $serviceSid
+    $freshRollbackFile = Join-Path $freshStateRoot 'rollback-state.json'
+    [IO.File]::WriteAllText($freshRollbackFile, 'rollback')
+    $freshRootEntry = New-TestJournalEntry $freshStateRoot
+    $freshFileEntry = New-TestJournalEntry $freshRollbackFile
+    $freshOriginalSddl = $freshFileEntry.sddl
+    Set-TestPrivateFileAcl -Path $freshRollbackFile
+    $null = Write-TestJournal $freshJournalPath @($freshRootEntry, $freshFileEntry)
+
     $originalSetter = (Get-Command Set-WeDecentAclByHandle -CommandType Function).ScriptBlock
-    $targetPath = $rollbackFile
+    $targetPath = $freshRollbackFile
     $injectedSetter = {
         param([string]$Path, [string]$Sddl, [string]$Identity, [bool]$IsDirectory)
         if ($Path -eq $targetPath) { throw 'injected recovery ACL write failure' }
@@ -270,23 +466,65 @@ try {
     Set-Item -Path Function:\Set-WeDecentAclByHandle -Value $injectedSetter
     try {
         Assert-Throws {
-            Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
+            Restore-WeDecentServiceStateAclJournal -JournalPath $freshJournalPath -StateRoot $freshStateRoot -ParentIdentity (Get-WeDecentFileIdentity -Path $freshParent) -ServiceSid $serviceSid
         } 'Recovery failure injection did not fail.'
-        Assert-True (Test-Path -LiteralPath $journalPath) 'Failed recovery removed its journal.'
+        Assert-True (Test-Path -LiteralPath $freshJournalPath) 'Failed rollback removed its recovery journal.'
+
+        $pending = Test-WeDecentServiceStateRecoveryPending -StateDir $freshStateRoot -FailureMessage "Rollback remains journaled at $freshJournalPath"
+        Assert-True $pending 'Failed rollback was not classified as recovery-pending.'
+        $null = Invoke-WeDecentFreshInstallStateCleanup -StateDir $freshStateRoot -StateExisted $freshStateExisted -StateParentExisted $freshParentExisted -StateInitializationComplete $false -CreatedAccount $true -ServiceAccountName $serviceAccountName -ServiceAccountSid $serviceSid -FailureMessage "Rollback remains journaled at $freshJournalPath"
+        Assert-True (Test-Path -LiteralPath $freshStateRoot) 'Fresh-install cleanup deleted state required for recovery.'
+        Assert-True (Test-Path -LiteralPath $freshJournalPath) 'Fresh-install cleanup deleted the retained recovery journal.'
+        $retainedUser = Get-LocalUser -Name $serviceAccountName -ErrorAction Stop
+        Assert-True ($retainedUser.SID.Value -eq $serviceSid) 'Fresh-install cleanup removed or replaced the recovery service identity.'
     } finally {
         Set-Item -Path Function:\Set-WeDecentAclByHandle -Value $originalSetter
     }
 
-    Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity -ServiceSid $serviceSid
-    Assert-True (-not (Test-Path -LiteralPath $journalPath)) 'Successful rollback did not remove the recovery journal.'
+    # A later recovery attempt succeeds; only then may normal cleanup remove state and identity.
+    Restore-WeDecentServiceStateAclJournal -JournalPath $freshJournalPath -StateRoot $freshStateRoot -ParentIdentity (Get-WeDecentFileIdentity -Path $freshParent) -ServiceSid $serviceSid
+    Assert-True (-not (Test-Path -LiteralPath $freshJournalPath)) 'Successful subsequent recovery did not remove the journal.'
     $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
         [Security.AccessControl.AccessControlSections]::Group -bor
         [Security.AccessControl.AccessControlSections]::Access
-    $restoredSddl = (Get-Acl -LiteralPath $rollbackFile).GetSecurityDescriptorSddlForm($sections)
-    Assert-True $restoredSddl.Equals($originalFileSddl, [StringComparison]::OrdinalIgnoreCase) 'Interrupted migration did not restore the original file ACL.'
+    $restoredSddl = (Get-Acl -LiteralPath $freshRollbackFile).GetSecurityDescriptorSddlForm($sections)
+    Assert-True $restoredSddl.Equals($freshOriginalSddl, [StringComparison]::OrdinalIgnoreCase) 'Subsequent recovery did not restore the original file ACL.'
+
+    $null = Invoke-WeDecentFreshInstallStateCleanup -StateDir $freshStateRoot -StateExisted $freshStateExisted -StateParentExisted $freshParentExisted -StateInitializationComplete $false -CreatedAccount $true -ServiceAccountName $serviceAccountName -ServiceAccountSid $serviceSid -FailureMessage 'Later install step failed after verified recovery.'
+    Assert-True (-not (Test-Path -LiteralPath $freshStateRoot)) 'Normal cleanup did not remove state after verified recovery.'
+    Assert-True (-not (Test-Path -LiteralPath $freshParent)) 'Normal cleanup did not remove the empty installer-created state parent.'
+    Assert-True ($null -eq (Get-LocalUser -Name $serviceAccountName -ErrorAction SilentlyContinue)) 'Normal cleanup did not remove the installer-created service account after recovery.'
 
     Write-Host 'WeDecent installer migration security tests PASS'
 } finally {
     $env:ProgramData = $originalProgramData
-    Remove-Item -LiteralPath $testProgramData -Force -Recurse -ErrorAction SilentlyContinue
+    $pendingJournals = [Collections.Generic.List[string]]::new()
+    foreach ($candidate in @($journalPath, $replaceJournal, $freshJournalPath)) {
+        try {
+            if (Test-Path -LiteralPath $candidate -ErrorAction Stop) { $pendingJournals.Add($candidate) }
+        } catch {
+            $pendingJournals.Add($candidate)
+        }
+    }
+    if ($pendingJournals.Count -gt 0) {
+        Write-Warning "Preserving isolated migration fixtures and service identity because recovery material remains or its status is unknown: $($pendingJournals -join ', '). Test root: $testProgramData. Service SID: $serviceSid"
+    } else {
+        try {
+            if (Test-Path -LiteralPath $testProgramData) {
+                Remove-Item -LiteralPath $testProgramData -Force -Recurse -ErrorAction Stop
+            }
+            if ($serviceSid) {
+                $profiles = @(Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop)
+                foreach ($profile in $profiles) {
+                    if ($profile.Loaded) { throw 'Migration test service profile is still loaded; preserving the service identity.' }
+                    Remove-CimInstance -InputObject $profile -ErrorAction Stop
+                }
+                if (Get-LocalUser -Name $serviceAccountName -ErrorAction SilentlyContinue) {
+                    Remove-LocalUser -Name $serviceAccountName -ErrorAction Stop
+                }
+            }
+        } catch {
+            Write-Warning "Migration test cleanup incomplete; preserving service identity where possible: $($_.Exception.Message)"
+        }
+    }
 }

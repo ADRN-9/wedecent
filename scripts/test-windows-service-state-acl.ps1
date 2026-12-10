@@ -13,7 +13,10 @@ $name = 'WdSvcTest' + [Guid]::NewGuid().ToString('N').Substring(0, 8)
 $passwordText = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32)) + 'aA1!'
 $password = ConvertTo-SecureString $passwordText -AsPlainText -Force
 $credential = $null
-$programDataRoot = Join-Path $env:ProgramData ('WeDecent-Acceptance-' + [Guid]::NewGuid().ToString('N'))
+$originalProgramData = $env:ProgramData
+$testProgramData = Join-Path $env:TEMP ('WeDecent-Acceptance-' + [Guid]::NewGuid().ToString('N'))
+$env:ProgramData = $testProgramData
+$programDataRoot = Join-Path $testProgramData 'WeDecent'
 $stateDir = Join-Path $programDataRoot 'state'
 $probeRoot = Join-Path $programDataRoot 'hardlink-probe'
 $probeAlias = Join-Path $programDataRoot 'hardlink-alias'
@@ -306,6 +309,8 @@ try {
     throw
 } finally {
     $env:WEDECENT_SERVICE_STATE_DIR = $oldStateDir
+    $env:ProgramData = $originalProgramData
+    $recoveryJournalPath = Join-Path $programDataRoot '.wedecent-state-acl-migration.json'
     $cleanupErrors = [Collections.Generic.List[string]]::new()
     try {
         if (Test-Path -LiteralPath $pairSecretFile) {
@@ -345,26 +350,43 @@ try {
                 if (Test-ServiceLogonRight -Sid $user.SID.Value) { throw 'Service logon right remains.' }
             }
         } catch { $cleanupErrors.Add("Service logon right: $($_.Exception.Message)") }
+
+        $recoveryPending = $false
         try {
-            if ($user) {
-                $profile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$($user.SID.Value)'" -ErrorAction Stop)
-                foreach ($entry in $profile) {
-                    if ($entry.Loaded) { throw 'Temporary profile is still loaded.' }
-                    Remove-CimInstance -InputObject $entry -ErrorAction Stop
+            $recoveryPending = Test-Path -LiteralPath $recoveryJournalPath -ErrorAction Stop
+        } catch {
+            $recoveryPending = $true
+            $cleanupErrors.Add("Recovery journal status: $($_.Exception.Message)")
+        }
+        if ($recoveryPending) {
+            $sidText = if ($user) { $user.SID.Value } else { 'unknown' }
+            $cleanupErrors.Add("Preserving service identity '$name' (SID '$sidText') and isolated test root '$testProgramData' for migration recovery.")
+        } else {
+            try {
+                if ($user) {
+                    $profile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$($user.SID.Value)'" -ErrorAction Stop)
+                    foreach ($entry in $profile) {
+                        if ($entry.Loaded) { throw 'Temporary profile is still loaded.' }
+                        Remove-CimInstance -InputObject $entry -ErrorAction Stop
+                    }
                 }
-                Remove-LocalUser -Name $name -ErrorAction Stop
-                if (@(Get-LocalUser -ErrorAction Stop | Where-Object Name -eq $name).Count -ne 0) { throw 'Temporary user remains.' }
+            } catch { $cleanupErrors.Add("Account profile cleanup: $($_.Exception.Message)") }
+            if ($cleanupErrors.Count -eq 0 -and $rootCreated) {
+                try {
+                    if (Test-Path -LiteralPath $recoveryJournalPath -ErrorAction Stop) {
+                        throw 'Recovery journal appeared before isolated test-root cleanup.'
+                    }
+                    Remove-Item -LiteralPath $testProgramData -Recurse -Force -ErrorAction Stop
+                    if (Test-Path -LiteralPath $testProgramData) { throw 'Isolated ProgramData test root remains.' }
+                } catch { $cleanupErrors.Add("Temporary root: $($_.Exception.Message)") }
             }
-        } catch { $cleanupErrors.Add("Account/profile: $($_.Exception.Message)") }
-        try {
-            if ($rootCreated) {
-                if (Test-Path -LiteralPath (Join-Path $programDataRoot '.wedecent-state-acl-migration.json')) {
-                    throw 'Preserving incomplete migration journal for recovery.'
-                }
-                Remove-Item -LiteralPath $programDataRoot -Recurse -Force -ErrorAction Stop
-                if (Test-Path -LiteralPath $programDataRoot) { throw 'Temporary test root remains.' }
+            if ($cleanupErrors.Count -eq 0 -and $user) {
+                try {
+                    Remove-LocalUser -Name $name -ErrorAction Stop
+                    if (@(Get-LocalUser -ErrorAction Stop | Where-Object Name -eq $name).Count -ne 0) { throw 'Temporary user remains.' }
+                } catch { $cleanupErrors.Add("Account cleanup: $($_.Exception.Message)") }
             }
-        } catch { $cleanupErrors.Add("Temporary root: $($_.Exception.Message)") }
+        }
     }
     $passwordText = $null
     $password = $null
