@@ -834,28 +834,21 @@ func (r *serviceRunner) stop(err error) {
 			err = errors.Join(r.err, err)
 		}
 	}
-	statusErr := r.setStoppedLocked(err)
-	r.mu.Unlock()
-	if statusErr != nil {
-		statusErr = fmt.Errorf("report SCM stopped state: %w", statusErr)
-		if err == nil {
-			err = statusErr
-		} else {
-			err = errors.Join(err, statusErr)
+	r.err = err
+	if r.done != nil {
+		select {
+		case <-r.done:
+		default:
+			close(r.done)
 		}
 	}
-	r.finish(err)
-}
-
-func (r *serviceRunner) setStoppedLocked(err error) error {
-	if r.statusHandle == 0 {
-		return errors.New("SCM service status handle is unavailable")
-	}
 	if r.terminal {
-		return errors.New("SCM service STOPPED status was already reported")
+		r.mu.Unlock()
+		return
 	}
-	// STOPPED is terminal even if SetServiceStatus fails: never publish a
-	// second status after this final attempt.
+	// Mark terminal and release the lock before the final SCM call. Any
+	// concurrent INTERROGATE or STOP handler now observes terminal and cannot
+	// publish another status after SERVICE_STOPPED.
 	r.terminal = true
 	r.status.ServiceType = serviceWin32OwnProcess
 	r.status.CurrentState = serviceStopped
@@ -868,7 +861,21 @@ func (r *serviceRunner) setStoppedLocked(err error) error {
 		r.status.Win32ExitCode = serviceErrorSpecific
 		r.status.ServiceSpecificExitCode = serviceSpecificStartupFailure
 	}
-	return r.publishStatusLocked(&r.status)
+	handle := r.statusHandle
+	status := r.status
+	report := r.reportStatus
+	r.mu.Unlock()
+
+	if handle == 0 {
+		return
+	}
+	// SERVICE_STOPPED is the final SCM operation. Do not perform cleanup,
+	// logging, locking, or another status call after this attempt.
+	if report != nil {
+		report(handle, &status)
+		return
+	}
+	procSetServiceStatus.Call(handle, uintptr(unsafe.Pointer(&status)))
 }
 
 func (r *serviceRunner) finish(err error) {
