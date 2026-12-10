@@ -3,54 +3,160 @@
 package trust
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-func TestReplaceStoreFilePreservesDestinationWhenReplacementFails(t *testing.T) {
-	dir := t.TempDir()
-	destination := filepath.Join(dir, "trusted-devices.json")
-	source := filepath.Join(dir, ".trusted-devices-next")
-	if err := os.WriteFile(destination, []byte("old-trust-data"), 0o600); err != nil {
+func newPrivateWindowsStoreTestDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(source, []byte("new-trust-data"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	name, err := windows.UTF16PtrFromString(destination)
+	handle, err := openWindowsPath(
+		dir,
+		windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC|windows.WRITE_OWNER,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Deny delete sharing so ReplaceFileW cannot replace the destination.
-	handle, err := windows.CreateFile(
-		name,
-		windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES,
-		windows.FILE_SHARE_READ,
-		nil,
+	if err := applyPrivateWindowsDirectoryACL(handle, nil); err != nil {
+		_ = windows.CloseHandle(handle)
+		t.Fatal(err)
+	}
+	if err := windows.CloseHandle(handle); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func writePrivateWindowsStoreTestFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := openWindowsPath(
+		path,
+		windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC|windows.WRITE_OWNER,
 		windows.OPEN_EXISTING,
 		windows.FILE_ATTRIBUTE_NORMAL,
-		0,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyPrivateWindowsACL(handle, nil); err != nil {
+		_ = windows.CloseHandle(handle)
+		t.Fatal(err)
+	}
+	if err := windows.CloseHandle(handle); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReplaceStoreFileReportsAmbiguousReplaceFailure(t *testing.T) {
+	dir := newPrivateWindowsStoreTestDir(t)
+	destination := filepath.Join(dir, "trusted-devices.json")
+	source := filepath.Join(dir, ".trusted-devices-next")
+	writePrivateWindowsStoreTestFile(t, destination, []byte("old-trust-data"))
+	writePrivateWindowsStoreTestFile(t, source, []byte("new-trust-data"))
+
+	originalCall := replaceFileWCall
+	replaceFileWCall = func(_, _ *uint16) (uintptr, error) {
+		return 0, windows.ERROR_ACCESS_DENIED
+	}
+	defer func() { replaceFileWCall = originalCall }()
+
+	err := replaceStoreFile(source, destination)
+	if err == nil {
+		t.Fatal("expected injected ReplaceFileW failure")
+	}
+	var publicationErr *storePublicationError
+	if !errors.As(err, &publicationErr) {
+		t.Fatalf("replacement failure did not report publication state: %v", err)
+	}
+	if publicationErr.state != storePublicationUnknown {
+		t.Fatalf("publication state = %d, want unknown", publicationErr.state)
+	}
+	// Do not assert that the old destination survives a failed ReplaceFileW.
+	// The API's multi-step failure semantics do not provide that guarantee.
+}
+
+func TestReplaceStoreFilePublishesAndVerifiesDestinationACL(t *testing.T) {
+	dir := newPrivateWindowsStoreTestDir(t)
+	destination := filepath.Join(dir, "trusted-devices.json")
+	source := filepath.Join(dir, ".trusted-devices-next")
+	writePrivateWindowsStoreTestFile(t, destination, []byte("old-trust-data"))
+	writePrivateWindowsStoreTestFile(t, source, []byte("new-trust-data"))
+
+	if err := replaceStoreFile(source, destination); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "new-trust-data" {
+		t.Fatalf("published trust store = %q", got)
+	}
+	handle, err := openWindowsPath(
+		destination,
+		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(handle)
+	if err := verifyWindowsACL(handle, nil); err != nil {
+		t.Fatalf("published trust store ACL: %v", err)
+	}
+	info := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.NumberOfLinks != 1 || info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		t.Fatalf("published trust store has unsafe type/link count: %#v", info)
+	}
+}
+
+func TestReplaceStoreFileRejectsDestinationHardLink(t *testing.T) {
+	dir := newPrivateWindowsStoreTestDir(t)
+	destination := filepath.Join(dir, "trusted-devices.json")
+	source := filepath.Join(dir, ".trusted-devices-next")
+	alias := filepath.Join(dir, "trusted-devices-alias.json")
+	writePrivateWindowsStoreTestFile(t, destination, []byte("old-trust-data"))
+	writePrivateWindowsStoreTestFile(t, source, []byte("new-trust-data"))
+
+	newName, err := windows.UTF16PtrFromString(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	existingName, err := windows.UTF16PtrFromString(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proc := syscall.NewLazyDLL("kernel32.dll").NewProc("CreateHardLinkW")
+	result, _, callErr := proc.Call(
+		uintptr(unsafe.Pointer(newName)),
+		uintptr(unsafe.Pointer(existingName)),
+		0,
+	)
+	runtime.KeepAlive(newName)
+	runtime.KeepAlive(existingName)
+	if result == 0 {
+		t.Fatalf("CreateHardLinkW: %v", callErr)
+	}
 
 	if err := replaceStoreFile(source, destination); err == nil {
-		t.Fatal("expected replacement failure while destination is held without delete sharing")
-	}
-	got, err := os.ReadFile(destination)
-	if err != nil {
-		t.Fatalf("old trust store disappeared after failed replacement: %v", err)
-	}
-	if string(got) != "old-trust-data" {
-		t.Fatalf("old trust store changed after failed replacement: %q", got)
-	}
-	if _, err := os.Stat(source); err != nil {
-		t.Fatalf("replacement source was unexpectedly lost: %v", err)
+		t.Fatal("replacement accepted a multiply-linked destination")
 	}
 }
