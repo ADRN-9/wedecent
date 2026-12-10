@@ -131,6 +131,22 @@ try {
     Assert-True (Test-Path -LiteralPath $journalPath) 'Malformed-SDDL rejection removed the recovery journal.'
     Remove-Item -LiteralPath $journalPath -Force
 
+    # Unknown or missing journal entry fields are rejected.
+    $rootEntry = New-TestJournalEntry $stateRoot
+    $malformedEntry = [pscustomobject]@{
+        path = $rootEntry.path
+        sddl = $rootEntry.sddl
+        identity = $rootEntry.identity
+        isDirectory = $true
+        untrustedTarget = $outsideFile
+    }
+    $null = Write-TestJournal $journalPath @($malformedEntry)
+    Assert-Throws {
+        Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity
+    } 'Recovery accepted an entry with an unknown schema field.'
+    Assert-True (Test-Path -LiteralPath $journalPath) 'Malformed-entry rejection removed the recovery journal.'
+    Remove-Item -LiteralPath $journalPath -Force
+
     # A hard-linked journal must never be used as recovery authority.
     $rootEntry = New-TestJournalEntry $stateRoot
     $null = Write-TestJournal $journalPath @($rootEntry)
@@ -205,6 +221,26 @@ try {
     $originalFileSddl = $rollbackFileEntry.sddl
     Set-TestPrivateFileAcl -Path $rollbackFile
     $null = Write-TestJournal $journalPath @($rollbackRootEntry, $rollbackFileEntry)
+
+    # Inject a recovery write failure. The journal must remain available for
+    # a later successful retry rather than being discarded.
+    $originalSetter = (Get-Command Set-WeDecentAclByHandle -CommandType Function).ScriptBlock
+    $targetPath = $rollbackFile
+    $injectedSetter = {
+        param([string]$Path, [string]$Sddl, [string]$Identity, [bool]$IsDirectory)
+        if ($Path -eq $targetPath) { throw 'injected recovery ACL write failure' }
+        & $originalSetter -Path $Path -Sddl $Sddl -Identity $Identity -IsDirectory:$IsDirectory
+    }.GetNewClosure()
+    Set-Item -Path Function:\Set-WeDecentAclByHandle -Value $injectedSetter
+    try {
+        Assert-Throws {
+            Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity
+        } 'Recovery failure injection did not fail.'
+        Assert-True (Test-Path -LiteralPath $journalPath) 'Failed recovery removed its journal.'
+    } finally {
+        Set-Item -Path Function:\Set-WeDecentAclByHandle -Value $originalSetter
+    }
+
     Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $stateRoot -ParentIdentity $parentIdentity
     Assert-True (-not (Test-Path -LiteralPath $journalPath)) 'Successful rollback did not remove the recovery journal.'
     $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
