@@ -434,12 +434,12 @@ func runServiceRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := winservice.VerifyCurrentServiceSID(serviceSID); err != nil {
-		return fmt.Errorf("verify SCM service identity: %w", err)
-	}
 	serviceName, serveArgs, err := extractServiceName(args)
 	if err != nil {
 		return err
+	}
+	if err := winservice.VerifyCurrentServiceSID(serviceName, serviceSID); err != nil {
+		return fmt.Errorf("verify SCM service identity: %w", err)
 	}
 	cfg, err := parseServeConfig(serveArgs)
 	if err != nil {
