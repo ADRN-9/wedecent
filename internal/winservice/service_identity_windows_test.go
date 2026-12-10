@@ -151,13 +151,13 @@ func TestVerifyCurrentServiceSIDRejectsSCMIdentityAndProcessSubstitution(t *test
 		{
 			name: "built-in LocalService identity",
 			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.observations[0].startName = "NT AUTHORITY\\\\LocalService"
+				ops.observations[0].startName = "NT AUTHORITY\\LocalService"
 			},
 		},
 		{
 			name: "virtual service identity",
 			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.observations[0].startName = "NT SERVICE\\\\WeDecentAgent"
+				ops.observations[0].startName = "NT SERVICE\\WeDecentAgent"
 			},
 		},
 		{
@@ -187,7 +187,7 @@ func TestVerifyCurrentServiceSIDRejectsSCMIdentityAndProcessSubstitution(t *test
 		{
 			name: "service account configuration changes",
 			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.observations[1].startName = ".\\\\OtherSvc"
+				ops.observations[1].startName = ".\\OtherSvc"
 			},
 		},
 		{
@@ -205,13 +205,13 @@ func TestVerifyCurrentServiceSIDRejectsSCMIdentityAndProcessSubstitution(t *test
 		{
 			name: "service process executable mismatch",
 			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.processes[0].imagePath = "C:\\\\Windows\\\\System32\\\\cmd.exe"
+				ops.processes[0].imagePath = "C:\\Windows\\System32\\cmd.exe"
 			},
 		},
 		{
 			name: "SCM binary executable mismatch",
 			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.observations[0].binaryPathName = windows.ComposeCommandLine([]string{"C:\\\\Windows\\\\System32\\\\cmd.exe"})
+				ops.observations[0].binaryPathName = windows.ComposeCommandLine([]string{"C:\\Windows\\System32\\cmd.exe"})
 			},
 		},
 		{
