@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"runtime"
 	"strings"
 	"syscall"
@@ -105,7 +106,7 @@ func routerAdminAccessCheck(token windows.Token, descriptor *windows.SECURITY_DE
 		windows.TokenType,
 		(*byte)(unsafe.Pointer(&tokenType)),
 		uint32(unsafe.Sizeof(tokenType)),
-		&returns,
+		&returned,
 	); err != nil {
 		return false, fmt.Errorf("read AccessCheck token type: %w", err)
 	}
@@ -202,7 +203,7 @@ func TestWindowsRouterAdminPipeSecurityBoundary(t *testing.T) {
 			t.Fatalf("authenticated client was denied required pipe access %#08x", access)
 		}
 	}
-	granted, err := routerAdminAccessCheck(restricted, descriptor, windows.FILE_CREATE_PIPE_INSTANCE)
+	granted, err := routerAdminAccessCheck(restricted, descriptor, windows.FILE_APPEND_DATA)
 	if err != nil {
 		t.Fatal(err)
 	}
