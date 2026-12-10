@@ -506,27 +506,215 @@ public static class WeDecentCommandLine {
     return [IO.Path]::GetFullPath($path)
 }
 
-function Restore-WeDecentServiceStateAclJournal {
-    param([Parameter(Mandatory = $true)][string]$JournalPath)
+function Assert-WeDecentMigrationTarget {
+    param(
+        [Parameter(Mandatory = $true)]$Entry,
+        [Parameter(Mandatory = $true)][string]$StateRoot
+    )
 
-    if (-not (Test-Path -LiteralPath $JournalPath -PathType Leaf)) { return }
-    $journal = Get-Content -LiteralPath $JournalPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-    if ($journal.version -ne 2 -or -not $journal.entries) {
-        throw 'Service-state ACL recovery journal is malformed; refusing migration.'
+    $rootFull = [IO.Path]::GetFullPath($StateRoot).TrimEnd('\', '/')
+    $path = [string]$Entry.path
+    if ([string]::IsNullOrWhiteSpace($path) -or -not [IO.Path]::IsPathRooted($path)) {
+        throw 'Service-state recovery target path must be absolute.'
     }
+    $canonical = [IO.Path]::GetFullPath($path)
+    if (-not $canonical.Equals($path, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Service-state recovery target path is not canonical: $path"
+    }
+    if (-not $canonical.Equals($rootFull, [StringComparison]::OrdinalIgnoreCase) -and
+        -not $canonical.StartsWith($rootFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Service-state recovery target escapes the exact state root: $path"
+    }
+
+    $item = Get-Item -LiteralPath $canonical -Force -ErrorAction Stop
+    $attributes = [IO.File]::GetAttributes($canonical)
+    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Service-state recovery target is a reparse point: $canonical"
+    }
+    $isDirectory = ($attributes -band [IO.FileAttributes]::Directory) -ne 0
+    if ($Entry.isDirectory -isnot [bool] -or $isDirectory -ne [bool]$Entry.isDirectory) {
+        throw "Service-state recovery target type changed: $canonical"
+    }
+    if (-not $isDirectory -and (Get-WeDecentHardLinkCount -Path $canonical) -ne 1) {
+        throw "Service-state recovery target has a hard-link alias: $canonical"
+    }
+    $identity = Get-WeDecentFileIdentity -Path $canonical
+    if (-not $identity.Equals([string]$Entry.identity, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Service-state recovery target identity changed: $canonical"
+    }
+    return [pscustomobject]@{
+        Path = $canonical
+        Identity = $identity
+        IsDirectory = $isDirectory
+    }
+}
+
+function Assert-WeDecentJournalFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Service-state recovery journal is missing or is not a regular file: $Path"
+    }
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+        ($item.Attributes -band [IO.FileAttributes]::Directory) -ne 0) {
+        throw "Service-state recovery journal is not a plain file: $Path"
+    }
+    if ((Get-WeDecentHardLinkCount -Path $Path) -ne 1) {
+        throw "Service-state recovery journal has a hard-link alias: $Path"
+    }
+    $identity = Get-WeDecentFileIdentity -Path $Path
+    Assert-WeDecentProtectedAcl -Path $Path -IsDirectory:$false -ExpectedIdentity $identity
+    return $identity
+}
+
+function Assert-WeDecentJournalSchema {
+    param(
+        [Parameter(Mandatory = $true)]$Journal,
+        [Parameter(Mandatory = $true)][string]$StateRoot
+    )
+
+    $topProperties = @($Journal.PSObject.Properties.Name | Sort-Object)
+    if (($topProperties -join ',') -ne 'entries,version' -or
+        ($Journal.version -isnot [int] -and $Journal.version -isnot [long]) -or
+        [int]$Journal.version -ne 2 -or
+        $Journal.entries -isnot [System.Array]) {
+        throw 'Service-state ACL recovery journal schema is invalid.'
+    }
+
+    $entries = @($Journal.entries)
+    if ($entries.Count -lt 1 -or $entries.Count -gt 100000) {
+        throw 'Service-state ACL recovery journal entry count is invalid.'
+    }
+    $rootFull = [IO.Path]::GetFullPath($StateRoot).TrimEnd('\', '/')
+    $seenPaths = @{}
+    $rootSeen = $false
     $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
         [Security.AccessControl.AccessControlSections]::Group -bor
         [Security.AccessControl.AccessControlSections]::Access
-    foreach ($entry in @($journal.entries) | Sort-Object { $_.path.Length } -Descending) {
-        if ((Get-WeDecentFileIdentity -Path $entry.path) -ne [string]$entry.identity) {
-            throw "Service-state recovery target identity changed; refusing path-based rollback: $($entry.path)"
+
+    foreach ($entry in $entries) {
+        if ($null -eq $entry) { throw 'Service-state ACL recovery journal contains a null entry.' }
+        $properties = @($entry.PSObject.Properties.Name | Sort-Object)
+        if (($properties -join ',') -ne 'identity,isDirectory,path,sddl') {
+            throw 'Service-state ACL recovery journal entry has unknown or missing fields.'
         }
-        if (-not [bool]$entry.isDirectory -and (Get-WeDecentHardLinkCount -Path $entry.path) -ne 1) {
-            throw "Service-state recovery target gained a hard-link alias; refusing rollback: $($entry.path)"
+        if ($entry.identity -isnot [string] -or
+            [string]$entry.identity -notmatch '^[0-9A-Fa-f]{8}:[0-9A-Fa-f]{16}$') {
+            throw 'Service-state ACL recovery journal contains an invalid object identity.'
         }
-        $acl = Get-Acl -LiteralPath $entry.path -ErrorAction Stop
-        $acl.SetSecurityDescriptorSddlForm([string]$entry.sddl, $sections)
-        Set-Acl -LiteralPath $entry.path -AclObject $acl -ErrorAction Stop
+        if ($entry.path -isnot [string] -or [string]::IsNullOrWhiteSpace($entry.path)) {
+            throw 'Service-state ACL recovery journal contains an invalid target path.'
+        }
+        $canonical = [IO.Path]::GetFullPath([string]$entry.path)
+        if (-not $canonical.Equals([string]$entry.path, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Service-state ACL recovery journal path is not canonical: $($entry.path)"
+        }
+        if ($seenPaths.ContainsKey($canonical)) {
+            throw "Service-state ACL recovery journal contains a duplicate target: $canonical"
+        }
+        $seenPaths[$canonical] = $true
+        if ($canonical.Equals($rootFull, [StringComparison]::OrdinalIgnoreCase)) {
+            $rootSeen = $true
+            if ($entry.isDirectory -ne $true) {
+                throw 'Service-state ACL recovery journal root entry is not a directory.'
+            }
+        } elseif (-not $canonical.StartsWith($rootFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Service-state ACL recovery journal target escapes the exact state root: $canonical"
+        }
+
+        if ($entry.isDirectory -isnot [bool]) {
+            throw "Service-state ACL recovery journal has an invalid directory flag: $canonical"
+        }
+        if ($entry.sddl -isnot [string] -or
+            [string]::IsNullOrWhiteSpace($entry.sddl) -or
+            ([string]$entry.sddl).Length -gt 65535) {
+            throw "Service-state ACL recovery journal has an invalid SDDL value: $canonical"
+        }
+        try {
+            $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new([string]$entry.sddl)
+            if ($null -eq $descriptor.Owner -or $null -eq $descriptor.DiscretionaryAcl) {
+                throw 'SDDL must contain an owner and a non-null DACL.'
+            }
+            $null = $descriptor.GetSddlForm($sections)
+        } catch {
+            throw "Service-state ACL recovery journal contains malformed SDDL for $canonical : $($_.Exception.Message)"
+        }
+    }
+    if (-not $rootSeen) {
+        throw 'Service-state ACL recovery journal does not contain the state-root entry.'
+    }
+    return $entries
+}
+
+function Restore-WeDecentServiceStateAclJournal {
+    param(
+        [Parameter(Mandatory = $true)][string]$JournalPath,
+        [Parameter(Mandatory = $true)][string]$StateRoot,
+        [Parameter(Mandatory = $true)][string]$ParentIdentity
+    )
+
+    $rootFull = [IO.Path]::GetFullPath($StateRoot).TrimEnd('\', '/')
+    $parent = Split-Path -Parent $rootFull
+    $expectedJournal = Join-Path $parent '.wedecent-state-acl-migration.json'
+    if (-not ([IO.Path]::GetFullPath($JournalPath)).Equals(
+        [IO.Path]::GetFullPath($expectedJournal), [StringComparison]::OrdinalIgnoreCase
+    )) {
+        throw 'Service-state recovery journal path is not the fixed journal under the state-root parent.'
+    }
+    Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity
+    if (-not (Test-Path -LiteralPath $JournalPath)) { return }
+
+    $journalIdentity = Assert-WeDecentJournalFile -Path $JournalPath
+    $journalText = Get-Content -LiteralPath $JournalPath -Raw -ErrorAction Stop
+    Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity
+    if ((Assert-WeDecentJournalFile -Path $JournalPath) -ne $journalIdentity) {
+        throw 'Service-state recovery journal identity changed while it was read.'
+    }
+
+    try {
+        $journal = ConvertFrom-Json -InputObject $journalText -ErrorAction Stop
+    } catch {
+        throw "Service-state ACL recovery journal is malformed; refusing recovery: $($_.Exception.Message)"
+    }
+    $entries = Assert-WeDecentJournalSchema -Journal $journal -StateRoot $rootFull
+
+    # Validate every target and descriptor before the first recovery write.
+    $validated = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in $entries) {
+        $target = Assert-WeDecentMigrationTarget -Entry $entry -StateRoot $rootFull
+        $validated.Add([pscustomobject]@{
+            Path = $target.Path
+            Identity = $target.Identity
+            IsDirectory = $target.IsDirectory
+            Sddl = [string]$entry.sddl
+        })
+    }
+
+    $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
+        [Security.AccessControl.AccessControlSections]::Group -bor
+        [Security.AccessControl.AccessControlSections]::Access
+    foreach ($entry in @($validated | Sort-Object { $_.Path.Length } -Descending)) {
+        Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity
+        if ((Assert-WeDecentJournalFile -Path $JournalPath) -ne $journalIdentity) {
+            throw 'Service-state recovery journal was replaced during recovery.'
+        }
+        $target = Assert-WeDecentMigrationTarget -Entry $entry -StateRoot $rootFull
+        Set-WeDecentAclByHandle -Path $target.Path -Sddl $entry.Sddl -Identity $entry.Identity -IsDirectory:$entry.IsDirectory
+        if ((Get-WeDecentFileIdentity -Path $target.Path) -ne $entry.Identity) {
+            throw "Service-state recovery target changed after ACL restoration: $($target.Path)"
+        }
+        $actual = Get-Acl -LiteralPath $target.Path -ErrorAction Stop
+        $actualSddl = $actual.GetSecurityDescriptorSddlForm($sections)
+        $expectedSddl = ([Security.AccessControl.RawSecurityDescriptor]::new($entry.Sddl)).GetSddlForm($sections)
+        if (-not $actualSddl.Equals($expectedSddl, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Service-state recovery ACL verification failed: $($target.Path)"
+        }
+    }
+
+    Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity
+    if ((Assert-WeDecentJournalFile -Path $JournalPath) -ne $journalIdentity) {
+        throw 'Service-state recovery journal was replaced before cleanup.'
     }
     Remove-Item -LiteralPath $JournalPath -Force -ErrorAction Stop
 }
@@ -543,16 +731,44 @@ function Initialize-WeDecentServiceState {
     $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
         [Security.AccessControl.AccessControlSections]::Group -bor
         [Security.AccessControl.AccessControlSections]::Access
+
+    $trustedRoot = Join-Path $env:ProgramData 'WeDecent'
+    $null = [IO.Directory]::CreateDirectory($trustedRoot)
+    $trustedRoot = [IO.Path]::GetFullPath($trustedRoot)
+    $trustedRootIdentity = Protect-WeDecentMigrationParent -Path $trustedRoot
+
     $root = [IO.Directory]::CreateDirectory($Path)
-    $parent = Split-Path -Parent $root.FullName
-    $journalPath = Join-Path $parent '.wedecent-state-acl-migration.json'
+    $rootFull = [IO.Path]::GetFullPath($root.FullName).TrimEnd('\', '/')
+    if (-not $rootFull.StartsWith($trustedRoot.TrimEnd('\', '/') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Service state directory must be a descendant of ProgramData\WeDecent.'
+    }
+    $rootItem = Get-Item -LiteralPath $rootFull -Force -ErrorAction Stop
+    if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'Service state root must not be a reparse point.'
+    }
+
+    $parent = Split-Path -Parent $rootFull
+    $parentFull = [IO.Path]::GetFullPath($parent)
+    if ($parentFull.Equals($trustedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        $parentIdentity = $trustedRootIdentity
+    } else {
+        if (-not $parentFull.StartsWith($trustedRoot.TrimEnd('\', '/') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Service-state journal parent is outside ProgramData\WeDecent.'
+        }
+        $parentIdentity = Protect-WeDecentMigrationParent -Path $parentFull
+    }
+    $journalPath = Join-Path $parentFull '.wedecent-state-acl-migration.json'
     $journalTemp = "$journalPath.$([Guid]::NewGuid().ToString('N')).tmp"
 
-    # Recover an interrupted prior migration before planning a new one.
-    Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath
+    # Recover an interrupted prior migration only from a protected, validated journal.
+    Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $rootFull -ParentIdentity $parentIdentity
+    Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity
+    if (Test-Path -LiteralPath $journalPath) {
+        throw 'A prior service-state recovery journal remains; refusing to start another migration.'
+    }
 
-    $items = @(Get-ChildItem -LiteralPath $root.FullName -Force -Recurse -ErrorAction Stop)
-    $targets = @($root) + @($items | Sort-Object { $_.FullName.Length })
+    $items = @(Get-ChildItem -LiteralPath $rootFull -Force -Recurse -ErrorAction Stop)
+    $targets = @((Get-Item -LiteralPath $rootFull -Force)) + @($items | Sort-Object { $_.FullName.Length })
     $plans = New-Object System.Collections.Generic.List[object]
 
     # Complete preflight and snapshot every target before the first ACL write.
@@ -561,7 +777,8 @@ function Initialize-WeDecentServiceState {
         if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing service state ACL migration across reparse point: $($target.FullName)"
         }
-        if (-not (($attributes -band [IO.FileAttributes]::Directory) -ne 0)) {
+        $isDirectory = ($attributes -band [IO.FileAttributes]::Directory) -ne 0
+        if (-not $isDirectory) {
             $linkCount = Get-WeDecentHardLinkCount -Path $target.FullName
             if ($linkCount -ne 1) {
                 throw "Refusing service state ACL migration for multiply-linked file: $($target.FullName) (links=$linkCount)"
@@ -577,7 +794,7 @@ function Initialize-WeDecentServiceState {
             [void]$nextAcl.RemoveAccessRuleSpecific($existing)
         }
         $inheritance = [Security.AccessControl.InheritanceFlags]::None
-        if ((($attributes -band [IO.FileAttributes]::Directory) -ne 0)) {
+        if ($isDirectory) {
             $inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
                 [Security.AccessControl.InheritanceFlags]::ObjectInherit
         }
@@ -606,7 +823,7 @@ function Initialize-WeDecentServiceState {
             OriginalSddl = $originalSddl
             ExpectedSddl = $nextAcl.GetSecurityDescriptorSddlForm($sections)
             Identity = $identity
-            IsDirectory = [bool](($attributes -band [IO.FileAttributes]::Directory) -ne 0)
+            IsDirectory = $isDirectory
         })
     }
 
@@ -618,39 +835,48 @@ function Initialize-WeDecentServiceState {
     }
     $journal | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journalTemp -Encoding UTF8
     Protect-WeDecentMetadataAcl -Path $journalTemp
-    Move-Item -LiteralPath $journalTemp -Destination $journalPath -Force
+    Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity
+    Move-Item -LiteralPath $journalTemp -Destination $journalPath -ErrorAction Stop
+    $journalIdentity = Assert-WeDecentJournalFile -Path $journalPath
 
     try {
         foreach ($plan in $plans) {
-            if ((Get-WeDecentFileIdentity -Path $plan.Path) -ne $plan.Identity) {
-                throw "State entry identity changed after preflight: $($plan.Path)"
+            Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity
+            if ((Assert-WeDecentJournalFile -Path $journalPath) -ne $journalIdentity) {
+                throw 'Service-state migration journal was replaced before ACL update.'
             }
-            if (-not $plan.IsDirectory -and (Get-WeDecentHardLinkCount -Path $plan.Path) -ne 1) {
-                throw "State file gained a hard-link alias after preflight: $($plan.Path)"
-            }
-            $acl = Get-Acl -LiteralPath $plan.Path -ErrorAction Stop
-            $acl.SetSecurityDescriptorSddlForm($plan.ExpectedSddl, $sections)
-            Set-Acl -LiteralPath $plan.Path -AclObject $acl -ErrorAction Stop
+            $target = Assert-WeDecentMigrationTarget -Entry ([pscustomobject]@{
+                path = $plan.Path
+                identity = $plan.Identity
+                isDirectory = $plan.IsDirectory
+            }) -StateRoot $rootFull
+            Set-WeDecentAclByHandle -Path $target.Path -Sddl $plan.ExpectedSddl -Identity $plan.Identity -IsDirectory:$plan.IsDirectory
         }
 
         foreach ($plan in $plans) {
-            if ((Get-WeDecentFileIdentity -Path $plan.Path) -ne $plan.Identity) {
-                throw "State entry identity changed during ACL migration: $($plan.Path)"
-            }
-            $actual = Get-Acl -LiteralPath $plan.Path -ErrorAction Stop
+            $target = Assert-WeDecentMigrationTarget -Entry ([pscustomobject]@{
+                path = $plan.Path
+                identity = $plan.Identity
+                isDirectory = $plan.IsDirectory
+            }) -StateRoot $rootFull
+            $actual = Get-Acl -LiteralPath $target.Path -ErrorAction Stop
             if (-not $actual.AreAccessRulesProtected) {
-                throw "State ACL is not protected after migration: $($plan.Path)"
+                throw "State ACL is not protected after migration: $($target.Path)"
             }
             $actualSddl = $actual.GetSecurityDescriptorSddlForm($sections)
-            if ($actualSddl -ne $plan.ExpectedSddl) {
-                throw "State ACL verification mismatch after migration: $($plan.Path)"
+            if (-not $actualSddl.Equals($plan.ExpectedSddl, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "State ACL verification mismatch after migration: $($target.Path)"
             }
+        }
+        Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity
+        if ((Assert-WeDecentJournalFile -Path $journalPath) -ne $journalIdentity) {
+            throw 'Service-state migration journal was replaced before cleanup.'
         }
         Remove-Item -LiteralPath $journalPath -Force -ErrorAction Stop
     } catch {
         $migrationError = $_
         try {
-            Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath
+            Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $rootFull -ParentIdentity $parentIdentity
         } catch {
             throw "Service-state ACL migration failed: $($migrationError.Exception.Message). Rollback remains journaled at $journalPath and must be recovered before service startup: $($_.Exception.Message)"
         }
