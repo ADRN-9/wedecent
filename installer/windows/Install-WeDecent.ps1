@@ -91,6 +91,7 @@ function Protect-WeDecentMetadataAcl {
         [void]$acl.AddAccessRule($rule)
     }
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    $acl.SetGroup([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
     $sddl = $acl.GetSecurityDescriptorSddlForm(
         [Security.AccessControl.AccessControlSections]::Owner -bor
         [Security.AccessControl.AccessControlSections]::Group -bor
@@ -397,6 +398,16 @@ function Assert-WeDecentProtectedAcl {
     if ($ownerSid -ne 'S-1-5-32-544') {
         throw "Protected object owner is not BUILTIN\Administrators: $Path"
     }
+    try {
+        $groupSid = ([Security.Principal.NTAccount]::new($acl.Group)).Translate(
+            [Security.Principal.SecurityIdentifier]
+        ).Value
+    } catch {
+        throw "Protected object group cannot be resolved: $Path"
+    }
+    if ($groupSid -ne 'S-1-5-32-544') {
+        throw "Protected object group is not BUILTIN\Administrators: $Path"
+    }
 
     $expectedRights = @{
         'S-1-5-18' = [Security.AccessControl.FileSystemRights]::FullControl
@@ -493,6 +504,7 @@ function Protect-WeDecentMigrationParent {
     )
     [void]$acl.AddAccessRule($serviceRule)
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    $acl.SetGroup([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
     $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
         [Security.AccessControl.AccessControlSections]::Group -bor
         [Security.AccessControl.AccessControlSections]::Access
@@ -966,6 +978,7 @@ function Initialize-WeDecentServiceState {
             [void]$nextAcl.AddAccessRule($rule)
         }
         $nextAcl.SetOwner($administrators)
+        $nextAcl.SetGroup($administrators)
         $plans.Add([pscustomobject]@{
             Path = $target.FullName
             OriginalSddl = $originalSddl
