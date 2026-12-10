@@ -593,89 +593,6 @@ func markWindowsFileForDeletion(handle windows.Handle) error {
 	return nil
 }
 
-func lockWindowsFile(path string, serviceSID *windows.SID) (func(), error) {
-	installerMigration := serviceSID != nil
-	if serviceSID == nil {
-		var err error
-		serviceSID, err = currentWindowsUserSID()
-		if err != nil {
-			return nil, err
-		}
-	}
-	security, err := privateWindowsFileSecurityAttributes(serviceSID)
-	if err != nil {
-		return nil, err
-	}
-	access := uint32(windows.GENERIC_READ | windows.GENERIC_WRITE | windows.FILE_READ_ATTRIBUTES)
-	h, err := openWindowsPathWithSecurity(
-		path,
-		access|windows.WRITE_DAC|windows.WRITE_OWNER,
-		windows.CREATE_NEW,
-		windows.FILE_ATTRIBUTE_NORMAL,
-		security,
-	)
-	created := err == nil
-	if err == windows.ERROR_FILE_EXISTS {
-		existingAccess := access
-		if installerMigration {
-			existingAccess |= windows.WRITE_DAC | windows.WRITE_OWNER
-		}
-		h, err = openWindowsPath(
-			path,
-			existingAccess,
-			windows.OPEN_EXISTING,
-			windows.FILE_ATTRIBUTE_NORMAL,
-		)
-	}
-	if err != nil {
-		return nil, err
-	}
-	fail := func(err error) (func(), error) {
-		_ = windows.CloseHandle(h)
-		return nil, err
-	}
-	info := windows.ByHandleFileInformation{}
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		return fail(err)
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
-		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
-		info.NumberOfLinks != 1 {
-		return fail(fmt.Errorf("state lock is not a single-link regular file"))
-	}
-	if created {
-		if err := applyPrivateWindowsACL(h, serviceSID); err != nil {
-			return fail(err)
-		}
-	} else if err := verifyWindowsACL(h, serviceSID); err != nil {
-		if !installerMigration {
-			return fail(err)
-		}
-		if migrationErr := verifyWindowsACLForInstallerMigration(h, serviceSID); migrationErr != nil {
-			return fail(fmt.Errorf("existing lock ACL is neither strict nor an accepted installer migration shape: %w", migrationErr))
-		}
-		if err := applyPrivateWindowsACL(h, serviceSID); err != nil {
-			return fail(fmt.Errorf("tighten inherited lock ACL: %w", err))
-		}
-	}
-	if err := verifyWindowsACL(h, serviceSID); err != nil {
-		return fail(err)
-	}
-	var overlapped windows.Overlapped
-	var once sync.Once
-	unlock := func() {
-		once.Do(func() {
-			_ = windows.UnlockFileEx(h, 0, 1, 0, &overlapped)
-			_ = windows.CloseHandle(h)
-		})
-	}
-	if err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped); err != nil {
-		_ = windows.CloseHandle(h)
-		return nil, err
-	}
-	return unlock, nil
-}
-
 func lockWindowsFileAt(directory windows.Handle, name string, serviceSID *windows.SID) (func(), error) {
 	installerMigration := serviceSID != nil
 	if serviceSID == nil {
@@ -1016,25 +933,4 @@ func validateExistingWindowsPairingSecretAt(dirHandle windows.Handle, name strin
 	return verifyWindowsACL(h, nil)
 }
 
-func validateExistingWindowsPairingSecret(path string, serviceSID *windows.SID) error {
-	h, err := openWindowsPath(path, windows.GENERIC_READ|windows.FILE_READ_ATTRIBUTES, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
-	if err == windows.ERROR_FILE_NOT_FOUND || err == windows.ERROR_PATH_NOT_FOUND {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer windows.CloseHandle(h)
-	info := windows.ByHandleFileInformation{}
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
-		return err
-	}
-	size := uint64(info.FileSizeHigh)<<32 | uint64(info.FileSizeLow)
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || info.NumberOfLinks != 1 || size == 0 || size > 128 {
-		return fmt.Errorf("existing pairing secret state must be a single-link regular file")
-	}
-	if serviceSID != nil {
-		return verifyWindowsACLForInstallerMigration(h, serviceSID)
-	}
-	return verifyWindowsACL(h, nil)
-}
+
