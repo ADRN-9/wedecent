@@ -440,10 +440,16 @@ func openWindowsRelativeDirectory(parent windows.Handle, name string, access uin
 	return handle, nil
 }
 
-func openWindowsRelativeFile(parent windows.Handle, name string, access uint32) (windows.Handle, error) {
+func openWindowsRelativeFileWithDisposition(
+	parent windows.Handle,
+	name string,
+	access uint32,
+	disposition uint32,
+	security *windows.SECURITY_DESCRIPTOR,
+) (windows.Handle, bool, error) {
 	name16, err := windows.UTF16PtrFromString(name)
 	if err != nil {
-		return windows.InvalidHandle, err
+		return windows.InvalidHandle, false, err
 	}
 	var objectName windows.NTUnicodeString
 	windows.RtlInitUnicodeString(&objectName, name16)
@@ -460,18 +466,25 @@ func openWindowsRelativeFile(parent windows.Handle, name string, access uint32) 
 		access|windows.SYNCHRONIZE,
 		&attributes,
 		&ioStatus,
-		nil,
+		security,
 		0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		windows.FILE_OPEN,
+		disposition,
 		windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT,
 		0,
 		0,
 	)
 	if err != nil {
-		return windows.InvalidHandle, fmt.Errorf("open state file relative to directory handle: %w", err)
+		return windows.InvalidHandle, false, fmt.Errorf("open state file relative to directory handle: %w", err)
 	}
-	return handle, nil
+	return handle, ioStatus.Information == 2, nil
+}
+
+func openWindowsRelativeFile(parent windows.Handle, name string, access uint32) (windows.Handle, error) {
+	handle, _, err := openWindowsRelativeFileWithDisposition(
+		parent, name, access, windows.FILE_OPEN, nil,
+	)
+	return handle, err
 }
 
 func openSecureStateDir(path string, create bool, serviceSID *windows.SID) (windows.Handle, error) {
@@ -586,6 +599,76 @@ func lockWindowsFile(path string, serviceSID *windows.SID) (func(), error) {
 			windows.FILE_ATTRIBUTE_NORMAL,
 		)
 	}
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (func(), error) {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	info := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return fail(err)
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		info.NumberOfLinks != 1 {
+		return fail(fmt.Errorf("state lock is not a single-link regular file"))
+	}
+	if created {
+		if err := applyPrivateWindowsACL(h, serviceSID); err != nil {
+			return fail(err)
+		}
+	} else if err := verifyWindowsACL(h, serviceSID); err != nil {
+		if !installerMigration {
+			return fail(err)
+		}
+		if migrationErr := verifyWindowsACLForInstallerMigration(h, serviceSID); migrationErr != nil {
+			return fail(fmt.Errorf("existing lock ACL is neither strict nor an accepted installer migration shape: %w", migrationErr))
+		}
+		if err := applyPrivateWindowsACL(h, serviceSID); err != nil {
+			return fail(fmt.Errorf("tighten inherited lock ACL: %w", err))
+		}
+	}
+	if err := verifyWindowsACL(h, serviceSID); err != nil {
+		return fail(err)
+	}
+	var overlapped windows.Overlapped
+	var once sync.Once
+	unlock := func() {
+		once.Do(func() {
+			_ = windows.UnlockFileEx(h, 0, 1, 0, &overlapped)
+			_ = windows.CloseHandle(h)
+		})
+	}
+	if err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	return unlock, nil
+}
+
+func lockWindowsFileAt(directory windows.Handle, name string, serviceSID *windows.SID) (func(), error) {
+	installerMigration := serviceSID != nil
+	if serviceSID == nil {
+		var err error
+		serviceSID, err = currentWindowsUserSID()
+		if err != nil {
+			return nil, err
+		}
+	}
+	security, err := privateWindowsFileSecurityAttributes(serviceSID)
+	if err != nil {
+		return nil, err
+	}
+	access := uint32(windows.GENERIC_READ | windows.GENERIC_WRITE | windows.FILE_READ_ATTRIBUTES)
+	h, created, err := openWindowsRelativeFileWithDisposition(
+		directory,
+		name,
+		access|windows.WRITE_DAC|windows.WRITE_OWNER,
+		windows.FILE_OPEN_IF,
+		security.SecurityDescriptor,
+	)
 	if err != nil {
 		return nil, err
 	}
