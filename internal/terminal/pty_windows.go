@@ -506,7 +506,7 @@ func terminalPrivilegesToDelete(token windows.Token) ([]windows.LUIDAndAttribute
 		windows.TokenPrivileges,
 		&buffer[0],
 		uint32(len(buffer)),
-		&returns,
+		&returned,
 	); err != nil {
 		return nil, fmt.Errorf("read broker token privileges: %w", err)
 	}
