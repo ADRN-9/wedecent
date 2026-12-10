@@ -114,7 +114,7 @@ func replaceStoreFile(source, destination string) error {
 
 	sourceHandle, err := openWindowsPath(
 		source,
-		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
+		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER,
 		windows.OPEN_EXISTING,
 		windows.FILE_ATTRIBUTE_NORMAL,
 	)
@@ -130,6 +130,9 @@ func replaceStoreFile(source, destination string) error {
 		sourceInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
 		sourceInfo.NumberOfLinks != 1 {
 		return fmt.Errorf("temporary trust store must be a single-link regular file")
+	}
+	if err := applyPrivateWindowsACL(sourceHandle, nil); err != nil {
+		return fmt.Errorf("secure temporary trust store ACL: %w", err)
 	}
 	if err := verifyWindowsACL(sourceHandle, nil); err != nil {
 		return fmt.Errorf("temporary trust store ACL is not the exact service-state contract: %w", err)
