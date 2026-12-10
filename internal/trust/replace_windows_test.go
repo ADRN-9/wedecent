@@ -69,11 +69,11 @@ func TestReplaceStoreFileReportsAmbiguousReplaceFailure(t *testing.T) {
 	writePrivateWindowsStoreTestFile(t, destination, []byte("old-trust-data"))
 	writePrivateWindowsStoreTestFile(t, source, []byte("new-trust-data"))
 
-	originalCall := replaceFileWCall
-	replaceFileWCall = func(_, _ *uint16) (uintptr, error) {
+	originalCall := renameWindowsFileAtCall
+	renameWindowsFileAtCall = func(_, _ *uint16) (uintptr, error) {
 		return 0, windows.ERROR_ACCESS_DENIED
 	}
-	defer func() { replaceFileWCall = originalCall }()
+	defer func() { renameWindowsFileAtCall = originalCall }()
 
 	err := replaceStoreFile(source, destination)
 	if err == nil {
