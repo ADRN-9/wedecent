@@ -734,28 +734,37 @@ function Initialize-WeDecentServiceState {
 
     $trustedRoot = Join-Path $env:ProgramData 'WeDecent'
     $null = [IO.Directory]::CreateDirectory($trustedRoot)
-    $trustedRoot = [IO.Path]::GetFullPath($trustedRoot)
+    $trustedRoot = [IO.Path]::GetFullPath($trustedRoot).TrimEnd('\', '/')
     $trustedRootIdentity = Protect-WeDecentMigrationParent -Path $trustedRoot
 
-    $root = [IO.Directory]::CreateDirectory($Path)
-    $rootFull = [IO.Path]::GetFullPath($root.FullName).TrimEnd('\', '/')
-    if (-not $rootFull.StartsWith($trustedRoot.TrimEnd('\', '/') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    if (-not $rootFull.StartsWith($trustedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Service state directory must be a descendant of ProgramData\WeDecent.'
     }
+    $parentFull = [IO.Path]::GetFullPath((Split-Path -Parent $rootFull))
+    if (-not $parentFull.Equals($trustedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        if (-not $parentFull.StartsWith($trustedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Service-state journal parent is outside ProgramData\WeDecent.'
+        }
+        $relativeParent = $parentFull.Substring($trustedRoot.Length).TrimStart('\')
+        $cursor = $trustedRoot
+        foreach ($component in ($relativeParent -split '\\')) {
+            if ([string]::IsNullOrWhiteSpace($component) -or $component -in @('.', '..')) {
+                throw 'Service-state journal parent contains an invalid path component.'
+            }
+            $cursor = Join-Path $cursor $component
+            $null = [IO.Directory]::CreateDirectory($cursor)
+            $parentIdentity = Protect-WeDecentMigrationParent -Path $cursor
+        }
+    } else {
+        $parentIdentity = $trustedRootIdentity
+    }
+
+    $root = [IO.Directory]::CreateDirectory($rootFull)
+    $rootFull = [IO.Path]::GetFullPath($root.FullName).TrimEnd('\', '/')
     $rootItem = Get-Item -LiteralPath $rootFull -Force -ErrorAction Stop
     if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
         throw 'Service state root must not be a reparse point.'
-    }
-
-    $parent = Split-Path -Parent $rootFull
-    $parentFull = [IO.Path]::GetFullPath($parent)
-    if ($parentFull.Equals($trustedRoot, [StringComparison]::OrdinalIgnoreCase)) {
-        $parentIdentity = $trustedRootIdentity
-    } else {
-        if (-not $parentFull.StartsWith($trustedRoot.TrimEnd('\', '/') + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Service-state journal parent is outside ProgramData\WeDecent.'
-        }
-        $parentIdentity = Protect-WeDecentMigrationParent -Path $parentFull
     }
     $journalPath = Join-Path $parentFull '.wedecent-state-acl-migration.json'
     $journalTemp = "$journalPath.$([Guid]::NewGuid().ToString('N')).tmp"
