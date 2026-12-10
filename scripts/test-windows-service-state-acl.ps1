@@ -14,6 +14,9 @@ $passwordText = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGen
 $password = ConvertTo-SecureString $passwordText -AsPlainText -Force
 $credential = $null
 $programDataRoot = Join-Path $env:ProgramData ('WeDecent-Acceptance-' + [Guid]::NewGuid().ToString('N'))
+$programDataParent = Split-Path -Parent $programDataRoot
+$programDataParentIdentity = $null
+$programDataRootIdentity = $null
 $stateDir = Join-Path $programDataRoot 'state'
 $probeRoot = Join-Path $programDataRoot 'hardlink-probe'
 $probeAlias = Join-Path $programDataRoot 'hardlink-alias'
@@ -52,24 +55,6 @@ try {
         throw 'The exact local account argument does not resolve to the SID created by this harness.'
     }
 
-    # Keep administrator-executed binaries out of service-writable state.
-    $acl = [Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetAccessRuleProtection($true, $false)
-    $inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
-    foreach ($sidText in @('S-1-5-18', 'S-1-5-32-544', $serviceSid)) {
-        $sid = [Security.Principal.SecurityIdentifier]::new($sidText)
-        $rights = [Security.AccessControl.FileSystemRights]::FullControl
-        if ($sidText -eq $serviceSid) {
-            $rights = [Security.AccessControl.FileSystemRights]::ReadAndExecute
-        }
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $sid, $rights, $inherit, [Security.AccessControl.PropagationFlags]::None,
-            [Security.AccessControl.AccessControlType]::Allow))
-    }
-    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-    Set-Acl -LiteralPath $programDataRoot -AclObject $acl
-    $null = New-Item -ItemType Directory -Path $binDir
-
     $installerPath = Join-Path $repoRoot 'installer/windows/Install-WeDecent.ps1'
     $tokens = $null
     $parseErrors = $null
@@ -89,6 +74,7 @@ try {
         'Protect-WeDecentMetadataAcl',
         'Get-WeDecentHardLinkCount',
         'Get-WeDecentFileIdentity',
+        'Set-WeDecentAclByHandle',
         'Restore-WeDecentServiceStateAclJournal',
         'Initialize-WeDecentServiceState',
         'Test-ServiceLogonRight',
@@ -102,6 +88,101 @@ try {
         }, $true)
         if (-not $functionAst) { throw "Installer function not found: $functionName" }
         . ([scriptblock]::Create($functionAst.Extent.Text))
+    }
+
+    function Assert-WeDecentHarnessDirectory {
+        param(
+            [Parameter(Mandatory = $true)][string]$Path,
+            [Parameter(Mandatory = $true)][string]$ExpectedIdentity
+        )
+        $null = [WeDecentInstallerNative]::GetSecurityDescriptorByIdentity($Path, $ExpectedIdentity, $true)
+    }
+
+    function Assert-WeDecentHarnessRootAcl {
+        param(
+            [Parameter(Mandatory = $true)][string]$Path,
+            [Parameter(Mandatory = $true)][string]$ExpectedIdentity,
+            [Parameter(Mandatory = $true)][string]$ServiceSid
+        )
+        $sddl = [WeDecentInstallerNative]::GetSecurityDescriptorByIdentity($Path, $ExpectedIdentity, $true)
+        $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+        if ($descriptor.Owner.Value -ne 'S-1-5-32-544' -or
+            $descriptor.Group.Value -ne 'S-1-5-32-544' -or
+            ($descriptor.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) {
+            throw 'Temporary test root owner, group, or protected DACL is incorrect.'
+        }
+
+        $expectedRights = @{
+            'S-1-5-18' = [Security.AccessControl.FileSystemRights]::FullControl
+            'S-1-5-32-544' = [Security.AccessControl.FileSystemRights]::FullControl
+            $ServiceSid = [Security.AccessControl.FileSystemRights]::ReadAndExecute
+        }
+        $expectedInheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
+            [Security.AccessControl.InheritanceFlags]::ObjectInherit
+        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $rules = @($acl.Access)
+        if ($rules.Count -ne 3) {
+            throw "Temporary test root has $($rules.Count) ACEs; exactly three are required."
+        }
+        $seen = @{}
+        foreach ($rule in $rules) {
+            $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+            if (-not $expectedRights.ContainsKey($sid) -or $seen.ContainsKey($sid)) {
+                throw "Temporary test root has an unexpected or duplicate ACE for $sid."
+            }
+            if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+                $rule.IsInherited -or
+                $rule.InheritanceFlags -ne $expectedInheritance -or
+                $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None -or
+                $rule.FileSystemRights -ne $expectedRights[$sid]) {
+                throw "Temporary test root has non-canonical permissions for $sid."
+            }
+            $seen[$sid] = $true
+        }
+        if ($seen.Count -ne 3) {
+            throw 'Temporary test root DACL does not contain exactly SYSTEM, Administrators, and the service SID.'
+        }
+    }
+
+    # Capture both identities before applying the test-root ACL.
+    $programDataParentIdentity = Get-WeDecentFileIdentity -Path $programDataParent
+    $programDataRootIdentity = Get-WeDecentFileIdentity -Path $programDataRoot
+    Assert-WeDecentHarnessDirectory -Path $programDataParent -ExpectedIdentity $programDataParentIdentity
+    Assert-WeDecentHarnessDirectory -Path $programDataRoot -ExpectedIdentity $programDataRootIdentity
+
+    # Keep administrator-executed binaries out of service-writable state.
+    $readExecuteMask = [int][Security.AccessControl.FileSystemRights]::ReadAndExecute
+    $readExecuteSddl = '0x' + $readExecuteMask.ToString('X')
+    $rootSddl = 'O:BA G:BA D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;' + $readExecuteSddl + ';;;' + $serviceSid + ')'
+    Set-WeDecentAclByHandle -Path $programDataRoot -Sddl $rootSddl -Identity $programDataRootIdentity -IsDirectory:$true
+    Assert-WeDecentHarnessRootAcl -Path $programDataRoot -ExpectedIdentity $programDataRootIdentity -ServiceSid $serviceSid
+    $null = New-Item -ItemType Directory -Path $binDir -ErrorAction Stop
+
+    # A standard service account must fail closed when recursive enumeration
+    # encounters an inaccessible child directory.
+    $enumerationProbeDir = Join-Path $programDataRoot 'inaccessible-enumeration'
+    $null = New-Item -ItemType Directory -Path $enumerationProbeDir -ErrorAction Stop
+    $enumerationProbeIdentity = Get-WeDecentFileIdentity -Path $enumerationProbeDir
+    $enumerationProbeSddl = 'O:BA G:BA D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+    Set-WeDecentAclByHandle -Path $enumerationProbeDir -Sddl $enumerationProbeSddl -Identity $enumerationProbeIdentity -IsDirectory:$true
+    $enumerationProbeScript = Join-Path $binDir 'probe-inaccessible-enumeration.ps1'
+    $enumerationProbeText = @'
+param([Parameter(Mandatory = $true)][string]$Path)
+try {
+    $null = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop)
+    exit 0
+} catch [System.UnauthorizedAccessException] {
+    exit 23
+} catch [System.Security.SecurityException] {
+    exit 23
+} catch {
+    exit 24
+}
+'@
+    [IO.File]::WriteAllText($enumerationProbeScript, $enumerationProbeText, [Text.UTF8Encoding]::new($false))
+    $enumerationProcess = Start-Process -FilePath $childPowerShell -Credential $credential -LoadUserProfile -WorkingDirectory $binDir -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $enumerationProbeScript + '"'), '-Path', ('"' + $enumerationProbeDir + '"')) -Wait -PassThru
+    if ($enumerationProcess.ExitCode -ne 23) {
+        throw "Inaccessible enumeration regression returned $($enumerationProcess.ExitCode); expected access-denied exit 23."
     }
 
     $probeFile = Join-Path $probeRoot 'state.txt'
@@ -307,13 +388,25 @@ try {
 } finally {
     $env:WEDECENT_SERVICE_STATE_DIR = $oldStateDir
     $cleanupErrors = [Collections.Generic.List[string]]::new()
-    try {
-        if (Test-Path -LiteralPath $pairSecretFile) {
-            Remove-Item -LiteralPath $pairSecretFile -Force -ErrorAction Stop
+    $rootIdentityVerified = $false
+
+    if ($rootCreated) {
+        try {
+            if ([string]::IsNullOrWhiteSpace($programDataParentIdentity) -or
+                [string]::IsNullOrWhiteSpace($programDataRootIdentity)) {
+                throw 'Captured temporary-root or parent identity is unavailable.'
+            }
+            Assert-WeDecentHarnessDirectory -Path $programDataParent -ExpectedIdentity $programDataParentIdentity
+            Assert-WeDecentHarnessDirectory -Path $programDataRoot -ExpectedIdentity $programDataRootIdentity
+            if (Test-Path -LiteralPath (Join-Path $programDataRoot '.wedecent-state-acl-migration.json')) {
+                throw 'Preserving service identity and temporary root because a recovery journal remains.'
+            }
+            $rootIdentityVerified = $true
+        } catch {
+            $cleanupErrors.Add("Temporary root identity/recovery preflight: $($_.Exception.Message)")
         }
-    } catch {
-        $cleanupErrors.Add("Pairing secret handoff cleanup: $($_.Exception.Message)")
     }
+
     if ($serviceInstallAttempted) {
         try {
             $existing = @(Get-Service -ErrorAction Stop | Where-Object Name -eq $serviceName)
@@ -338,6 +431,28 @@ try {
             $cleanupErrors.Add("SCM cleanup: $($_.Exception.Message)")
         }
     }
+
+    if ($cleanupErrors.Count -eq 0 -and $rootCreated -and $rootIdentityVerified) {
+        try {
+            Assert-WeDecentHarnessDirectory -Path $programDataParent -ExpectedIdentity $programDataParentIdentity
+            Assert-WeDecentHarnessDirectory -Path $programDataRoot -ExpectedIdentity $programDataRootIdentity
+            if (Test-Path -LiteralPath (Join-Path $programDataRoot '.wedecent-state-acl-migration.json')) {
+                throw 'Preserving service identity and temporary root because a recovery journal remains.'
+            }
+
+            # This is still path-based recursive removal and is not race-safe.
+            # Handle-relative recursive deletion remains a separate open requirement.
+            Remove-Item -LiteralPath $programDataRoot -Recurse -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $programDataRoot) {
+                throw 'Temporary test root remains after cleanup.'
+            }
+        } catch {
+            $cleanupErrors.Add("Temporary root: $($_.Exception.Message)")
+        }
+    }
+
+    # Remove the dedicated account only after service removal and root cleanup
+    # both succeed. Uncertain cleanup preserves the account and recovery state.
     if ($cleanupErrors.Count -eq 0) {
         try {
             if ($null -ne $hadServiceLogonRight -and -not $hadServiceLogonRight -and $user) {
@@ -345,27 +460,23 @@ try {
                 if (Test-ServiceLogonRight -Sid $user.SID.Value) { throw 'Service logon right remains.' }
             }
         } catch { $cleanupErrors.Add("Service logon right: $($_.Exception.Message)") }
-        try {
-            if ($user) {
-                $profile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$($user.SID.Value)'" -ErrorAction Stop)
-                foreach ($entry in $profile) {
-                    if ($entry.Loaded) { throw 'Temporary profile is still loaded.' }
-                    Remove-CimInstance -InputObject $entry -ErrorAction Stop
+        if ($cleanupErrors.Count -eq 0) {
+            try {
+                if ($user) {
+                    $profile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$($user.SID.Value)'" -ErrorAction Stop)
+                    foreach ($entry in $profile) {
+                        if ($entry.Loaded) { throw 'Temporary profile is still loaded.' }
+                        Remove-CimInstance -InputObject $entry -ErrorAction Stop
+                    }
+                    Remove-LocalUser -Name $name -ErrorAction Stop
+                    if (@(Get-LocalUser -ErrorAction Stop | Where-Object Name -eq $name).Count -ne 0) {
+                        throw 'Temporary user remains.'
+                    }
                 }
-                Remove-LocalUser -Name $name -ErrorAction Stop
-                if (@(Get-LocalUser -ErrorAction Stop | Where-Object Name -eq $name).Count -ne 0) { throw 'Temporary user remains.' }
-            }
-        } catch { $cleanupErrors.Add("Account/profile: $($_.Exception.Message)") }
-        try {
-            if ($rootCreated) {
-                if (Test-Path -LiteralPath (Join-Path $programDataRoot '.wedecent-state-acl-migration.json')) {
-                    throw 'Preserving incomplete migration journal for recovery.'
-                }
-                Remove-Item -LiteralPath $programDataRoot -Recurse -Force -ErrorAction Stop
-                if (Test-Path -LiteralPath $programDataRoot) { throw 'Temporary test root remains.' }
-            }
-        } catch { $cleanupErrors.Add("Temporary root: $($_.Exception.Message)") }
+            } catch { $cleanupErrors.Add("Account/profile: $($_.Exception.Message)") }
+        }
     }
+
     $passwordText = $null
     $password = $null
     $credential = $null
