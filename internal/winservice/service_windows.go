@@ -637,20 +637,20 @@ func qualifyAccountForLookup(account, computerName string) string {
 	return account
 }
 
-// VerifyCurrentServiceSID compares the SCM-launched process token with the
-// account SID recorded in the protected service configuration.
-func VerifyCurrentServiceSID(expectedSIDText string) error {
-	actualSID, err := currentProcessSID()
+// VerifyCurrentServiceSID verifies the current process against two SCM
+// observations and a retained handle to the service process.
+func VerifyCurrentServiceSID(serviceName, expectedSIDText string) error {
+	executable, err := os.Executable()
 	if err != nil {
-		return err
+		return fmt.Errorf("resolve current service executable: %w", err)
 	}
-	if err := verifyServiceSID(expectedSIDText, actualSID); err != nil {
-		return err
-	}
-	if err := verifyCurrentServiceTokenPolicy(); err != nil {
-		return fmt.Errorf("verify SCM service token policy: %w", err)
-	}
-	return nil
+	return verifyCurrentServiceIdentity(
+		serviceName,
+		expectedSIDText,
+		executable,
+		uint32(os.Getpid()),
+		windowsServiceIdentityOps{},
+	)
 }
 
 func verifyServiceSID(expectedSIDText string, actualSID *windows.SID) error {
