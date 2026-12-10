@@ -38,7 +38,7 @@ var (
 	}
 	terminalTestProcessMapping = terminalTestGenericMapping{
 		GenericRead:    0x00020410,
-		GenericWrite:   0x0002036A,
+		GenericWrite:   0x000203EA,
 		GenericExecute: 0x00120000,
 		GenericAll:     0x001F0FFF,
 	}
