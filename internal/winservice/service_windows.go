@@ -485,7 +485,10 @@ func waitForReadyStatus(query func() (serviceStatusProcess, error), timeout time
 	if query == nil {
 		return errors.New("service status query is required")
 	}
-	deadline := time.Now().Add(timeout)
+	started := time.Now()
+	hardDeadline := started.Add(timeout * 4)
+	progressDeadline := started.Add(timeout)
+	var lastCheckpoint uint32
 	for {
 		st, err := query()
 		if err != nil {
@@ -497,10 +500,29 @@ func waitForReadyStatus(query func() (serviceStatusProcess, error), timeout time
 		if st.CurrentState == serviceStopped {
 			return fmt.Errorf("service stopped before application readiness (win32 exit=%d service exit=%d)", st.Win32ExitCode, st.ServiceSpecificExitCode)
 		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("service did not report application readiness before timeout (state=%s controls=%#x); it may still be START_PENDING", stateName(st.CurrentState), st.ControlsAccepted)
+		now := time.Now()
+		if st.CurrentState == serviceStartPending && st.CheckPoint > lastCheckpoint {
+			lastCheckpoint = st.CheckPoint
+			waitHint := time.Duration(st.WaitHint) * time.Millisecond
+			if waitHint <= 0 {
+				waitHint = timeout
+			}
+			progressDeadline = now.Add(waitHint)
 		}
-		time.Sleep(100 * time.Millisecond)
+		if now.After(progressDeadline) || now.After(hardDeadline) {
+			return fmt.Errorf("service did not report application readiness before progress timeout (state=%s checkpoint=%d controls=%#x); it may still be START_PENDING", stateName(st.CurrentState), st.CheckPoint, st.ControlsAccepted)
+		}
+		sleep := 100 * time.Millisecond
+		if st.WaitHint > 0 {
+			sleep = time.Duration(st.WaitHint) * time.Millisecond / 10
+			if sleep < 100*time.Millisecond {
+				sleep = 100 * time.Millisecond
+			}
+			if sleep > time.Second {
+				sleep = time.Second
+			}
+		}
+		time.Sleep(sleep)
 	}
 }
 
@@ -539,7 +561,7 @@ func RunWithPreflight(name string, preflight func() error, execute func(context.
 	if execute == nil {
 		return errors.New("Windows service execute callback is required")
 	}
-	return RunWithPreflightReady(name, preflight, func(ctx context.Context, ready func() error) error {
+	return RunWithPreflightReady(name, preflight, func(ctx context.Context, ready func() error, _ func() error) error {
 		if err := ready(); err != nil {
 			return err
 		}
@@ -549,7 +571,7 @@ func RunWithPreflight(name string, preflight func() error, execute func(context.
 
 // RunWithPreflightReady keeps the service START_PENDING until execute reports
 // that its application-specific initialization has completed successfully.
-func RunWithPreflightReady(name string, preflight func() error, execute func(context.Context, func() error) error) error {
+func RunWithPreflightReady(name string, preflight func() error, execute func(context.Context, func() error, func() error) error) error {
 	if strings.TrimSpace(name) == "" {
 		return errors.New("Windows service name is required")
 	}
@@ -593,7 +615,7 @@ type serviceRunner struct {
 	name         string
 	namePtr      *uint16
 	preflight    func() error
-	execute      func(context.Context, func() error) error
+	execute      func(context.Context, func() error, func() error) error
 	statusHandle  uintptr
 	status        serviceStatus
 	cancel        context.CancelFunc
@@ -654,7 +676,7 @@ func serviceMain(argc, argv uintptr) uintptr {
 		return 0
 	}
 
-	err = r.execute(ctx, r.reportRunning)
+	err = r.execute(ctx, r.reportRunning, r.reportStartProgress)
 	cancel()
 	r.mu.Lock()
 	stopRequested := r.stopRequested
@@ -706,6 +728,9 @@ func runServicePreflight(reportStatus func(uint32, uint32, uint32) error, prefli
 	}
 	if err := preflight(); err != nil {
 		return fmt.Errorf("SCM service identity preflight: %w", err)
+	}
+	if err := reportStatus(serviceStartPending, 0, 30_000); err != nil {
+		return fmt.Errorf("report SCM start-pending progress after identity verification: %w", err)
 	}
 	return nil
 }
@@ -810,6 +835,15 @@ func (r *serviceRunner) reportRunning() error {
 	}
 	r.readyReported = true
 	return nil
+}
+
+func (r *serviceRunner) reportStartProgress() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.terminal || r.readyReported || r.stopRequested || r.status.CurrentState != serviceStartPending {
+		return errors.New("service startup progress can only be reported while START_PENDING")
+	}
+	return r.setStatusLocked(serviceStartPending, 0, 30_000)
 }
 
 func (r *serviceRunner) publishStatusLocked(status *serviceStatus) error {
