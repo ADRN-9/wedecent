@@ -135,7 +135,7 @@ function Remove-TestServiceStateFixtureAndAccount {
         [Parameter(Mandatory = $true)][string]$ExpectedRootIdentity,
         [Parameter(Mandatory = $true)][string]$ExpectedParentIdentity,
         [Parameter(Mandatory = $true)][string]$ServiceAccountName,
-        [Parameter(Mandatory = $true)][object]$User,
+        [Parameter(Mandatory = $true)][AllowNull()][object]$User,
         [object]$HadServiceLogonRight
     )
 
