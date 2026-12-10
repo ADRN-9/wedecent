@@ -44,6 +44,8 @@ func (e *storePublicationError) Unwrap() error {
 	return e.err
 }
 
+var storeReplaceFileCall = replaceStoreFile
+
 type Store struct {
 	mu    sync.Mutex
 	path  string
@@ -239,7 +241,7 @@ func (s *Store) saveLocked() error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := replaceStoreFile(tmpPath, s.path); err != nil {
+	if err := storeReplaceFileCall(tmpPath, s.path); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
