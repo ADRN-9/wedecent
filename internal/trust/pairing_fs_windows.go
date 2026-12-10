@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -474,9 +475,10 @@ func openWindowsRelativeFileWithDisposition(
 	var objectName windows.NTUnicodeString
 	windows.RtlInitUnicodeString(&objectName, name16)
 	attributes := windows.OBJECT_ATTRIBUTES{
-		RootDirectory: parent,
-		ObjectName:    &objectName,
-		Attributes:    windows.OBJ_CASE_INSENSITIVE,
+		RootDirectory:       parent,
+		ObjectName:          &objectName,
+		Attributes:          windows.OBJ_CASE_INSENSITIVE,
+		SecurityDescriptor: security,
 	}
 	attributes.Length = uint32(unsafe.Sizeof(attributes))
 	var ioStatus windows.IO_STATUS_BLOCK
@@ -486,7 +488,7 @@ func openWindowsRelativeFileWithDisposition(
 		access|windows.SYNCHRONIZE,
 		&attributes,
 		&ioStatus,
-		security,
+		nil,
 		0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		disposition,
