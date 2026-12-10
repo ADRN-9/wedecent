@@ -1001,6 +1001,7 @@ function Initialize-WeDecentServiceState {
                 throw "State ACL verification mismatch after migration: $($target.Path)"
             }
         }
+        Assert-WeDecentJournalCoversTree -StateRoot $rootFull -Entries @($plans)
         Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity -ServiceSid $ServiceSid
         if ((Assert-WeDecentJournalFile -Path $journalPath) -ne $journalIdentity) {
             throw 'Service-state migration journal was replaced before cleanup.'
