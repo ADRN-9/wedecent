@@ -344,7 +344,7 @@ func Start(name string) error {
 	if r1 == 0 {
 		return winCallError("StartServiceW", callErr)
 	}
-	return waitForState(h, serviceRunning, 30*time.Second)
+	return waitForReady(h, 30*time.Second)
 }
 
 func Stop(name string) error {
@@ -464,6 +464,31 @@ func waitForState(h uintptr, want uint32, timeout time.Duration) error {
 	}
 }
 
+func serviceReady(st serviceStatusProcess) bool {
+	required := serviceAcceptStop | serviceAcceptShutdown
+	return st.CurrentState == serviceRunning && st.ControlsAccepted&required == required
+}
+
+func waitForReady(h uintptr, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		st, err := queryStatusHandle(h)
+		if err != nil {
+			return err
+		}
+		if serviceReady(st) {
+			return nil
+		}
+		if st.CurrentState == serviceStopped {
+			return fmt.Errorf("service stopped before identity preflight completed (win32 exit=%d service exit=%d)", st.Win32ExitCode, st.ServiceSpecificExitCode)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("service did not complete identity preflight before timeout (state=%s controls=%#x)", stateName(st.CurrentState), st.ControlsAccepted)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 func stateName(state uint32) string {
 	switch state {
 	case serviceStopped:
@@ -489,11 +514,24 @@ func winCallError(op string, err error) error {
 // Run connects the current process to the Windows Service Control Manager and
 // runs execute until the SCM requests stop or shutdown.
 func Run(name string, execute func(context.Context) error) error {
+	return RunWithPreflight(name, nil, execute)
+}
+
+// RunWithPreflight enters the SCM dispatcher before running SCM-dependent
+// identity checks. A non-nil preflight runs while the service reports RUNNING
+// with no accepted controls; execute is unreachable until preflight succeeds.
+func RunWithPreflight(name string, preflight func() error, execute func(context.Context) error) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("Windows service name is required")
+	}
+	if execute == nil {
+		return errors.New("Windows service execute callback is required")
+	}
 	namePtr, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
 		return err
 	}
-	r := &serviceRunner{name: name, namePtr: namePtr, execute: execute, done: make(chan struct{})}
+	r := &serviceRunner{name: name, namePtr: namePtr, preflight: preflight, execute: execute, done: make(chan struct{})}
 	serviceRunMu.Lock()
 	if activeRunner != nil {
 		serviceRunMu.Unlock()
@@ -523,6 +561,7 @@ type serviceRunner struct {
 	mu           sync.Mutex
 	name         string
 	namePtr      *uint16
+	preflight    func() error
 	execute      func(context.Context) error
 	statusHandle uintptr
 	status       serviceStatus
@@ -538,11 +577,16 @@ var (
 	serviceCtrlCallback = syscall.NewCallback(serviceControlHandler)
 )
 
-func serviceMain(_, _ uintptr) uintptr {
+func serviceMain(argc, argv uintptr) uintptr {
 	serviceRunMu.Lock()
 	r := activeRunner
 	serviceRunMu.Unlock()
 	if r == nil {
+		return 0
+	}
+	actualName, err := serviceMainServiceName(argc, argv)
+	if err != nil {
+		r.finish(err)
 		return 0
 	}
 	h, _, callErr := procRegisterServiceCtrlHandlerExW.Call(
@@ -557,18 +601,103 @@ func serviceMain(_, _ uintptr) uintptr {
 	r.mu.Lock()
 	r.statusHandle = h
 	r.mu.Unlock()
-	r.setStatus(serviceStartPending, 0, 10_000)
+	if err := r.setStatus(serviceStartPending, 0, 10_000); err != nil {
+		_ = r.setStatus(serviceStopped, 0, 0)
+		r.finish(fmt.Errorf("report SCM start-pending state: %w", err))
+		return 0
+	}
+	if err := validateServiceMainName(actualName, r.name); err != nil {
+		if stopErr := r.setStatus(serviceStopped, 0, 0); stopErr != nil {
+			err = errors.Join(err, fmt.Errorf("report SCM stopped state after service-name mismatch: %w", stopErr))
+		}
+		r.finish(err)
+		return 0
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	r.mu.Lock()
 	r.cancel = cancel
 	r.mu.Unlock()
-	r.setStatus(serviceRunning, serviceAcceptStop|serviceAcceptShutdown, 0)
-	err := r.execute(ctx)
+	if err := runServicePreflight(r.setStatus, r.preflight); err != nil {
+		cancel()
+		r.finish(err)
+		return 0
+	}
+
+	err = r.execute(ctx)
 	cancel()
-	r.setStatus(serviceStopped, 0, 0)
+	if statusErr := r.setStatus(serviceStopped, 0, 0); statusErr != nil {
+		statusErr = fmt.Errorf("report SCM stopped state: %w", statusErr)
+		if err == nil {
+			err = statusErr
+		} else {
+			err = errors.Join(err, statusErr)
+		}
+	}
 	r.finish(err)
 	return 0
+}
+
+func serviceMainServiceName(argc, argv uintptr) (string, error) {
+	if argc == 0 || argv == 0 {
+		return "", errors.New("SCM ServiceMain did not provide its service-name argument")
+	}
+	first := *(**uint16)(unsafe.Pointer(argv))
+	if first == nil {
+		return "", errors.New("SCM ServiceMain provided a null service-name argument")
+	}
+	name := windows.UTF16PtrToString(first)
+	if name == "" {
+		return "", errors.New("SCM ServiceMain provided an empty service name")
+	}
+	return name, nil
+}
+
+func validateServiceMainName(actual, expected string) error {
+	if actual == "" || expected == "" || !strings.EqualFold(actual, expected) {
+		return fmt.Errorf("SCM ServiceMain name %q does not match configured service %q", actual, expected)
+	}
+	return nil
+}
+
+func runServicePreflight(reportStatus func(uint32, uint32, uint32) error, preflight func() error) error {
+	if reportStatus == nil {
+		return errors.New("SCM service status reporter is required")
+	}
+	if preflight == nil {
+		return reportStatus(serviceRunning, serviceAcceptStop|serviceAcceptShutdown, 0)
+	}
+	if err := reportStatus(serviceRunning, 0, 0); err != nil {
+		stopErr := reportStatus(serviceStopped, 0, 0)
+		if stopErr != nil {
+			return errors.Join(
+				fmt.Errorf("report SCM running state for identity preflight: %w", err),
+				fmt.Errorf("report SCM stopped state after status failure: %w", stopErr),
+			)
+		}
+		return fmt.Errorf("report SCM running state for identity preflight: %w", err)
+	}
+	if err := preflight(); err != nil {
+		stopErr := reportStatus(serviceStopped, 0, 0)
+		if stopErr != nil {
+			return errors.Join(
+				fmt.Errorf("SCM service identity preflight: %w", err),
+				fmt.Errorf("report SCM stopped state after preflight failure: %w", stopErr),
+			)
+		}
+		return fmt.Errorf("SCM service identity preflight: %w", err)
+	}
+	if err := reportStatus(serviceRunning, serviceAcceptStop|serviceAcceptShutdown, 0); err != nil {
+		stopErr := reportStatus(serviceStopped, 0, 0)
+		if stopErr != nil {
+			return errors.Join(
+				fmt.Errorf("enable SCM controls after identity preflight: %w", err),
+				fmt.Errorf("report SCM stopped state after control-enable failure: %w", stopErr),
+			)
+		}
+		return fmt.Errorf("enable SCM controls after identity preflight: %w", err)
+	}
+	return nil
 }
 
 func serviceControlHandler(control, _, _, _ uintptr) uintptr {
@@ -580,10 +709,18 @@ func serviceControlHandler(control, _, _, _ uintptr) uintptr {
 	}
 	switch uint32(control) {
 	case serviceControlStop, serviceControlShutdown:
-		r.setStatus(serviceStopPending, 0, 10_000)
+		required := serviceAcceptStop
+		if uint32(control) == serviceControlShutdown {
+			required = serviceAcceptShutdown
+		}
 		r.mu.Lock()
+		accepted := r.status.CurrentState == serviceRunning && r.status.ControlsAccepted&required != 0
 		cancel := r.cancel
 		r.mu.Unlock()
+		if !accepted {
+			return 0
+		}
+		_ = r.setStatus(serviceStopPending, 0, 10_000)
 		if cancel != nil {
 			cancel()
 		}
@@ -599,8 +736,12 @@ func serviceControlHandler(control, _, _, _ uintptr) uintptr {
 	return 0
 }
 
-func (r *serviceRunner) setStatus(state, accepts, waitHint uint32) {
+func (r *serviceRunner) setStatus(state, accepts, waitHint uint32) error {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.statusHandle == 0 {
+		return errors.New("SCM service status handle is unavailable")
+	}
 	if state == serviceStartPending || state == serviceStopPending {
 		r.status.CheckPoint++
 	} else {
@@ -610,12 +751,11 @@ func (r *serviceRunner) setStatus(state, accepts, waitHint uint32) {
 	r.status.CurrentState = state
 	r.status.ControlsAccepted = accepts
 	r.status.WaitHint = waitHint
-	st := r.status
-	h := r.statusHandle
-	r.mu.Unlock()
-	if h != 0 {
-		_, _, _ = procSetServiceStatus.Call(h, uintptr(unsafe.Pointer(&st)))
+	result, _, callErr := procSetServiceStatus.Call(r.statusHandle, uintptr(unsafe.Pointer(&r.status)))
+	if result == 0 {
+		return winCallError("SetServiceStatus", callErr)
 	}
+	return nil
 }
 
 func (r *serviceRunner) finish(err error) {
