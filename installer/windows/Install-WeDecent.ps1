@@ -615,6 +615,9 @@ function Assert-WeDecentJournalFile {
         ($item.Attributes -band [IO.FileAttributes]::Directory) -ne 0) {
         throw "Service-state recovery journal is not a plain file: $Path"
     }
+    if ($item.Length -le 0 -or $item.Length -gt 64MB) {
+        throw "Service-state recovery journal has an invalid size: $Path"
+    }
     if ((Get-WeDecentHardLinkCount -Path $Path) -ne 1) {
         throw "Service-state recovery journal has a hard-link alias: $Path"
     }
