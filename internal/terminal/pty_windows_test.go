@@ -164,6 +164,19 @@ func TestWindowsTerminalRestrictedTokenDefaultDACL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer token.Close()
+
+	tokenDescriptor, err := windows.GetSecurityInfo(token, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("read restricted terminal token-object DACL: %v", err)
+	}
+	granted, err := terminalTestAccessCheck(token, tokenDescriptor, windows.TOKEN_ADJUST_PRIVILEGES)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if granted {
+		t.Fatal("restricted terminal token can adjust its own privileges")
+	}
+
 	impersonation := terminalTestImpersonationToken(t, token)
 	defer impersonation.Close()
 
