@@ -489,6 +489,7 @@ func waitForReadyStatus(query func() (serviceStatusProcess, error), timeout time
 	hardDeadline := started.Add(timeout * 4)
 	progressDeadline := started.Add(timeout)
 	var lastCheckpoint uint32
+	haveCheckpoint := false
 	for {
 		st, err := query()
 		if err != nil {
@@ -501,8 +502,9 @@ func waitForReadyStatus(query func() (serviceStatusProcess, error), timeout time
 			return fmt.Errorf("service stopped before application readiness (win32 exit=%d service exit=%d)", st.Win32ExitCode, st.ServiceSpecificExitCode)
 		}
 		now := time.Now()
-		if st.CurrentState == serviceStartPending && st.CheckPoint > lastCheckpoint {
+		if st.CurrentState == serviceStartPending && (!haveCheckpoint || st.CheckPoint > lastCheckpoint) {
 			lastCheckpoint = st.CheckPoint
+			haveCheckpoint = true
 			waitHint := time.Duration(st.WaitHint) * time.Millisecond
 			if waitHint <= 0 {
 				waitHint = timeout
