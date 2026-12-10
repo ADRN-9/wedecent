@@ -476,9 +476,18 @@ func serviceReady(st serviceStatusProcess) bool {
 }
 
 func waitForReady(h uintptr, timeout time.Duration) error {
+	return waitForReadyStatus(func() (serviceStatusProcess, error) {
+		return queryStatusHandle(h)
+	}, timeout)
+}
+
+func waitForReadyStatus(query func() (serviceStatusProcess, error), timeout time.Duration) error {
+	if query == nil {
+		return errors.New("service status query is required")
+	}
 	deadline := time.Now().Add(timeout)
 	for {
-		st, err := queryStatusHandle(h)
+		st, err := query()
 		if err != nil {
 			return err
 		}
@@ -486,10 +495,10 @@ func waitForReady(h uintptr, timeout time.Duration) error {
 			return nil
 		}
 		if st.CurrentState == serviceStopped {
-			return fmt.Errorf("service stopped before identity preflight completed (win32 exit=%d service exit=%d)", st.Win32ExitCode, st.ServiceSpecificExitCode)
+			return fmt.Errorf("service stopped before application readiness (win32 exit=%d service exit=%d)", st.Win32ExitCode, st.ServiceSpecificExitCode)
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("service did not complete identity preflight before timeout (state=%s controls=%#x)", stateName(st.CurrentState), st.ControlsAccepted)
+			return fmt.Errorf("service did not report application readiness before timeout (state=%s controls=%#x); it may still be START_PENDING", stateName(st.CurrentState), st.ControlsAccepted)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
