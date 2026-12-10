@@ -1576,11 +1576,76 @@ function Add-MachinePathEntry {
 function Remove-EmptyDirectory {
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return }
+    $directory = $null
+    try {
+        $directory = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch {
+        if ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+            return
+        }
+        throw
+    }
+    if (-not $directory.PSIsContainer -or
+        ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to remove a non-directory or reparse-point path: $Path"
+    }
+
+    $identity = Get-WeDecentFileIdentity -Path $Path
     $child = Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop |
         Select-Object -First 1
     if (-not $child) {
+        if ((Get-WeDecentFileIdentity -Path $Path) -ne $identity) {
+            throw "Directory identity changed before empty-directory cleanup: $Path"
+        }
         Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+    }
+}
+
+function Assert-WeDecentSafeRecursiveRemoval {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    $rootPrefix = $rootFull + '\'
+    $parentPath = Split-Path -Parent $rootFull
+    $rootItem = Get-Item -LiteralPath $rootFull -Force -ErrorAction Stop
+    if (-not $rootItem.PSIsContainer -or
+        ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing recursive cleanup of a non-directory or reparse-point state root: $rootFull"
+    }
+
+    $rootIdentity = Get-WeDecentFileIdentity -Path $rootFull
+    $parentIdentity = Get-WeDecentFileIdentity -Path $parentPath
+    $identities = @{}
+    $identities[$rootFull] = $rootIdentity
+    $items = @(Get-ChildItem -LiteralPath $rootFull -Force -Recurse -ErrorAction Stop)
+    foreach ($item in $items) {
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing recursive state cleanup across a reparse point: $($item.FullName)"
+        }
+        $itemFull = [IO.Path]::GetFullPath($item.FullName)
+        if (-not $itemFull.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Recursive state cleanup entry escaped its root: $itemFull"
+        }
+        if (-not $item.PSIsContainer -and (Get-WeDecentHardLinkCount -Path $itemFull) -ne 1) {
+            throw "Refusing recursive state cleanup of a hard-linked file: $itemFull"
+        }
+        $identities[$itemFull] = Get-WeDecentFileIdentity -Path $itemFull
+    }
+
+    foreach ($itemPath in $identities.Keys) {
+        if ((Get-WeDecentFileIdentity -Path $itemPath) -ne $identities[$itemPath]) {
+            throw "Filesystem identity changed during recursive state cleanup preflight: $itemPath"
+        }
+    }
+    if ((Get-WeDecentFileIdentity -Path $parentPath) -ne $parentIdentity) {
+        throw "State-root parent identity changed during recursive cleanup preflight: $parentPath"
+    }
+
+    return [pscustomobject]@{
+        Path = $rootFull
+        Identity = $rootIdentity
+        ParentPath = $parentPath
+        ParentIdentity = $parentIdentity
     }
 }
 
@@ -1631,8 +1696,29 @@ function Invoke-WeDecentFreshInstallStateCleanup {
         Write-Warning "Preserving service-state directory '$StateDir' and its recovery material."
     } elseif (-not $StateExisted) {
         try {
-            Remove-Item -LiteralPath $StateDir -Recurse -Force -ErrorAction Stop
-            if (Test-Path -LiteralPath $StateDir -ErrorAction Stop) { throw 'Installer-created state directory remains after cleanup.' }
+            $stateItem = $null
+            try {
+                $stateItem = Get-Item -LiteralPath $StateDir -Force -ErrorAction Stop
+            } catch {
+                if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                    throw
+                }
+            }
+            if ($stateItem) {
+                if (-not $stateItem.PSIsContainer -or
+                    ($stateItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw 'Installer-created state path is not a regular directory.'
+                }
+                $removal = Assert-WeDecentSafeRecursiveRemoval -Path $StateDir
+                if ((Get-WeDecentFileIdentity -Path $removal.Path) -ne $removal.Identity -or
+                    (Get-WeDecentFileIdentity -Path $removal.ParentPath) -ne $removal.ParentIdentity) {
+                    throw 'State-root or parent identity changed immediately before recursive cleanup.'
+                }
+                Remove-Item -LiteralPath $StateDir -Recurse -Force -ErrorAction Stop
+                if (Test-Path -LiteralPath $StateDir -ErrorAction Stop) {
+                    throw 'Installer-created state directory remains after cleanup.'
+                }
+            }
         } catch {
             $stateCleanupComplete = $false
             Write-Warning "Cannot safely remove installer-created state directory '$StateDir': $($_.Exception.Message)"

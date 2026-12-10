@@ -18,6 +18,137 @@ function Assert-Throws([scriptblock]$Action, [string]$Message) {
     Assert-True $threw $Message
 }
 
+function Get-TestMigrationRecoveryJournals([string]$Root) {
+    $journalName = '.wedecent-state-acl-migration.json'
+    try {
+        $rootItem = $null
+        try {
+            $rootItem = Get-Item -LiteralPath $Root -Force -ErrorAction Stop
+        } catch {
+            if ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                return @()
+            }
+            throw
+        }
+        if (-not $rootItem.PSIsContainer) {
+            throw 'Test fixture root exists but is not a directory.'
+        }
+        if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Test fixture root is a reparse point.'
+        }
+
+        $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+        $rootPrefix = $rootFull + '\'
+        $rootIdentity = Get-WeDecentFileIdentity -Path $rootFull
+        $identities = @{}
+        $identities[$rootFull] = $rootIdentity
+        $journals = [Collections.Generic.List[string]]::new()
+        $items = @(Get-ChildItem -LiteralPath $rootFull -Force -Recurse -ErrorAction Stop)
+
+        foreach ($item in $items) {
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Reparse point prevents safe test fixture cleanup: $($item.FullName)"
+            }
+            $itemFull = [IO.Path]::GetFullPath($item.FullName)
+            if (-not $itemFull.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Test fixture entry escaped its isolated root: $itemFull"
+            }
+            if ($item.Name -ieq $journalName) {
+                if ($item.PSIsContainer) {
+                    throw "Recovery journal path is a directory: $itemFull"
+                }
+                $journals.Add($itemFull)
+            }
+            if (-not $item.PSIsContainer -and (Get-WeDecentHardLinkCount -Path $itemFull) -ne 1) {
+                throw "Hard-linked file prevents safe test fixture cleanup: $itemFull"
+            }
+            $identities[$itemFull] = Get-WeDecentFileIdentity -Path $itemFull
+        }
+
+        foreach ($itemPath in $identities.Keys) {
+            if ((Get-WeDecentFileIdentity -Path $itemPath) -ne $identities[$itemPath]) {
+                throw "Filesystem identity changed during test fixture scan: $itemPath"
+            }
+        }
+        return $journals.ToArray()
+    } catch {
+        throw "Cannot establish recovery-journal status beneath '$Root': $($_.Exception.Message)"
+    }
+}
+
+function Remove-TestMigrationFixtures {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [string]$ServiceSid = '',
+        [string]$ServiceAccountName = ''
+    )
+
+    $journals = @(Get-TestMigrationRecoveryJournals -Root $Root)
+    if ($journals.Count -gt 0) {
+        Write-Warning "Preserving isolated test fixtures because recovery journals remain: $($journals -join ', ')"
+        return $false
+    }
+
+    $rootItem = $null
+    try {
+        $rootItem = Get-Item -LiteralPath $Root -Force -ErrorAction Stop
+    } catch {
+        if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+            throw
+        }
+    }
+    if ($rootItem) {
+        if (-not $rootItem.PSIsContainer) {
+            throw 'Test fixture root exists but is not a directory.'
+        }
+        $rootIdentity = Get-WeDecentFileIdentity -Path $Root
+        $journals = @(Get-TestMigrationRecoveryJournals -Root $Root)
+        if ($journals.Count -gt 0) {
+            Write-Warning "Preserving isolated test fixtures because recovery journals appeared during cleanup: $($journals -join ', ')"
+            return $false
+        }
+        if ((Get-WeDecentFileIdentity -Path $Root) -ne $rootIdentity) {
+            throw 'Isolated test root identity changed before recursive cleanup.'
+        }
+        Remove-Item -LiteralPath $Root -Force -Recurse -ErrorAction Stop
+        if (Test-Path -LiteralPath $Root -ErrorAction Stop) {
+            throw 'Isolated test root remains after recursive cleanup.'
+        }
+    }
+
+    if ($ServiceSid) {
+        $profiles = @(Get-CimInstance Win32_UserProfile -Filter "SID='$ServiceSid'" -ErrorAction Stop)
+        foreach ($profile in $profiles) {
+            if ($profile.Loaded) {
+                throw 'Migration test service profile is still loaded; preserving the service identity.'
+            }
+            Remove-CimInstance -InputObject $profile -ErrorAction Stop
+        }
+    }
+    if ($ServiceAccountName -and (Get-LocalUser -Name $ServiceAccountName -ErrorAction SilentlyContinue)) {
+        Remove-LocalUser -Name $ServiceAccountName -ErrorAction Stop
+    }
+    return $true
+}
+
+function Invoke-TestActualInstallerCatch([string]$Message) {
+    $completed = $false
+    try {
+        try {
+            throw [InvalidOperationException]::new($Message)
+        } catch {
+            . $actualFreshInstallCatch
+        }
+        throw 'The actual installer catch returned without its expected failure.'
+    } catch {
+        if ($_.Exception.Message -notlike 'Fresh installation failed; rollback was attempted:*') {
+            throw
+        }
+        $completed = $true
+    }
+    Assert-True $completed 'The actual fresh-install catch did not execute its failure path.'
+}
+
 function Assert-TestProtectedMigrationParent([string]$Path, [string]$ServiceSid) {
     $identity = Get-WeDecentFileIdentity -Path $Path
     $sddl = [WeDecentInstallerNative]::GetSecurityDescriptorByIdentity($Path, $identity, $true)
@@ -196,6 +327,13 @@ $functionAsts = $ast.FindAll({
 foreach ($functionAst in $functionAsts) {
     . ([scriptblock]::Create($functionAst.Extent.Text))
 }
+$installerCatchAsts = $ast.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.CatchClauseAst] -and
+        $node.Body.Extent.Text -match '(?m)^\s*\$failed\s*=\s*\$_\s*$'
+}, $true)
+Assert-True ($installerCatchAsts.Count -eq 1) 'Could not uniquely locate the actual fresh-install installer catch.'
+$actualFreshInstallCatch = [scriptblock]::Create($installerCatchAsts[0].Body.Extent.Text)
 
 $originalProgramData = $env:ProgramData
 $testProgramData = Join-Path $env:TEMP ('WeDecent-MigrationTest-' + [Guid]::NewGuid().ToString('N'))
@@ -206,6 +344,7 @@ $parent = Split-Path -Parent $stateRoot
 $journalPath = Join-Path $parent '.wedecent-state-acl-migration.json'
 $nestedParent = Join-Path $trustedRoot 'nested'
 $nestedStateRoot = Join-Path $nestedParent 'agent'
+$nestedJournalPath = Join-Path $nestedParent '.wedecent-state-acl-migration.json'
 $replaceParent = Join-Path $trustedRoot 'replace-parent'
 $replaceState = Join-Path $replaceParent 'agent'
 $replaceJournal = Join-Path $replaceParent '.wedecent-state-acl-migration.json'
@@ -444,87 +583,208 @@ try {
     Remove-Item -LiteralPath $stateRoot -Recurse -Force -ErrorAction Stop
     Remove-Item -LiteralPath $nestedParent -Recurse -Force -ErrorAction Stop
 
-    # Failed rollback must survive the fresh-install cleanup boundary.
+    # Fail migration and its ACL rollback, then execute the actual installer catch.
     $freshParentExisted = Test-Path -LiteralPath $freshParent
     $freshStateExisted = Test-Path -LiteralPath $freshStateRoot
     Initialize-WeDecentServiceState -Path $freshStateRoot -ServiceSid $serviceSid
     $freshRollbackFile = Join-Path $freshStateRoot 'rollback-state.json'
     [IO.File]::WriteAllText($freshRollbackFile, 'rollback')
-    $freshRootEntry = New-TestJournalEntry $freshStateRoot
-    $freshFileEntry = New-TestJournalEntry $freshRollbackFile
-    $freshOriginalSddl = $freshFileEntry.sddl
     Set-TestPrivateFileAcl -Path $freshRollbackFile
-    $null = Write-TestJournal $freshJournalPath @($freshRootEntry, $freshFileEntry)
+    $freshOriginalSddl = (New-TestJournalEntry $freshRollbackFile).sddl
 
     $originalSetter = (Get-Command Set-WeDecentAclByHandle -CommandType Function).ScriptBlock
     $targetPath = $freshRollbackFile
     $injectedSetter = {
         param([string]$Path, [string]$Sddl, [string]$Identity, [bool]$IsDirectory)
-        if ($Path -eq $targetPath) { throw 'injected recovery ACL write failure' }
+        if ($Path -eq $targetPath) { throw 'injected migration and rollback ACL write failure' }
         & $originalSetter -Path $Path -Sddl $Sddl -Identity $Identity -IsDirectory:$IsDirectory
     }.GetNewClosure()
     Set-Item -Path Function:\Set-WeDecentAclByHandle -Value $injectedSetter
+    $migrationFailureMessage = ''
     try {
-        Assert-Throws {
-            Restore-WeDecentServiceStateAclJournal -JournalPath $freshJournalPath -StateRoot $freshStateRoot -ParentIdentity (Get-WeDecentFileIdentity -Path $freshParent) -ServiceSid $serviceSid
-        } 'Recovery failure injection did not fail.'
-        Assert-True (Test-Path -LiteralPath $freshJournalPath) 'Failed rollback removed its recovery journal.'
-
-        $pending = Test-WeDecentServiceStateRecoveryPending -StateDir $freshStateRoot -FailureMessage "Rollback remains journaled at $freshJournalPath"
-        Assert-True $pending 'Failed rollback was not classified as recovery-pending.'
-        $null = Invoke-WeDecentFreshInstallStateCleanup -StateDir $freshStateRoot -StateExisted $freshStateExisted -StateParentExisted $freshParentExisted -StateInitializationComplete $false -CreatedAccount $true -ServiceAccountName $serviceAccountName -ServiceAccountSid $serviceSid -FailureMessage "Rollback remains journaled at $freshJournalPath"
-        Assert-True (Test-Path -LiteralPath $freshStateRoot) 'Fresh-install cleanup deleted state required for recovery.'
-        Assert-True (Test-Path -LiteralPath $freshJournalPath) 'Fresh-install cleanup deleted the retained recovery journal.'
-        $retainedUser = Get-LocalUser -Name $serviceAccountName -ErrorAction Stop
-        Assert-True ($retainedUser.SID.Value -eq $serviceSid) 'Fresh-install cleanup removed or replaced the recovery service identity.'
+        try {
+            Initialize-WeDecentServiceState -Path $freshStateRoot -ServiceSid $serviceSid
+            throw 'Expected service-state migration failure did not occur.'
+        } catch {
+            $migrationFailureMessage = $_.Exception.Message
+        }
+        Assert-True ($migrationFailureMessage -match 'Rollback remains journaled') 'Injected migration failure did not retain a rollback journal.'
+        Assert-True (Test-Path -LiteralPath $freshJournalPath) 'Failed migration rollback removed its recovery journal.'
     } finally {
         Set-Item -Path Function:\Set-WeDecentAclByHandle -Value $originalSetter
     }
 
-    # A later recovery attempt succeeds; only then may normal cleanup remove state and identity.
+    $StateDir = $freshStateRoot
+    $stateExisted = $freshStateExisted
+    $stateParentExisted = $freshParentExisted
+    $stateInitializationComplete = $false
+    $createdAccount = $true
+    $hadLogonRight = $false
+    $installDirExisted = $true
+    $AddToMachinePath = $false
+    $ServiceAccountName = $serviceAccountName
+    $localUser = [pscustomobject]@{ SID = [pscustomobject]@{ Value = $serviceSid } }
+    $attemptedBinaryNames = @()
+    $binaryOriginalState = @{}
+    $binaryDestinations = @{}
+    $script:InstallerCatchRollbackFailureObserved = $false
+    $script:InstallerCatchLogonRightRollbackObserved = $false
+    $originalRollbackBinaries = (Get-Command Rollback-Binaries -CommandType Function).ScriptBlock
+    $originalSetServiceLogonRight = (Get-Command Set-ServiceLogonRight -CommandType Function).ScriptBlock
+    Set-Item -Path Function:\Get-Service -Value {
+        [CmdletBinding()]
+        param([string]$Name)
+        return $null
+    }
+    Set-Item -Path Function:\Rollback-Binaries -Value {
+        [CmdletBinding()]
+        param([string[]]$AttemptedNames, [hashtable]$OriginalState, [hashtable]$Destinations)
+        $script:InstallerCatchRollbackFailureObserved = $true
+        throw 'injected installer binary rollback failure'
+    }
+    Set-Item -Path Function:\Set-ServiceLogonRight -Value {
+        [CmdletBinding()]
+        param([string]$Sid, [bool]$Present)
+        $script:InstallerCatchLogonRightRollbackObserved = $true
+    }
+    try {
+        Invoke-TestActualInstallerCatch -Message $migrationFailureMessage
+        Assert-True $script:InstallerCatchRollbackFailureObserved 'Installer catch did not exercise the injected rollback failure.'
+        Assert-True $script:InstallerCatchLogonRightRollbackObserved 'Installer catch did not exercise logon-right rollback.'
+        Assert-True (Test-Path -LiteralPath $freshStateRoot) 'Actual installer catch deleted state required for recovery.'
+        Assert-True (Test-Path -LiteralPath $freshJournalPath) 'Actual installer catch deleted the retained recovery journal.'
+        $retainedUser = Get-LocalUser -Name $serviceAccountName -ErrorAction Stop
+        Assert-True ($retainedUser.SID.Value -eq $serviceSid) 'Actual installer catch removed or replaced the recovery service identity.'
+    } finally {
+        Remove-Item Function:\Get-Service -ErrorAction SilentlyContinue
+        Set-Item -Path Function:\Rollback-Binaries -Value $originalRollbackBinaries
+        Set-Item -Path Function:\Set-ServiceLogonRight -Value $originalSetServiceLogonRight
+    }
+
+    # A later recovery attempt succeeds; only then may the actual catch clean up.
     Restore-WeDecentServiceStateAclJournal -JournalPath $freshJournalPath -StateRoot $freshStateRoot -ParentIdentity (Get-WeDecentFileIdentity -Path $freshParent) -ServiceSid $serviceSid
     Assert-True (-not (Test-Path -LiteralPath $freshJournalPath)) 'Successful subsequent recovery did not remove the journal.'
-    $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
+    $restoredSddl = (Get-Acl -LiteralPath $freshRollbackFile).GetSecurityDescriptorSddlForm(
+        [Security.AccessControl.AccessControlSections]::Owner -bor
         [Security.AccessControl.AccessControlSections]::Group -bor
         [Security.AccessControl.AccessControlSections]::Access
-    $restoredSddl = (Get-Acl -LiteralPath $freshRollbackFile).GetSecurityDescriptorSddlForm($sections)
+    )
     Assert-True $restoredSddl.Equals($freshOriginalSddl, [StringComparison]::OrdinalIgnoreCase) 'Subsequent recovery did not restore the original file ACL.'
 
-    $null = Invoke-WeDecentFreshInstallStateCleanup -StateDir $freshStateRoot -StateExisted $freshStateExisted -StateParentExisted $freshParentExisted -StateInitializationComplete $false -CreatedAccount $true -ServiceAccountName $serviceAccountName -ServiceAccountSid $serviceSid -FailureMessage 'Later install step failed after verified recovery.'
-    Assert-True (-not (Test-Path -LiteralPath $freshStateRoot)) 'Normal cleanup did not remove state after verified recovery.'
-    Assert-True (-not (Test-Path -LiteralPath $freshParent)) 'Normal cleanup did not remove the empty installer-created state parent.'
-    Assert-True ($null -eq (Get-LocalUser -Name $serviceAccountName -ErrorAction SilentlyContinue)) 'Normal cleanup did not remove the installer-created service account after recovery.'
+    # A nested recovery journal must prevent the test harness from deleting any fixtures.
+    $nestedParentExisted = Test-Path -LiteralPath $nestedParent
+    $nestedStateExisted = Test-Path -LiteralPath $nestedStateRoot
+    Initialize-WeDecentServiceState -Path $nestedStateRoot -ServiceSid $serviceSid
+    $nestedParentIdentity = Get-WeDecentFileIdentity -Path $nestedParent
+    $nestedRootEntry = New-TestJournalEntry $nestedStateRoot
+    $null = Write-TestJournal $nestedJournalPath @($nestedRootEntry)
+    $allJournals = @(Get-TestMigrationRecoveryJournals -Root $testProgramData)
+    Assert-True ($allJournals -contains [IO.Path]::GetFullPath($nestedJournalPath)) 'Recursive fixture scan missed the nested recovery journal.'
+
+    $originalGetChildItemFunction = Get-Command Get-ChildItem -CommandType Function -ErrorAction SilentlyContinue
+    Set-Item -Path Function:\Get-ChildItem -Value {
+        [CmdletBinding()]
+        param([string]$LiteralPath, [switch]$Force, [switch]$Recurse)
+        throw 'injected test-fixture enumeration failure'
+    }
+    try {
+        Assert-Throws {
+            Remove-TestMigrationFixtures -Root $testProgramData -ServiceSid $serviceSid -ServiceAccountName $serviceAccountName
+        } 'Fixture cleanup did not fail closed when recovery-journal status was unknown.'
+        Assert-True (Test-Path -LiteralPath $nestedJournalPath) 'Enumeration failure cleanup deleted the nested recovery journal.'
+    } finally {
+        if ($originalGetChildItemFunction) {
+            Set-Item -Path Function:\Get-ChildItem -Value $originalGetChildItemFunction.ScriptBlock
+        } else {
+            Remove-Item Function:\Get-ChildItem -ErrorAction SilentlyContinue
+        }
+    }
+
+    $fixtureCleanupResult = Remove-TestMigrationFixtures -Root $testProgramData -ServiceSid $serviceSid -ServiceAccountName $serviceAccountName
+    Assert-True (-not $fixtureCleanupResult) 'Fixture cleanup did not stop for the nested recovery journal.'
+    Assert-True (Test-Path -LiteralPath $nestedJournalPath) 'Nested recovery journal did not survive fixture cleanup.'
+    Assert-True (Test-Path -LiteralPath $nestedStateRoot) 'Nested state root did not survive fixture cleanup.'
+    $nestedRetainedUser = Get-LocalUser -Name $serviceAccountName -ErrorAction Stop
+    Assert-True ($nestedRetainedUser.SID.Value -eq $serviceSid) 'Nested recovery cleanup removed the service identity.'
+
+    Restore-WeDecentServiceStateAclJournal -JournalPath $nestedJournalPath -StateRoot $nestedStateRoot -ParentIdentity $nestedParentIdentity -ServiceSid $serviceSid
+    Assert-True (-not (Test-Path -LiteralPath $nestedJournalPath)) 'Nested subsequent recovery did not remove its journal.'
+    $null = Invoke-WeDecentFreshInstallStateCleanup -StateDir $nestedStateRoot -StateExisted $nestedStateExisted -StateParentExisted $nestedParentExisted -StateInitializationComplete $false -CreatedAccount $false -ServiceAccountName $serviceAccountName -ServiceAccountSid $serviceSid -FailureMessage 'Nested recovery completed.'
+    Assert-True (-not (Test-Path -LiteralPath $nestedStateRoot)) 'Nested fixture state remained after successful recovery cleanup.'
+    Assert-True (-not (Test-Path -LiteralPath $nestedParent)) 'Nested fixture parent remained after successful recovery cleanup.'
+
+    # Recursive state cleanup must reject hard-link aliases and reparse points.
+    $cleanupGuardRoot = Join-Path $trustedRoot 'recursive-cleanup-guard'
+    $null = [IO.Directory]::CreateDirectory($cleanupGuardRoot)
+    $cleanupGuardFile = Join-Path $cleanupGuardRoot 'state.bin'
+    $cleanupGuardAlias = Join-Path $testProgramData 'recursive-cleanup-alias.bin'
+    [IO.File]::WriteAllText($cleanupGuardFile, 'guard')
+    [WeDecentInstallerNative]::CreateHardLinkForTest($cleanupGuardAlias, $cleanupGuardFile)
+    Assert-Throws {
+        Assert-WeDecentSafeRecursiveRemoval -Path $cleanupGuardRoot
+    } 'Recursive state cleanup accepted a hard-linked file.'
+    Remove-Item -LiteralPath $cleanupGuardAlias -Force -ErrorAction Stop
+    Remove-Item -LiteralPath $cleanupGuardRoot -Force -Recurse -ErrorAction Stop
+
+    $cleanupReparseRoot = Join-Path $trustedRoot 'recursive-cleanup-reparse'
+    $null = [IO.Directory]::CreateDirectory($cleanupReparseRoot)
+    $cleanupJunction = Join-Path $cleanupReparseRoot 'junction'
+    & $env:ComSpec /c ('mklink /J "' + $cleanupJunction + '" "' + $outsideDirectory + '"') | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) 'Could not create the recursive-cleanup reparse-point fixture.'
+    Assert-Throws {
+        Assert-WeDecentSafeRecursiveRemoval -Path $cleanupReparseRoot
+    } 'Recursive state cleanup accepted a reparse point.'
+    & $env:ComSpec /c ('rmdir "' + $cleanupJunction + '"') | Out-Null
+    Remove-Item -LiteralPath $cleanupReparseRoot -Force -Recurse -ErrorAction Stop
+
+    # Execute the same installer catch after successful recovery; state and identity can now be removed.
+    $script:InstallerCatchRollbackFailureObserved = $false
+    $script:InstallerCatchLogonRightRollbackObserved = $false
+    $originalRollbackBinaries = (Get-Command Rollback-Binaries -CommandType Function).ScriptBlock
+    $originalSetServiceLogonRight = (Get-Command Set-ServiceLogonRight -CommandType Function).ScriptBlock
+    Set-Item -Path Function:\Get-Service -Value {
+        [CmdletBinding()]
+        param([string]$Name)
+        return $null
+    }
+    Set-Item -Path Function:\Rollback-Binaries -Value {
+        [CmdletBinding()]
+        param([string[]]$AttemptedNames, [hashtable]$OriginalState, [hashtable]$Destinations)
+        $script:InstallerCatchRollbackFailureObserved = $true
+        throw 'injected installer binary rollback failure'
+    }
+    Set-Item -Path Function:\Set-ServiceLogonRight -Value {
+        [CmdletBinding()]
+        param([string]$Sid, [bool]$Present)
+        $script:InstallerCatchLogonRightRollbackObserved = $true
+    }
+    try {
+        Invoke-TestActualInstallerCatch -Message 'Later installer step failed after successful service-state recovery.'
+        Assert-True $script:InstallerCatchRollbackFailureObserved 'Successful-recovery catch did not exercise the rollback failure injection.'
+        Assert-True $script:InstallerCatchLogonRightRollbackObserved 'Successful-recovery catch did not exercise logon-right rollback.'
+        Assert-True (-not (Test-Path -LiteralPath $freshStateRoot)) 'Actual installer catch did not remove state after verified recovery.'
+        Assert-True (-not (Test-Path -LiteralPath $freshParent)) 'Actual installer catch did not remove the empty state parent after verified recovery.'
+        Assert-True ($null -eq (Get-LocalUser -Name $serviceAccountName -ErrorAction SilentlyContinue)) 'Actual installer catch did not remove the service identity after verified recovery.'
+    } finally {
+        Remove-Item Function:\Get-Service -ErrorAction SilentlyContinue
+        Set-Item -Path Function:\Rollback-Binaries -Value $originalRollbackBinaries
+        Set-Item -Path Function:\Set-ServiceLogonRight -Value $originalSetServiceLogonRight
+    }
+
+    $missingStatePath = Join-Path $trustedRoot 'never-created\agent'
+    $missingCleanupPreserved = Invoke-WeDecentFreshInstallStateCleanup -StateDir $missingStatePath -StateExisted $false -StateParentExisted $false -StateInitializationComplete $false -CreatedAccount $false -ServiceAccountName $serviceAccountName -ServiceAccountSid $serviceSid -FailureMessage ''
+    Assert-True (-not $missingCleanupPreserved) 'Missing state path was incorrectly treated as incomplete cleanup.'
+    Assert-True (-not (Test-Path -LiteralPath $missingStatePath)) 'Idempotent cleanup created a missing state path.'
 
     Write-Host 'WeDecent installer migration security tests PASS'
 } finally {
     $env:ProgramData = $originalProgramData
-    $pendingJournals = [Collections.Generic.List[string]]::new()
-    foreach ($candidate in @($journalPath, $replaceJournal, $freshJournalPath)) {
-        try {
-            if (Test-Path -LiteralPath $candidate -ErrorAction Stop) { $pendingJournals.Add($candidate) }
-        } catch {
-            $pendingJournals.Add($candidate)
+    try {
+        $cleanupComplete = Remove-TestMigrationFixtures -Root $testProgramData -ServiceSid $serviceSid -ServiceAccountName $serviceAccountName
+        if (-not $cleanupComplete) {
+            Write-Warning "Preserving isolated migration fixtures and service identity. Test root: $testProgramData. Service SID: $serviceSid"
         }
-    }
-    if ($pendingJournals.Count -gt 0) {
-        Write-Warning "Preserving isolated migration fixtures and service identity because recovery material remains or its status is unknown: $($pendingJournals -join ', '). Test root: $testProgramData. Service SID: $serviceSid"
-    } else {
-        try {
-            if (Test-Path -LiteralPath $testProgramData) {
-                Remove-Item -LiteralPath $testProgramData -Force -Recurse -ErrorAction Stop
-            }
-            if ($serviceSid) {
-                $profiles = @(Get-CimInstance Win32_UserProfile -Filter "SID='$serviceSid'" -ErrorAction Stop)
-                foreach ($profile in $profiles) {
-                    if ($profile.Loaded) { throw 'Migration test service profile is still loaded; preserving the service identity.' }
-                    Remove-CimInstance -InputObject $profile -ErrorAction Stop
-                }
-                if (Get-LocalUser -Name $serviceAccountName -ErrorAction SilentlyContinue) {
-                    Remove-LocalUser -Name $serviceAccountName -ErrorAction Stop
-                }
-            }
-        } catch {
-            Write-Warning "Migration test cleanup incomplete; preserving service identity where possible: $($_.Exception.Message)"
-        }
+    } catch {
+        Write-Warning "Migration test cleanup could not establish safe recursive deletion; preserving remaining fixtures and service identity where possible: $($_.Exception.Message)"
     }
 }
