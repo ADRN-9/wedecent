@@ -70,14 +70,14 @@ func TestReplaceStoreFileReportsAmbiguousReplaceFailure(t *testing.T) {
 	writePrivateWindowsStoreTestFile(t, source, []byte("new-trust-data"))
 
 	originalCall := renameWindowsFileAtCall
-	renameWindowsFileAtCall = func(_, _ *uint16) (uintptr, error) {
-		return 0, windows.ERROR_ACCESS_DENIED
+	renameWindowsFileAtCall = func(_, _ windows.Handle, _ string) error {
+		return windows.ERROR_ACCESS_DENIED
 	}
 	defer func() { renameWindowsFileAtCall = originalCall }()
 
 	err := replaceStoreFile(source, destination)
 	if err == nil {
-		t.Fatal("expected injected ReplaceFileW failure")
+		t.Fatal("expected injected native rename failure")
 	}
 	var publicationErr *storePublicationError
 	if !errors.As(err, &publicationErr) {
@@ -86,8 +86,8 @@ func TestReplaceStoreFileReportsAmbiguousReplaceFailure(t *testing.T) {
 	if publicationErr.state != storePublicationUnknown {
 		t.Fatalf("publication state = %d, want unknown", publicationErr.state)
 	}
-	// Do not assert that the old destination survives a failed ReplaceFileW.
-	// The API's multi-step failure semantics do not provide that guarantee.
+	// A failed native rename is treated as ambiguous; callers must reconcile
+	// the actual destination instead of assuming the old file survived.
 }
 
 func TestReplaceStoreFilePublishesAndVerifiesDestinationACL(t *testing.T) {
