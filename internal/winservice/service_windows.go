@@ -162,6 +162,12 @@ const (
 	serviceControlInterrogate = 0x00000004
 	serviceControlShutdown    = 0x00000005
 
+	serviceErrorCallNotImplemented = 120
+	serviceErrorCannotAcceptCtrl   = 1061
+	serviceErrorGenFailure         = 31
+	serviceErrorSpecific           = 1066
+	serviceSpecificStartupFailure  = 1
+
 	serviceAcceptStop     = 0x00000001
 	serviceAcceptShutdown = 0x00000004
 
@@ -563,11 +569,14 @@ type serviceRunner struct {
 	namePtr      *uint16
 	preflight    func() error
 	execute      func(context.Context) error
-	statusHandle uintptr
-	status       serviceStatus
-	cancel       context.CancelFunc
-	err          error
-	done         chan struct{}
+	statusHandle  uintptr
+	status        serviceStatus
+	cancel        context.CancelFunc
+	err           error
+	done          chan struct{}
+	reportStatus  func(uintptr, *serviceStatus) error
+	terminal      bool
+	stopRequested bool
 }
 
 var (
@@ -582,7 +591,7 @@ func serviceMain(argc, argv uintptr) uintptr {
 	r := activeRunner
 	serviceRunMu.Unlock()
 	if r == nil {
-		return 0
+		return uintptr(serviceErrorGenFailure)
 	}
 	h, _, callErr := procRegisterServiceCtrlHandlerExW.Call(
 		uintptr(unsafe.Pointer(r.namePtr)),
@@ -596,24 +605,17 @@ func serviceMain(argc, argv uintptr) uintptr {
 	r.mu.Lock()
 	r.statusHandle = h
 	r.mu.Unlock()
-	if err := r.setStatus(serviceStartPending, 0, 10_000); err != nil {
-		_ = r.setStatus(serviceStopped, 0, 0)
-		r.finish(fmt.Errorf("report SCM start-pending state: %w", err))
+	if err := r.setStatus(serviceStartPending, 0, 30_000); err != nil {
+		r.stop(fmt.Errorf("report SCM start-pending state: %w", err))
 		return 0
 	}
 	actualName, err := serviceMainServiceName(argc, argv)
 	if err != nil {
-		if stopErr := r.setStatus(serviceStopped, 0, 0); stopErr != nil {
-			err = errors.Join(err, fmt.Errorf("report SCM stopped state after invalid ServiceMain arguments: %w", stopErr))
-		}
-		r.finish(err)
+		r.stop(err)
 		return 0
 	}
 	if err := validateServiceMainName(actualName, r.name); err != nil {
-		if stopErr := r.setStatus(serviceStopped, 0, 0); stopErr != nil {
-			err = errors.Join(err, fmt.Errorf("report SCM stopped state after service-name mismatch: %w", stopErr))
-		}
-		r.finish(err)
+		r.stop(err)
 		return 0
 	}
 
@@ -623,21 +625,19 @@ func serviceMain(argc, argv uintptr) uintptr {
 	r.mu.Unlock()
 	if err := runServicePreflight(r.setStatus, r.preflight); err != nil {
 		cancel()
-		r.finish(err)
+		r.stop(err)
 		return 0
 	}
 
 	err = r.execute(ctx)
 	cancel()
-	if statusErr := r.setStatus(serviceStopped, 0, 0); statusErr != nil {
-		statusErr = fmt.Errorf("report SCM stopped state: %w", statusErr)
-		if err == nil {
-			err = statusErr
-		} else {
-			err = errors.Join(err, statusErr)
-		}
+	r.mu.Lock()
+	stopRequested := r.stopRequested
+	r.mu.Unlock()
+	if stopRequested && errors.Is(err, context.Canceled) {
+		err = nil
 	}
-	r.finish(err)
+	r.stop(err)
 	return 0
 }
 
@@ -667,41 +667,18 @@ func runServicePreflight(reportStatus func(uint32, uint32, uint32) error, prefli
 	if reportStatus == nil {
 		return errors.New("SCM service status reporter is required")
 	}
-	if preflight == nil {
-		return reportStatus(serviceRunning, serviceAcceptStop|serviceAcceptShutdown, 0)
-	}
-	// QueryServiceStatusEx only guarantees a usable service PID while RUNNING.
-	// Keep controls disabled during this brief identity-only state; Start waits
-	// for accepted controls, although external SCM observers may see RUNNING.
-	if err := reportStatus(serviceRunning, 0, 0); err != nil {
-		stopErr := reportStatus(serviceStopped, 0, 0)
-		if stopErr != nil {
-			return errors.Join(
-				fmt.Errorf("report SCM running state for identity preflight: %w", err),
-				fmt.Errorf("report SCM stopped state after status failure: %w", stopErr),
-			)
+	if preflight != nil {
+		// Keep the service START_PENDING until its SCM-dispatched process and
+		// configured account have been independently verified.
+		if err := reportStatus(serviceStartPending, 0, 30_000); err != nil {
+			return fmt.Errorf("refresh SCM start-pending state before identity verification: %w", err)
 		}
-		return fmt.Errorf("report SCM running state for identity preflight: %w", err)
-	}
-	if err := preflight(); err != nil {
-		stopErr := reportStatus(serviceStopped, 0, 0)
-		if stopErr != nil {
-			return errors.Join(
-				fmt.Errorf("SCM service identity preflight: %w", err),
-				fmt.Errorf("report SCM stopped state after preflight failure: %w", stopErr),
-			)
+		if err := preflight(); err != nil {
+			return fmt.Errorf("SCM service identity preflight: %w", err)
 		}
-		return fmt.Errorf("SCM service identity preflight: %w", err)
 	}
 	if err := reportStatus(serviceRunning, serviceAcceptStop|serviceAcceptShutdown, 0); err != nil {
-		stopErr := reportStatus(serviceStopped, 0, 0)
-		if stopErr != nil {
-			return errors.Join(
-				fmt.Errorf("enable SCM controls after identity preflight: %w", err),
-				fmt.Errorf("report SCM stopped state after control-enable failure: %w", stopErr),
-			)
-		}
-		return fmt.Errorf("enable SCM controls after identity preflight: %w", err)
+		return fmt.Errorf("report SCM running state after identity verification: %w", err)
 	}
 	return nil
 }
@@ -711,42 +688,64 @@ func serviceControlHandler(control, _, _, _ uintptr) uintptr {
 	r := activeRunner
 	serviceRunMu.Unlock()
 	if r == nil {
-		return 0
+		return uintptr(serviceErrorGenFailure)
 	}
 	switch uint32(control) {
 	case serviceControlStop, serviceControlShutdown:
-		required := serviceAcceptStop
-		if uint32(control) == serviceControlShutdown {
-			required = serviceAcceptShutdown
-		}
 		r.mu.Lock()
-		accepted := r.status.CurrentState == serviceRunning && r.status.ControlsAccepted&required != 0
-		cancel := r.cancel
-		r.mu.Unlock()
-		if !accepted {
-			return 0
+		if r.stopRequested || !serviceControlAccepted(r.status, uint32(control)) || r.terminal {
+			r.mu.Unlock()
+			return uintptr(serviceErrorCannotAcceptCtrl)
 		}
-		_ = r.setStatus(serviceStopPending, 0, 10_000)
+		statusErr := r.setStatusLocked(serviceStopPending, 0, 10_000)
+		r.stopRequested = true
+		cancel := r.cancel
+		if statusErr != nil {
+			r.err = errors.Join(r.err, fmt.Errorf("report SCM stop-pending state: %w", statusErr))
+		}
+		r.mu.Unlock()
 		if cancel != nil {
 			cancel()
 		}
-	case serviceControlInterrogate:
-		r.mu.Lock()
-		st := r.status
-		h := r.statusHandle
-		r.mu.Unlock()
-		if h != 0 {
-			_, _, _ = procSetServiceStatus.Call(h, uintptr(unsafe.Pointer(&st)))
+		if statusErr != nil {
+			return uintptr(serviceErrorGenFailure)
 		}
+		return 0
+	case serviceControlInterrogate:
+		return r.interrogate()
+	default:
+		return uintptr(serviceErrorCallNotImplemented)
 	}
-	return 0
+}
+
+func serviceControlAccepted(status serviceStatus, control uint32) bool {
+	var required uint32
+	switch control {
+	case serviceControlStop:
+		required = serviceAcceptStop
+	case serviceControlShutdown:
+		required = serviceAcceptShutdown
+	default:
+		return false
+	}
+	return status.CurrentState == serviceRunning && status.ControlsAccepted&required != 0
 }
 
 func (r *serviceRunner) setStatus(state, accepts, waitHint uint32) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.setStatusLocked(state, accepts, waitHint)
+}
+
+func (r *serviceRunner) setStatusLocked(state, accepts, waitHint uint32) error {
 	if r.statusHandle == 0 {
 		return errors.New("SCM service status handle is unavailable")
+	}
+	if r.terminal || r.status.CurrentState == serviceStopped {
+		return errors.New("SCM service status is already terminal")
+	}
+	if state == serviceStopped {
+		return errors.New("use the terminal SCM stop transition")
 	}
 	if state == serviceStartPending || state == serviceStopPending {
 		r.status.CheckPoint++
@@ -757,11 +756,76 @@ func (r *serviceRunner) setStatus(state, accepts, waitHint uint32) error {
 	r.status.CurrentState = state
 	r.status.ControlsAccepted = accepts
 	r.status.WaitHint = waitHint
+	return r.publishStatusLocked()
+}
+
+func (r *serviceRunner) publishStatusLocked() error {
+	if r.reportStatus != nil {
+		return r.reportStatus(r.statusHandle, &r.status)
+	}
 	result, _, callErr := procSetServiceStatus.Call(r.statusHandle, uintptr(unsafe.Pointer(&r.status)))
 	if result == 0 {
 		return winCallError("SetServiceStatus", callErr)
 	}
 	return nil
+}
+
+func (r *serviceRunner) interrogate() uintptr {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.statusHandle == 0 || r.terminal {
+		return 0
+	}
+	if err := r.publishStatusLocked(); err != nil {
+		return uintptr(serviceErrorGenFailure)
+	}
+	return 0
+}
+
+func (r *serviceRunner) stop(err error) {
+	r.mu.Lock()
+	if r.err != nil {
+		if err == nil {
+			err = r.err
+		} else {
+			err = errors.Join(r.err, err)
+		}
+	}
+	statusErr := r.setStoppedLocked(err)
+	r.mu.Unlock()
+	if statusErr != nil {
+		statusErr = fmt.Errorf("report SCM stopped state: %w", statusErr)
+		if err == nil {
+			err = statusErr
+		} else {
+			err = errors.Join(err, statusErr)
+		}
+	}
+	r.finish(err)
+}
+
+func (r *serviceRunner) setStoppedLocked(err error) error {
+	if r.statusHandle == 0 {
+		return errors.New("SCM service status handle is unavailable")
+	}
+	if r.terminal {
+		return errors.New("SCM service STOPPED status was already reported")
+	}
+	// STOPPED is terminal even if SetServiceStatus fails: never publish a
+	// second status after this final attempt.
+	r.terminal = true
+	r.status.ServiceType = serviceWin32OwnProcess
+	r.status.CurrentState = serviceStopped
+	r.status.ControlsAccepted = 0
+	r.status.CheckPoint = 0
+	r.status.WaitHint = 0
+	r.status.Win32ExitCode = 0
+	r.status.ServiceSpecificExitCode = 0
+	if err != nil {
+		r.status.Win32ExitCode = serviceErrorSpecific
+		r.status.ServiceSpecificExitCode = serviceSpecificStartupFailure
+	}
+	return r.publishStatusLocked()
 }
 
 func (r *serviceRunner) finish(err error) {
