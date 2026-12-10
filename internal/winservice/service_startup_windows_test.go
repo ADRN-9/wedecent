@@ -490,6 +490,7 @@ func TestWaitForReadyStatusCheckpointExtendsProgressDeadline(t *testing.T) {
 	statuses := []serviceStatusProcess{
 		{CurrentState: serviceStartPending, CheckPoint: 1},
 		{CurrentState: serviceStartPending, CheckPoint: 2},
+		{CurrentState: serviceStartPending, CheckPoint: 3},
 		{CurrentState: serviceRunning, ControlsAccepted: serviceAcceptStop | serviceAcceptShutdown},
 	}
 	calls := 0
@@ -497,7 +498,7 @@ func TestWaitForReadyStatusCheckpointExtendsProgressDeadline(t *testing.T) {
 		status := statuses[calls]
 		calls++
 		return status, nil
-	}, 150*time.Millisecond)
+	}, 250*time.Millisecond)
 	if err != nil {
 		t.Fatalf("checkpointed startup timed out despite progress: %v", err)
 	}
