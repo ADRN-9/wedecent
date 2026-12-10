@@ -438,23 +438,22 @@ func runServiceRun(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := winservice.VerifyCurrentServiceSID(serviceName, serviceSID); err != nil {
-		return fmt.Errorf("verify SCM service identity: %w", err)
-	}
 	cfg, err := parseServeConfig(serveArgs)
 	if err != nil {
 		return err
 	}
-	logFile, err := openServiceLog(cfg.StateDir)
-	if err != nil {
-		return err
-	}
-	defer logFile.Close()
-	logger := slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	slog.SetDefault(logger)
-	return winservice.Run(serviceName, func(ctx context.Context) error {
+	return winservice.RunWithPreflight(serviceName, func() error {
+		return winservice.VerifyCurrentServiceSID(serviceName, serviceSID)
+	}, func(ctx context.Context) error {
+		logFile, err := openServiceLog(cfg.StateDir)
+		if err != nil {
+			return err
+		}
+		defer logFile.Close()
+		logger := slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		slog.SetDefault(logger)
 		logger.Info("service starting", "service", serviceName, "state", cfg.StateDir)
-		err := runAgent(ctx, cfg)
+		err = runAgent(ctx, cfg)
 		if err != nil {
 			logger.Error("service stopped with error", "error", err)
 		} else {
