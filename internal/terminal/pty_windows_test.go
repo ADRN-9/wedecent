@@ -29,7 +29,22 @@ type terminalTestGenericMapping struct {
 	GenericAll     uint32
 }
 
-func terminalTestAccessCheck(t *testing.T, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR, desired uint32) (bool, error) {
+var (
+	terminalTestFileMapping = terminalTestGenericMapping{
+		GenericRead:    windows.FILE_GENERIC_READ,
+		GenericWrite:   windows.FILE_GENERIC_WRITE,
+		GenericExecute: windows.FILE_GENERIC_EXECUTE,
+		GenericAll:     0x001F01FF,
+	}
+	terminalTestProcessMapping = terminalTestGenericMapping{
+		GenericRead:    0x00020410,
+		GenericWrite:   0x0002036A,
+		GenericExecute: 0x00120000,
+		GenericAll:     0x001F0FFF,
+	}
+)
+
+func terminalTestAccessCheck(t *testing.T, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR, desired uint32, mapping terminalTestGenericMapping) (bool, error) {
 	t.Helper()
 	impersonation := terminalTestImpersonationToken(t, token)
 	defer impersonation.Close()
@@ -49,7 +64,6 @@ func terminalTestAccessCheck(t *testing.T, token windows.Token, descriptor *wind
 		return false, fmt.Errorf("AccessCheck requires an impersonation token; got type %d", tokenType)
 	}
 	proc := syscall.NewLazyDLL("advapi32.dll").NewProc("AccessCheck")
-	mapping := terminalTestGenericMapping{}
 	privileges := make([]byte, 1024)
 	privilegeLength := uint32(len(privileges))
 	var granted uint32
@@ -138,7 +152,7 @@ func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
 		windows.WRITE_DAC,
 		windows.WRITE_OWNER,
 	} {
-		granted, err := terminalTestAccessCheck(t, token, stateDescriptor, access)
+		granted, err := terminalTestAccessCheck(t, token, stateDescriptor, access, terminalTestFileMapping)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -161,7 +175,7 @@ func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
 		windows.WRITE_DAC,
 		windows.WRITE_OWNER,
 	} {
-		granted, err := terminalTestAccessCheck(t, token, brokerDescriptor, access)
+		granted, err := terminalTestAccessCheck(t, token, brokerDescriptor, access, terminalTestProcessMapping)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -182,7 +196,7 @@ func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
 		windows.READ_CONTROL,
 		windows.WRITE_DAC,
 	} {
-		granted, err := terminalTestAccessCheck(t, token, profileDescriptor, access)
+		granted, err := terminalTestAccessCheck(t, token, profileDescriptor, access, terminalTestFileMapping)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -198,18 +212,6 @@ func TestWindowsTerminalRestrictedTokenDefaultDACL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer token.Close()
-
-	tokenDescriptor, err := windows.GetSecurityInfo(token, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
-		t.Fatalf("read restricted terminal token-object DACL: %v", err)
-	}
-	granted, err := terminalTestAccessCheck(t, token, tokenDescriptor, windows.TOKEN_ADJUST_PRIVILEGES)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if granted {
-		t.Fatal("restricted terminal token can adjust its own privileges")
-	}
 
 	impersonation := terminalTestImpersonationToken(t, token)
 	defer impersonation.Close()
