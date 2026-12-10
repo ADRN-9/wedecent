@@ -584,11 +584,6 @@ func serviceMain(argc, argv uintptr) uintptr {
 	if r == nil {
 		return 0
 	}
-	actualName, err := serviceMainServiceName(argc, argv)
-	if err != nil {
-		r.finish(err)
-		return 0
-	}
 	h, _, callErr := procRegisterServiceCtrlHandlerExW.Call(
 		uintptr(unsafe.Pointer(r.namePtr)),
 		serviceCtrlCallback,
@@ -604,6 +599,14 @@ func serviceMain(argc, argv uintptr) uintptr {
 	if err := r.setStatus(serviceStartPending, 0, 10_000); err != nil {
 		_ = r.setStatus(serviceStopped, 0, 0)
 		r.finish(fmt.Errorf("report SCM start-pending state: %w", err))
+		return 0
+	}
+	actualName, err := serviceMainServiceName(argc, argv)
+	if err != nil {
+		if stopErr := r.setStatus(serviceStopped, 0, 0); stopErr != nil {
+			err = errors.Join(err, fmt.Errorf("report SCM stopped state after invalid ServiceMain arguments: %w", stopErr))
+		}
+		r.finish(err)
 		return 0
 	}
 	if err := validateServiceMainName(actualName, r.name); err != nil {
