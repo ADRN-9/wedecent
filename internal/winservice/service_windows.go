@@ -560,7 +560,7 @@ func RunWithPreflightReady(name string, preflight func() error, execute func(con
 	if err != nil {
 		return err
 	}
-	r := &serviceRunner{name: name, namePtr: namePtr, preflight: preflight, execute: execute, done: make(chan struct{})}
+	r := &serviceRunner{name: name, namePtr: namePtr, preflight: preflight, execute: execute}
 	serviceRunMu.Lock()
 	if activeRunner != nil {
 		serviceRunMu.Unlock()
