@@ -850,11 +850,17 @@ function Initialize-WeDecentServiceState {
         $parentIdentity = $trustedRootIdentity
     }
 
+    $rootExisted = Test-Path -LiteralPath $rootFull
     $root = [IO.Directory]::CreateDirectory($rootFull)
     $rootFull = [IO.Path]::GetFullPath($root.FullName).TrimEnd('\', '/')
     $rootItem = Get-Item -LiteralPath $rootFull -Force -ErrorAction Stop
     if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
         throw 'Service state root must not be a reparse point.'
+    }
+    if (-not $rootExisted) {
+        $newRootIdentity = Get-WeDecentFileIdentity -Path $rootFull
+        $newRootSddl = 'O:BA G:BA D:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;' + $ServiceSid + ')'
+        Set-WeDecentAclByHandle -Path $rootFull -Sddl $newRootSddl -Identity $newRootIdentity -IsDirectory:$true
     }
     $journalPath = Join-Path $parentFull '.wedecent-state-acl-migration.json'
     $journalTemp = "$journalPath.$([Guid]::NewGuid().ToString('N')).tmp"
