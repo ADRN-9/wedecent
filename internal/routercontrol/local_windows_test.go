@@ -36,14 +36,18 @@ func routerAdminTestImpersonationToken(t *testing.T, restricted bool) windows.To
 	source := processToken
 	var restrictedToken windows.Token
 	if restricted {
+		usersSID, err := windows.StringToSid("S-1-5-32-545")
+		if err != nil {
+			t.Fatal(err)
+		}
 		authenticatedUsers, err := windows.StringToSid("S-1-5-11")
 		if err != nil {
 			t.Fatal(err)
 		}
-		restrictingSIDs := []windows.SIDAndAttributes{{
-			Sid:        authenticatedUsers,
-			Attributes: windows.SE_GROUP_ENABLED,
-		}}
+		restrictingSIDs := []windows.SIDAndAttributes{
+			{Sid: usersSID, Attributes: windows.SE_GROUP_ENABLED},
+			{Sid: authenticatedUsers, Attributes: windows.SE_GROUP_ENABLED},
+		}
 		proc := syscall.NewLazyDLL("advapi32.dll").NewProc("CreateRestrictedToken")
 		result, _, callErr := proc.Call(
 			uintptr(processToken),
