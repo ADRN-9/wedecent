@@ -473,6 +473,19 @@ func TestWaitForReadyStatusRequiresBothControls(t *testing.T) {
 }
 
 
+
+func TestWaitForReadyStatusHonorsInitialWaitHintWithoutCheckpoint(t *testing.T) {
+	err := waitForReadyStatus(func() (serviceStatusProcess, error) {
+		return serviceStatusProcess{
+			CurrentState: serviceStartPending,
+			WaitHint:     50,
+		}, nil
+	}, time.Second)
+	if err == nil {
+		t.Fatal("startup without checkpoint progress exceeded its initial wait hint")
+	}
+}
+
 func TestWaitForReadyStatusCheckpointExtendsProgressDeadline(t *testing.T) {
 	statuses := []serviceStatusProcess{
 		{CurrentState: serviceStartPending, CheckPoint: 1},
