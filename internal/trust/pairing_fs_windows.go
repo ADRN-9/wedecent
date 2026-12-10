@@ -382,6 +382,8 @@ func openWindowsPathWithSecurity(path string, access uint32, creation uint32, fl
 		return windows.InvalidHandle, err
 	}
 	handle, err := windows.CreateFile(name, access|windows.READ_CONTROL, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, security, creation, flags|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	runtime.KeepAlive(name)
+	runtime.KeepAlive(security)
 	if err != nil {
 		return windows.InvalidHandle, err
 	}
@@ -435,6 +437,10 @@ func openWindowsRelativeDirectory(parent windows.Handle, name string, access uin
 		0,
 		0,
 	)
+	runtime.KeepAlive(name16)
+	runtime.KeepAlive(&objectName)
+	runtime.KeepAlive(&attributes)
+	runtime.KeepAlive(&ioStatus)
 	if err != nil {
 		return windows.InvalidHandle, fmt.Errorf("open state path component relative to parent handle: %w", err)
 	}
