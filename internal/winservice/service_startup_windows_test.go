@@ -145,27 +145,27 @@ func TestVerifyCurrentServiceSIDRejectsStatusTypeAndSecondObservationChanges(t *
 		mutate     func(*fakeServiceIdentityOps)
 	}{
 		{
-			name: "status reports shared process",
-			mutate: func(ops *fakeServiceIdentityOps) {
+			name:   "status reports shared process",
+			mutate:     func(ops *fakeServiceIdentityOps) {
 				ops.observations[0].statusServiceType = 0x20
 			},
 		},
 		{
-			name: "status service type changes",
+			name:       "status service type changes",
 			closeCalls: 1,
 			mutate: func(ops *fakeServiceIdentityOps) {
 				ops.observations[1].statusServiceType = 0x20
 			},
 		},
 		{
-			name: "binary path changes between observations",
+			name:       "binary path changes between observations",
 			closeCalls: 1,
 			mutate: func(ops *fakeServiceIdentityOps) {
 				ops.observations[1].binaryPathName = windows.ComposeCommandLine([]string{"C:\\Windows\\System32\\cmd.exe"})
 			},
 		},
 		{
-			name: "service type changes between observations",
+			name:       "service type changes between observations",
 			closeCalls: 1,
 			mutate: func(ops *fakeServiceIdentityOps) {
 				ops.observations[1].serviceType = 0x20
