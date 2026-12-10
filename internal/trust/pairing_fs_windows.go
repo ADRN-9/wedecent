@@ -518,7 +518,6 @@ func openSecureStateDir(path string, create bool, serviceSID *windows.SID) (wind
 }
 
 func lockWindowsFile(path string, serviceSID *windows.SID) (func(), error) {
-	installerMigration := serviceSID != nil
 	if serviceSID == nil {
 		var err error
 		serviceSID, err = currentWindowsUserSID()
@@ -531,58 +530,56 @@ func lockWindowsFile(path string, serviceSID *windows.SID) (func(), error) {
 		return nil, err
 	}
 	access := uint32(windows.GENERIC_READ | windows.GENERIC_WRITE | windows.FILE_READ_ATTRIBUTES)
-	h, err := openWindowsPathWithSecurity(path, access|windows.WRITE_DAC|windows.WRITE_OWNER, windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, security)
+	h, err := openWindowsPathWithSecurity(
+		path,
+		access|windows.WRITE_DAC|windows.WRITE_OWNER,
+		windows.CREATE_NEW,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		security,
+	)
 	created := err == nil
 	if err == windows.ERROR_FILE_EXISTS {
-		existingAccess := access
-		if installerMigration {
-			existingAccess |= windows.WRITE_DAC | windows.WRITE_OWNER
-		}
-		h, err = openWindowsPath(path, existingAccess, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
+		// Tighten only the exact known migration shape; arbitrary ACLs fail closed.
+		h, err = openWindowsPath(
+			path,
+			access|windows.WRITE_DAC|windows.WRITE_OWNER,
+			windows.OPEN_EXISTING,
+			windows.FILE_ATTRIBUTE_NORMAL,
+		)
 	}
 	if err != nil {
 		return nil, err
 	}
-	info := windows.ByHandleFileInformation{}
-	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+	fail := func(err error) (func(), error) {
 		_ = windows.CloseHandle(h)
 		return nil, err
-	}
-	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
-		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
-		info.NumberOfLinks != 1 {
-		_ = windows.CloseHandle(h)
-		return nil, fmt.Errorf("state lock is not a single-link regular file")
 	}
 	if created {
 		if err := applyPrivateWindowsACL(h, serviceSID); err != nil {
-			_ = windows.CloseHandle(h)
-			return nil, err
+			return fail(err)
 		}
-	} else if installerMigration {
-		if err := verifyWindowsACLForInstallerMigration(h, serviceSID); err != nil {
-			_ = windows.CloseHandle(h)
-			return nil, err
+	} else if err := verifyWindowsACL(h, serviceSID); err != nil {
+		if migrationErr := verifyWindowsACLForInstallerMigration(h, serviceSID); migrationErr != nil {
+			return fail(fmt.Errorf("existing lock ACL is neither strict nor an accepted migration shape: %w", migrationErr))
 		}
 		if err := applyPrivateWindowsACL(h, serviceSID); err != nil {
-			_ = windows.CloseHandle(h)
-			return nil, err
+			return fail(fmt.Errorf("tighten inherited lock ACL: %w", err))
 		}
 	}
-	if err := verifyWindowsACL(h, serviceSID); err != nil {
+	var once sync.Once
+	unlock := func() {
+		once.Do(func() {
+			_ = windows.UnlockFileEx(h, 0, 1, 0, &windows.Overlapped{})
+			_ = windows.CloseHandle(h)
+		})
+	}
+	if err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &windows.Overlapped{}); err != nil {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}
-	var overlapped windows.Overlapped
-	if err := windows.LockFileEx(h, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped); err != nil {
-		_ = windows.CloseHandle(h)
-		return nil, fmt.Errorf("lock state file: %w", err)
-	}
-	return func() {
-		_ = windows.UnlockFileEx(h, 0, 1, 0, &overlapped)
-		_ = windows.CloseHandle(h)
-	}, nil
+	return unlock, nil
 }
+
 func rotatePairingSecretFile(dir string, secret string) error {
 	return rotatePairingSecretFileWithSID(dir, secret, nil)
 }

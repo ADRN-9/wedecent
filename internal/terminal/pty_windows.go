@@ -26,14 +26,37 @@ const (
 )
 
 var (
+	brokerProtectionOnce sync.Once
+	brokerProtectionErr error
+
 	kernel32                  = syscall.NewLazyDLL("kernel32.dll")
 	advapi32Terminal           = syscall.NewLazyDLL("advapi32.dll")
 	procCreatePseudoConsole   = kernel32.NewProc("CreatePseudoConsole")
 	procResizePseudoConsole   = kernel32.NewProc("ResizePseudoConsole")
 	procClosePseudoConsole    = kernel32.NewProc("ClosePseudoConsole")
-	procTerminateJobObject    = kernel32.NewProc("TerminateJobObject")
+	procTerminateJobObject       = kernel32.NewProc("TerminateJobObject")
+	procCreateToolhelp32Snapshot = kernel32.NewProc("CreateToolhelp32Snapshot")
+	procThread32First            = kernel32.NewProc("Thread32First")
+	procThread32Next             = kernel32.NewProc("Thread32Next")
+	procOpenThread               = kernel32.NewProc("OpenThread")
+	procGetCurrentThreadID       = kernel32.NewProc("GetCurrentThreadId")
+	procGetProcessIdOfThread    = kernel32.NewProc("GetProcessIdOfThread")
 	procCreateRestrictedToken = advapi32Terminal.NewProc("CreateRestrictedToken")
 )
+
+type threadEntry32 struct {
+	Size           uint32
+	Usage          uint32
+	ThreadID       uint32
+	OwnerProcessID uint32
+	BasePriority   int32
+	DeltaPriority  int32
+	Flags          uint32
+}
+
+type tokenDefaultDACL struct {
+	DefaultDacl *windows.ACL
+}
 
 type windowsExitError struct{ code uint32 }
 
@@ -427,6 +450,26 @@ func createRestrictedTerminalToken() (windows.Token, *windows.SID, *windows.SID,
 		}
 		return 0, nil, nil, errors.New("CreateRestrictedToken failed")
 	}
+	var primaryToken windows.Token
+	if err := windows.DuplicateTokenEx(
+		restrictedToken,
+		windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT,
+		nil,
+		windows.SecurityImpersonation,
+		windows.TokenPrimary,
+		&primaryToken,
+	); err != nil {
+		_ = restrictedToken.Close()
+		return 0, nil, nil, fmt.Errorf("duplicate restricted primary token: %w", err)
+	}
+	_ = restrictedToken.Close()
+	restrictedToken = primaryToken
+	terminalDefaultDACL := "D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" +
+		serviceSID.String() + ")(A;;FA;;;" + terminalSID.String() + ")"
+	if err := setTokenDefaultDACL(restrictedToken, terminalDefaultDACL); err != nil {
+		_ = restrictedToken.Close()
+		return 0, nil, nil, fmt.Errorf("set restricted terminal default DACL: %w", err)
+	}
 	if err := verifyRestrictedTerminalToken(restrictedToken, serviceSID, terminalSID, usersSID, authenticatedUsersSID); err != nil {
 		_ = restrictedToken.Close()
 		return 0, nil, nil, err
@@ -568,6 +611,13 @@ func verifyRestrictedTerminalToken(token windows.Token, serviceSID, terminalSID,
 }
 
 func protectCurrentBrokerProcess(serviceSID *windows.SID) error {
+	brokerProtectionOnce.Do(func() {
+		brokerProtectionErr = protectCurrentBrokerProcessOnce(serviceSID)
+	})
+	return brokerProtectionErr
+}
+
+func protectCurrentBrokerProcessOnce(serviceSID *windows.SID) error {
 	if serviceSID == nil {
 		return errors.New("broker process SID is required")
 	}
@@ -590,6 +640,28 @@ func protectCurrentBrokerProcess(serviceSID *windows.SID) error {
 	if err != nil || dacl == nil {
 		return errors.New("construct broker process DACL returned no ACL")
 	}
+	_, expectedBody, err := securityDescriptorACEBody(descriptor)
+	if err != nil {
+		return err
+	}
+
+	var brokerToken windows.Token
+	if err := windows.OpenProcessToken(
+		windows.CurrentProcess(),
+		windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT,
+		&brokerToken,
+	); err != nil {
+		return fmt.Errorf("open broker token for default DACL protection: %w", err)
+	}
+	if err := setTokenDefaultDACL(brokerToken, sddl); err != nil {
+		_ = brokerToken.Close()
+		return fmt.Errorf("protect broker token default DACL: %w", err)
+	}
+	_ = brokerToken.Close()
+	if err := verifyBrokerDefaultDACL(sddl); err != nil {
+		return err
+	}
+
 	handle, err := windows.OpenProcess(
 		windows.READ_CONTROL|windows.WRITE_DAC,
 		false,
@@ -617,16 +689,172 @@ func protectCurrentBrokerProcess(serviceSID *windows.SID) error {
 	if err != nil {
 		return fmt.Errorf("read protected broker process DACL: %w", err)
 	}
-	body, err := securityDescriptorDACLBody(actual)
+	actualBody, err := securityDescriptorDACLBody(actual)
 	if err != nil {
 		return err
 	}
-	expected := "(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
-	if body != expected {
-		return fmt.Errorf("broker process DACL does not match the exact SYSTEM/Administrators/service SID contract")
+	if actualBody != expectedBody {
+		return errors.New("broker process DACL does not match the exact protected OWNER RIGHTS/SYSTEM/Administrators/service SID contract")
+	}
+	if err := protectBrokerThreadObjects(dacl, expectedBody); err != nil {
+		return fmt.Errorf("protect broker thread objects: %w", err)
 	}
 	return nil
 }
+
+func setTokenDefaultDACL(token windows.Token, sddl string) error {
+	descriptor, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return fmt.Errorf("parse token default DACL: %w", err)
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil || dacl == nil {
+		return errors.New("token default DACL descriptor has no DACL")
+	}
+	value := tokenDefaultDACL{DefaultDacl: dacl}
+	if err := windows.SetTokenInformation(
+		token,
+		windows.TokenDefaultDacl,
+		(*byte)(unsafe.Pointer(&value)),
+		uint32(unsafe.Sizeof(value)),
+	); err != nil {
+		return fmt.Errorf("SetTokenInformation(TokenDefaultDacl): %w", err)
+	}
+	runtime.KeepAlive(descriptor)
+	runtime.KeepAlive(&value)
+	return nil
+}
+
+func verifyBrokerDefaultDACL(sddl string) error {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return fmt.Errorf("create default-DACL verification job: %w", err)
+	}
+	defer windows.CloseHandle(job)
+	actual, err := windows.GetSecurityInfo(job, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("read broker default-DACL verification job: %w", err)
+	}
+	expected, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	_, expectedBody, err := securityDescriptorACEBody(expected)
+	if err != nil {
+		return err
+	}
+	_, actualBody, err := securityDescriptorACEBody(actual)
+	if err != nil {
+		return err
+	}
+	if actualBody != expectedBody {
+		return errors.New("broker token default DACL does not match the exact private-object contract")
+	}
+	return nil
+}
+
+func protectBrokerThreadObjects(dacl *windows.ACL, expectedBody string) error {
+	const th32csSnapThread = 0x00000004
+	snapshot, _, callErr := procCreateToolhelp32Snapshot.Call(th32csSnapThread, 0)
+	if snapshot == 0 || snapshot == ^uintptr(0) {
+		if callErr != syscall.Errno(0) {
+			return fmt.Errorf("CreateToolhelp32Snapshot: %w", callErr)
+		}
+		return errors.New("CreateToolhelp32Snapshot failed")
+	}
+	defer windows.CloseHandle(windows.Handle(snapshot))
+
+	var entry threadEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	first, _, firstErr := procThread32First.Call(snapshot, uintptr(unsafe.Pointer(&entry)))
+	if first == 0 {
+		if errors.Is(firstErr, windows.ERROR_NO_MORE_FILES) {
+			return errors.New("thread snapshot contained no broker threads")
+		}
+		if firstErr != syscall.Errno(0) {
+			return fmt.Errorf("Thread32First: %w", firstErr)
+		}
+		return errors.New("Thread32First failed")
+	}
+
+	processID := uint32(os.Getpid())
+	securityInformation := windows.SECURITY_INFORMATION(
+		windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION,
+	)
+	for {
+		if entry.OwnerProcessID == processID {
+			threadHandle, _, openErr := procOpenThread.Call(
+				uintptr(windows.READ_CONTROL|windows.WRITE_DAC),
+				0,
+				uintptr(entry.ThreadID),
+			)
+			if threadHandle == 0 {
+				if !errors.Is(openErr, windows.ERROR_INVALID_PARAMETER) {
+					if openErr == syscall.Errno(0) {
+						return fmt.Errorf("OpenThread(%d) failed without a Windows error", entry.ThreadID)
+					}
+					return fmt.Errorf("OpenThread(%d) for DACL protection: %w", entry.ThreadID, openErr)
+				}
+			} else {
+				ownerPID, _, ownerErr := procGetProcessIdOfThread.Call(threadHandle)
+				if ownerPID == 0 {
+					_ = windows.CloseHandle(windows.Handle(threadHandle))
+					if errors.Is(ownerErr, windows.ERROR_INVALID_PARAMETER) {
+						goto nextThread
+					}
+					if ownerErr == syscall.Errno(0) {
+						return fmt.Errorf("GetProcessIdOfThread(%d) failed without a Windows error", entry.ThreadID)
+					}
+					return fmt.Errorf("GetProcessIdOfThread(%d): %w", entry.ThreadID, ownerErr)
+				}
+				if uint32(ownerPID) != processID {
+					_ = windows.CloseHandle(windows.Handle(threadHandle))
+					goto nextThread
+				}
+				handle := windows.Handle(threadHandle)
+				setErr := windows.SetSecurityInfo(
+					handle,
+					windows.SE_KERNEL_OBJECT,
+					securityInformation,
+					nil,
+					nil,
+					dacl,
+					nil,
+				)
+				if setErr != nil {
+					_ = windows.CloseHandle(handle)
+					return fmt.Errorf("set broker thread %d DACL: %w", entry.ThreadID, setErr)
+				}
+				actual, getErr := windows.GetSecurityInfo(handle, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
+				if getErr == nil {
+					var actualBody string
+					actualBody, getErr = securityDescriptorDACLBody(actual)
+					if getErr == nil && actualBody != expectedBody {
+						getErr = errors.New("thread DACL differs from the broker private-object contract")
+					}
+				}
+				_ = windows.CloseHandle(handle)
+				if getErr != nil {
+					return fmt.Errorf("verify broker thread %d DACL: %w", entry.ThreadID, getErr)
+				}
+			}
+		}
+	nextThread:
+		entry.Size = uint32(unsafe.Sizeof(entry))
+		next, _, nextErr := procThread32Next.Call(snapshot, uintptr(unsafe.Pointer(&entry)))
+		if next == 0 {
+			if errors.Is(nextErr, windows.ERROR_NO_MORE_FILES) {
+				break
+			}
+			if nextErr != syscall.Errno(0) {
+				return fmt.Errorf("Thread32Next: %w", nextErr)
+			}
+			return errors.New("Thread32Next failed")
+		}
+	}
+	return nil
+}
+
 
 func createTerminalProfile(serviceSID, terminalSID *windows.SID) (string, error) {
 	systemRoot := os.Getenv("SystemRoot")
@@ -756,13 +984,24 @@ func verifyTerminalProfileDirectory(path string, serviceSID, terminalSID *window
 }
 
 func securityDescriptorDACLBody(descriptor *windows.SECURITY_DESCRIPTOR) (string, error) {
+	control, body, err := securityDescriptorACEBody(descriptor)
+	if err != nil {
+		return "", err
+	}
+	if control != "P" && control != "PAI" {
+		return "", fmt.Errorf("security descriptor DACL has unsupported control flags %q", control)
+	}
+	return body, nil
+}
+
+func securityDescriptorACEBody(descriptor *windows.SECURITY_DESCRIPTOR) (string, string, error) {
 	if descriptor == nil {
-		return "", errors.New("security descriptor is missing")
+		return "", "", errors.New("security descriptor is missing")
 	}
 	sddl := descriptor.String()
 	start := strings.Index(sddl, "D:")
 	if start < 0 {
-		return "", errors.New("security descriptor has no DACL")
+		return "", "", errors.New("security descriptor has no DACL")
 	}
 	acl := sddl[start+2:]
 	if end := strings.Index(acl, "S:"); end >= 0 {
@@ -770,13 +1009,9 @@ func securityDescriptorDACLBody(descriptor *windows.SECURITY_DESCRIPTOR) (string
 	}
 	firstACE := strings.IndexByte(acl, '(')
 	if firstACE < 0 {
-		return "", errors.New("security descriptor DACL has no ACEs")
+		return "", "", errors.New("security descriptor DACL has no ACEs")
 	}
-	control := acl[:firstACE]
-	if control != "P" && control != "PAI" {
-		return "", fmt.Errorf("security descriptor DACL has unsupported control flags %q", control)
-	}
-	return acl[firstACE:], nil
+	return acl[:firstACE], acl[firstACE:], nil
 }
 
 func terminalEnvironment(profileDir, term string) ([]uint16, error) {

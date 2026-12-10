@@ -158,6 +158,53 @@ func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
 	}
 }
 
+func TestWindowsTerminalRestrictedTokenDefaultDACL(t *testing.T) {
+	token, serviceSID, terminalSID, err := createRestrictedTerminalToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer token.Close()
+	impersonation := terminalTestImpersonationToken(t, token)
+	defer impersonation.Close()
+
+	err = withTerminalThreadToken(impersonation, func() error {
+		job, err := windows.CreateJobObject(nil, nil)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(job)
+		descriptor, err := windows.GetSecurityInfo(job, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
+		if err != nil {
+			return err
+		}
+		control, body, err := securityDescriptorACEBody(descriptor)
+		if err != nil {
+			return err
+		}
+		if control != "" && control != "P" && control != "PAI" {
+			return fmt.Errorf("unexpected terminal kernel-object DACL control flags %q", control)
+		}
+		expectedDescriptor, err := windows.SecurityDescriptorFromString(
+			"D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" +
+				serviceSID.String() + ")(A;;FA;;;" + terminalSID.String() + ")",
+		)
+		if err != nil {
+			return err
+		}
+		_, expectedBody, err := securityDescriptorACEBody(expectedDescriptor)
+		if err != nil {
+			return err
+		}
+		if body != expectedBody {
+			return errors.New("terminal process default DACL does not include its isolated terminal SID")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWindowsTerminalCannotOpenBrokerProcess(t *testing.T) {
 	token, serviceSID, _, err := createRestrictedTerminalToken()
 	if err != nil {
@@ -171,6 +218,15 @@ func TestWindowsTerminalCannotOpenBrokerProcess(t *testing.T) {
 	defer impersonation.Close()
 
 	err = withTerminalThreadToken(impersonation, func() error {
+		threadID, _, _ := procGetCurrentThreadID.Call()
+		threadHandle, _, threadErr := procOpenThread.Call(0x0008|0x0010|0x0002|0x0040, 0, threadID)
+		if threadHandle != 0 {
+			_ = windows.CloseHandle(windows.Handle(threadHandle))
+			return errors.New("restricted terminal token opened a broker thread")
+		}
+		if !errors.Is(threadErr, windows.ERROR_ACCESS_DENIED) {
+			return fmt.Errorf("OpenThread returned unexpected error: %w", threadErr)
+		}
 		handle, openErr := windows.OpenProcess(0x0010|0x0400, false, uint32(os.Getpid()))
 		if openErr == nil {
 			_ = windows.CloseHandle(handle)
