@@ -95,11 +95,11 @@ func TestRunServicePreflightKeepsStartPendingUntilIdentitySucceeds(t *testing.T)
 	if err := runServicePreflight(report, preflight); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(events, []string{"status", "identity"}) {
+	if !reflect.DeepEqual(events, []string{"status", "identity", "status"}) {
 		t.Fatalf("callback order = %v", events)
 	}
-	if !reflect.DeepEqual(statuses, []uint32{serviceStartPending}) {
-		t.Fatalf("SCM status sequence = %v, want START_PENDING only", statuses)
+	if !reflect.DeepEqual(statuses, []uint32{serviceStartPending, serviceStartPending}) {
+		t.Fatalf("SCM status sequence = %v, want START_PENDING before and after identity verification", statuses)
 	}
 }
 
@@ -175,6 +175,37 @@ func TestServiceRunnerReportsRunningOnlyAfterReadyCallback(t *testing.T) {
 	}
 	if !runner.readyReported || len(reported) != 1 || !serviceReady(reported[0]) {
 		t.Fatalf("ready transition = ready:%v statuses:%#v", runner.readyReported, reported)
+	}
+}
+
+
+func TestServiceRunnerReportsStartupProgressOnlyWhilePending(t *testing.T) {
+	var reported []serviceStatus
+	runner := &serviceRunner{
+		statusHandle: 1,
+		status: serviceStatus{
+			ServiceType:  serviceWin32OwnProcess,
+			CurrentState: serviceStartPending,
+		},
+		reportStatus: func(_ uintptr, status *serviceStatus) error {
+			reported = append(reported, *status)
+			return nil
+		},
+	}
+	if err := runner.reportStartProgress(); err != nil {
+		t.Fatal(err)
+	}
+	if len(reported) != 1 || reported[0].CurrentState != serviceStartPending || reported[0].CheckPoint != 1 {
+		t.Fatalf("startup progress status = %#v", reported)
+	}
+	if err := runner.reportRunning(); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.reportStartProgress(); err == nil {
+		t.Fatal("startup progress was accepted after RUNNING")
+	}
+	if len(reported) != 2 || reported[1].CurrentState != serviceRunning {
+		t.Fatalf("post-readiness status publications = %#v", reported)
 	}
 }
 
@@ -435,6 +466,27 @@ func TestWaitForReadyStatusRequiresBothControls(t *testing.T) {
 	}, time.Second)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if calls != len(statuses) {
+		t.Fatalf("status queries = %d, want %d", calls, len(statuses))
+	}
+}
+
+
+func TestWaitForReadyStatusCheckpointExtendsProgressDeadline(t *testing.T) {
+	statuses := []serviceStatusProcess{
+		{CurrentState: serviceStartPending, CheckPoint: 1},
+		{CurrentState: serviceStartPending, CheckPoint: 2},
+		{CurrentState: serviceRunning, ControlsAccepted: serviceAcceptStop | serviceAcceptShutdown},
+	}
+	calls := 0
+	err := waitForReadyStatus(func() (serviceStatusProcess, error) {
+		status := statuses[calls]
+		calls++
+		return status, nil
+	}, 150*time.Millisecond)
+	if err != nil {
+		t.Fatalf("checkpointed startup timed out despite progress: %v", err)
 	}
 	if calls != len(statuses) {
 		t.Fatalf("status queries = %d, want %d", calls, len(statuses))
