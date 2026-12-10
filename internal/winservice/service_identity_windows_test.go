@@ -38,12 +38,9 @@ type fakeServiceIdentityOps struct {
 func newFakeServiceIdentityOps() *fakeServiceIdentityOps {
 	binary := windows.ComposeCommandLine([]string{testServiceBinary, "service", "run", "--service-name=" + testServiceName})
 	observation := serviceIdentityObservation{
-		serviceType:       serviceWin32OwnProcess,
-		statusServiceType: serviceWin32OwnProcess,
-		state:             serviceRunning,
-		processID:         testServicePID,
-		startName:         testServiceStart,
-		binaryPathName:    binary,
+		serviceType:    serviceWin32OwnProcess,
+		startName:      testServiceStart,
+		binaryPathName: binary,
 	}
 	process := serviceProcessIdentity{
 		processID:    testServicePID,
@@ -121,16 +118,16 @@ func (f *fakeServiceIdentityOps) closeProcess(windows.Handle) {
 	f.closeCalls++
 }
 
-func TestVerifyCurrentServiceSIDUsesTwoSCMObservationsAndRetainedProcess(t *testing.T) {
+func TestVerifyCurrentServiceSIDUsesDispatcherProcessAndTwoSCMConfigurations(t *testing.T) {
 	ops := newFakeServiceIdentityOps()
 	if err := verifyCurrentServiceIdentity(testServiceName, testServiceSID, testServiceBinary, testServicePID, ops); err != nil {
-		t.Fatalf("valid SCM service identity rejected: %v", err)
+		t.Fatalf("valid SCM-dispatched service identity rejected during START_PENDING: %v", err)
 	}
 	if ops.queryCalls != 2 {
-		t.Fatalf("SCM observations = %d, want 2", ops.queryCalls)
+		t.Fatalf("SCM configuration observations = %d, want 2", ops.queryCalls)
 	}
 	if ops.openedPID != testServicePID {
-		t.Fatalf("opened PID = %d, want %d", ops.openedPID, testServicePID)
+		t.Fatalf("opened process PID = %d, want dispatched process PID %d", ops.openedPID, testServicePID)
 	}
 	if ops.processCalls != 2 {
 		t.Fatalf("retained process inspections = %d, want 2", ops.processCalls)
@@ -154,13 +151,13 @@ func TestVerifyCurrentServiceSIDRejectsSCMIdentityAndProcessSubstitution(t *test
 		{
 			name: "built-in LocalService identity",
 			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.observations[0].startName = "NT AUTHORITY\\LocalService"
+				ops.observations[0].startName = "NT AUTHORITY\\\\LocalService"
 			},
 		},
 		{
 			name: "virtual service identity",
 			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.observations[0].startName = "NT SERVICE\\WeDecentAgent"
+				ops.observations[0].startName = "NT SERVICE\\\\WeDecentAgent"
 			},
 		},
 		{
@@ -188,34 +185,33 @@ func TestVerifyCurrentServiceSIDRejectsSCMIdentityAndProcessSubstitution(t *test
 			},
 		},
 		{
-			name: "PID changes between SCM observations",
-			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.observations[1].processID = testServicePID + 1
-			},
-		},
-		{
 			name: "service account configuration changes",
 			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.observations[1].startName = ".\\OtherSvc"
+				ops.observations[1].startName = ".\\\\OtherSvc"
 			},
 		},
 		{
-			name: "service enters restart transition",
+			name: "opened process PID differs from SCM-dispatched PID",
 			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.observations[1].state = serviceStartPending
-				ops.observations[1].processID = 0
+				ops.processes[0].processID = testServicePID + 1
+			},
+		},
+		{
+			name: "retained process PID changes",
+			mutate: func(ops *fakeServiceIdentityOps) {
+				ops.processes[1].processID = testServicePID + 1
 			},
 		},
 		{
 			name: "service process executable mismatch",
 			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.processes[0].imagePath = "C:\\Windows\\System32\\cmd.exe"
+				ops.processes[0].imagePath = "C:\\\\Windows\\\\System32\\\\cmd.exe"
 			},
 		},
 		{
 			name: "SCM binary executable mismatch",
 			mutate: func(ops *fakeServiceIdentityOps) {
-				ops.observations[0].binaryPathName = windows.ComposeCommandLine([]string{"C:\\Windows\\System32\\cmd.exe"})
+				ops.observations[0].binaryPathName = windows.ComposeCommandLine([]string{"C:\\\\Windows\\\\System32\\\\cmd.exe"})
 			},
 		},
 		{
@@ -245,13 +241,16 @@ func TestVerifyCurrentServiceSIDRejectsSCMIdentityAndProcessSubstitution(t *test
 	}
 }
 
-func TestVerifyCurrentServiceSIDRejectsUnexpectedCurrentPID(t *testing.T) {
+func TestVerifyCurrentServiceSIDRejectsDispatcherProcessPIDSubstitution(t *testing.T) {
 	ops := newFakeServiceIdentityOps()
 	if err := verifyCurrentServiceIdentity(testServiceName, testServiceSID, testServiceBinary, testServicePID+1, ops); err == nil {
-		t.Fatal("SCM service PID different from current process was accepted")
+		t.Fatal("opened process with a PID different from the SCM-dispatched process was accepted")
 	}
-	if ops.openedPID != 0 {
-		t.Fatalf("opened process PID %d before current-process identity matched", ops.openedPID)
+	if ops.openedPID != testServicePID+1 {
+		t.Fatalf("opened PID = %d, want dispatched PID %d", ops.openedPID, testServicePID+1)
+	}
+	if ops.closeCalls != 1 {
+		t.Fatalf("retained process handle close count = %d, want 1", ops.closeCalls)
 	}
 }
 
