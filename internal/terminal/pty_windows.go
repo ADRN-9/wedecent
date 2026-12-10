@@ -74,15 +74,11 @@ func Start(shell string, cols, rows uint16, term string) (*PTY, error) {
 		rows = 24
 	}
 
-	token, serviceSID, terminalSID, err := createRestrictedTerminalToken()
+	token, _, terminalSID, err := createRestrictedTerminalToken()
 	if err != nil {
 		return nil, fmt.Errorf("create restricted terminal token: %w", err)
 	}
 	defer token.Close()
-
-	if err := protectCurrentBrokerProcess(serviceSID); err != nil {
-		return nil, fmt.Errorf("protect broker process from terminal token: %w", err)
-	}
 	profileDir, err := createTerminalProfile(serviceSID, terminalSID)
 	if err != nil {
 		return nil, fmt.Errorf("create isolated terminal profile: %w", err)
@@ -367,6 +363,11 @@ func createRestrictedTerminalToken() (windows.Token, *windows.SID, *windows.SID,
 	if !tokenHasEnabledGroup(groups, usersSID) || !tokenHasEnabledGroup(groups, authenticatedUsersSID) {
 		return 0, nil, nil, errors.New("broker token lacks enabled BUILTIN Users or Authenticated Users membership")
 	}
+	// Protect the broker's default DACL before CreateRestrictedToken allocates
+	// the terminal token object; that object must not inherit the old DACL.
+	if err := protectCurrentBrokerProcess(serviceSID); err != nil {
+		return 0, nil, nil, fmt.Errorf("protect broker before restricted token creation: %w", err)
+	}
 	terminalSID, err := newTerminalIsolationSID()
 	if err != nil {
 		return 0, nil, nil, err
@@ -463,7 +464,7 @@ func createRestrictedTerminalToken() (windows.Token, *windows.SID, *windows.SID,
 	var primaryToken windows.Token
 	if err := windows.DuplicateTokenEx(
 		restrictedToken,
-		windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT,
+		windows.READ_CONTROL|windows.TOKEN_ASSIGN_PRIMARY|windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY|windows.TOKEN_ADJUST_DEFAULT,
 		nil,
 		windows.SecurityImpersonation,
 		windows.TokenPrimary,
