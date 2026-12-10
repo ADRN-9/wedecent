@@ -894,49 +894,19 @@ function Initialize-WeDecentServiceState {
         }
 
         $identity = Get-WeDecentFileIdentity -Path $target.FullName
-        $currentAcl = Get-Acl -LiteralPath $target.FullName -ErrorAction Stop
-        $originalSddl = $currentAcl.GetSecurityDescriptorSddlForm($sections)
-        if ((Get-WeDecentFileIdentity -Path $target.FullName) -ne $identity) {
-            throw "State entry identity changed while snapshotting its ACL: $($target.FullName)"
-        }
-        $nextAcl = Get-Acl -LiteralPath $target.FullName -ErrorAction Stop
-        if ((Get-WeDecentFileIdentity -Path $target.FullName) -ne $identity) {
-            throw "State entry identity changed while preparing its ACL: $($target.FullName)"
-        }
-        $nextAcl.SetAccessRuleProtection($true, $false)
-        foreach ($existing in @($nextAcl.Access)) {
-            [void]$nextAcl.RemoveAccessRuleSpecific($existing)
-        }
-        $inheritance = [Security.AccessControl.InheritanceFlags]::None
-        if ($isDirectory) {
-            $inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
-                [Security.AccessControl.InheritanceFlags]::ObjectInherit
-        }
-        $ownerRights = [Security.Principal.SecurityIdentifier]::new('S-1-3-4')
-        $ownerRule = [Security.AccessControl.FileSystemAccessRule]::new(
-            $ownerRights,
-            [Security.AccessControl.FileSystemRights]::ReadPermissions,
-            $inheritance,
-            [Security.AccessControl.PropagationFlags]::None,
-            [Security.AccessControl.AccessControlType]::Allow
+        $originalSddl = [WeDecentInstallerNative]::GetSecurityDescriptorByIdentity(
+            $target.FullName, $identity, $isDirectory
         )
-        [void]$nextAcl.AddAccessRule($ownerRule)
-        foreach ($sid in @($service, $system, $administrators)) {
-            $rule = [Security.AccessControl.FileSystemAccessRule]::new(
-                $sid,
-                [Security.AccessControl.FileSystemRights]::FullControl,
-                $inheritance,
-                [Security.AccessControl.PropagationFlags]::None,
-                [Security.AccessControl.AccessControlType]::Allow
-            )
-            [void]$nextAcl.AddAccessRule($rule)
+        Assert-WeDecentRollbackSddl -Sddl $originalSddl -ServiceSid $ServiceSid -Path $target.FullName
+        if ($isDirectory) {
+            $expectedSddl = 'O:BA G:BA D:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;' + $ServiceSid + ')'
+        } else {
+            $expectedSddl = 'O:BA G:BA D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;' + $ServiceSid + ')'
         }
-        $nextAcl.SetOwner($administrators)
-        $nextAcl.SetGroup($administrators)
         $plans.Add([pscustomobject]@{
             Path = $target.FullName
             OriginalSddl = $originalSddl
-            ExpectedSddl = $nextAcl.GetSecurityDescriptorSddlForm($sections)
+            ExpectedSddl = $expectedSddl
             Identity = $identity
             IsDirectory = $isDirectory
         })
