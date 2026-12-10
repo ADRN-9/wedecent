@@ -670,6 +670,9 @@ func runServicePreflight(reportStatus func(uint32, uint32, uint32) error, prefli
 	if preflight == nil {
 		return reportStatus(serviceRunning, serviceAcceptStop|serviceAcceptShutdown, 0)
 	}
+	// QueryServiceStatusEx only guarantees a usable service PID while RUNNING.
+	// Keep controls disabled during this brief identity-only state; Start waits
+	// for accepted controls, although external SCM observers may see RUNNING.
 	if err := reportStatus(serviceRunning, 0, 0); err != nil {
 		stopErr := reportStatus(serviceStopped, 0, 0)
 		if stopErr != nil {
