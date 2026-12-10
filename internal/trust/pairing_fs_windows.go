@@ -409,7 +409,18 @@ func resolveWindowsStateDir(path string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
+func validateWindowsStateBaseName(name string) error {
+	if name == "" || name == "." || name == ".." ||
+		strings.ContainsAny(name, `/\\:`) || strings.IndexByte(name, 0) >= 0 {
+		return fmt.Errorf("invalid state path component %q", name)
+	}
+	return nil
+}
+
 func openWindowsRelativeDirectory(parent windows.Handle, name string, access uint32) (windows.Handle, error) {
+	if err := validateWindowsStateBaseName(name); err != nil {
+		return windows.InvalidHandle, err
+	}
 	name16, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return windows.InvalidHandle, err
@@ -454,6 +465,9 @@ func openWindowsRelativeFileWithDisposition(
 	disposition uint32,
 	security *windows.SECURITY_DESCRIPTOR,
 ) (windows.Handle, bool, error) {
+	if err := validateWindowsStateBaseName(name); err != nil {
+		return windows.InvalidHandle, false, err
+	}
 	name16, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return windows.InvalidHandle, false, err
