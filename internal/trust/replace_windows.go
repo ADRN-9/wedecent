@@ -4,8 +4,8 @@ package trust
 
 import (
 	"fmt"
-	"os"
-	"runtime"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"unsafe"
 
@@ -18,43 +18,74 @@ var (
 )
 
 func replaceStoreFile(source, destination string) error {
-	sourceInfo, err := os.Lstat(source)
-	if err != nil {
-		return fmt.Errorf("stat temporary trust store: %w", err)
-	}
-	if !sourceInfo.Mode().IsRegular() || sourceInfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("temporary trust store is not a regular file")
-	}
-	sourceHandle, err := openWindowsPath(source, windows.FILE_READ_ATTRIBUTES|windows.WRITE_DAC|windows.WRITE_OWNER, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL)
-	if err != nil {
-		return fmt.Errorf("open temporary trust store for ACL verification: %w", err)
-	}
-	sourceHandleInfo := windows.ByHandleFileInformation{}
-	if err := windows.GetFileInformationByHandle(sourceHandle, &sourceHandleInfo); err != nil {
-		_ = windows.CloseHandle(sourceHandle)
-		return err
-	}
-	if sourceHandleInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 || sourceHandleInfo.NumberOfLinks != 1 {
-		_ = windows.CloseHandle(sourceHandle)
-		return fmt.Errorf("temporary trust store must be a single-link regular file")
-	}
-	if err := applyPrivateWindowsACL(sourceHandle, nil); err != nil {
-		_ = windows.CloseHandle(sourceHandle)
-		return fmt.Errorf("protect temporary trust store: %w", err)
-	}
-	if err := verifyWindowsACL(sourceHandle, nil); err != nil {
-		_ = windows.CloseHandle(sourceHandle)
-		return fmt.Errorf("verify temporary trust store ACL: %w", err)
-	}
-	if err := windows.CloseHandle(sourceHandle); err != nil {
-		return err
+	sourceDir := filepath.Clean(filepath.Dir(source))
+	destinationDir := filepath.Clean(filepath.Dir(destination))
+	if !strings.EqualFold(sourceDir, destinationDir) {
+		return fmt.Errorf("trust store replacement source and destination must share one directory")
 	}
 
-	destinationInfo, statErr := os.Lstat(destination)
-	if statErr == nil {
-		if !destinationInfo.Mode().IsRegular() || destinationInfo.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("trust store destination is not a regular file")
+	// Hold and validate the state directory throughout publication. The
+	// directory's exact ACL prevents untrusted users from substituting names.
+	dirHandle, err := openSecureStateDir(destinationDir, false, nil)
+	if err != nil {
+		return fmt.Errorf("open protected trust-store directory: %w", err)
+	}
+	defer windows.CloseHandle(dirHandle)
+
+	parentBefore := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(dirHandle, &parentBefore); err != nil {
+		return fmt.Errorf("read trust-store directory identity: %w", err)
+	}
+	if parentBefore.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		parentBefore.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return fmt.Errorf("trust-store parent is not a plain directory")
+	}
+
+	sourceHandle, err := openWindowsPath(
+		source,
+		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+	)
+	if err != nil {
+		return fmt.Errorf("open temporary trust store: %w", err)
+	}
+	defer windows.CloseHandle(sourceHandle)
+	sourceInfo := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(sourceHandle, &sourceInfo); err != nil {
+		return fmt.Errorf("read temporary trust store identity: %w", err)
+	}
+	if sourceInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		sourceInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		sourceInfo.NumberOfLinks != 1 {
+		return fmt.Errorf("temporary trust store must be a single-link regular file")
+	}
+	if err := verifyWindowsACL(sourceHandle, nil); err != nil {
+		return fmt.Errorf("temporary trust store ACL is not the exact service-state contract: %w", err)
+	}
+
+	destinationHandle, destinationErr := openWindowsPath(
+		destination,
+		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+	)
+	destinationExists := destinationErr == nil
+	if destinationExists {
+		defer windows.CloseHandle(destinationHandle)
+		destinationInfo := windows.ByHandleFileInformation{}
+		if err := windows.GetFileInformationByHandle(destinationHandle, &destinationInfo); err != nil {
+			return fmt.Errorf("read existing trust store identity: %w", err)
 		}
+		if destinationInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+			destinationInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+			destinationInfo.NumberOfLinks != 1 {
+			return fmt.Errorf("existing trust store must be a single-link regular file")
+		}
+		if err := verifyWindowsACL(destinationHandle, nil); err != nil {
+			return fmt.Errorf("existing trust store owner or exact DACL is invalid: %w", err)
+		}
+
 		dst, err := windows.UTF16PtrFromString(destination)
 		if err != nil {
 			return err
@@ -63,8 +94,6 @@ func replaceStoreFile(source, destination string) error {
 		if err != nil {
 			return err
 		}
-		// ReplaceFileW keeps the old destination intact if replacement fails.
-		// Never emulate replacement with remove-then-rename.
 		result, _, callErr := procReplaceFileW.Call(
 			uintptr(unsafe.Pointer(dst)),
 			uintptr(unsafe.Pointer(src)),
@@ -76,27 +105,86 @@ func replaceStoreFile(source, destination string) error {
 		runtime.KeepAlive(dst)
 		runtime.KeepAlive(src)
 		if result == 0 {
-			if callErr != syscall.Errno(0) {
-				return fmt.Errorf("atomically replace trust store: %w", callErr)
+			if callErr == syscall.Errno(0) {
+				callErr = syscall.EINVAL
 			}
-			return fmt.Errorf("atomically replace trust store failed")
+			// ReplaceFileW failure does not guarantee that the old destination
+			// remains in place. Force the caller to reconcile the actual file.
+			return &storePublicationError{
+				state: storePublicationUnknown,
+				err:   fmt.Errorf("ReplaceFileW returned failure with publication state unknown: %w", callErr),
+			}
 		}
-		return nil
-	}
-	if !os.IsNotExist(statErr) {
-		return fmt.Errorf("stat trust store destination: %w", statErr)
+	} else {
+		if destinationErr != windows.ERROR_FILE_NOT_FOUND &&
+			destinationErr != windows.ERROR_PATH_NOT_FOUND {
+			return fmt.Errorf("open existing trust store for ACL verification: %w", destinationErr)
+		}
+		src, err := windows.UTF16PtrFromString(source)
+		if err != nil {
+			return err
+		}
+		dst, err := windows.UTF16PtrFromString(destination)
+		if err != nil {
+			return err
+		}
+		if err := windows.MoveFileEx(src, dst, windows.MOVEFILE_WRITE_THROUGH); err != nil {
+			return &storePublicationError{
+				state: storePublicationUnknown,
+				err:   fmt.Errorf("publish new trust store with state unknown: %w", err),
+			}
+		}
 	}
 
-	src, err := windows.UTF16PtrFromString(source)
-	if err != nil {
-		return err
+	parentAfter := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(dirHandle, &parentAfter); err != nil {
+		return &storePublicationError{
+			state: storePublished,
+			err:   fmt.Errorf("trust store is visible but parent identity verification failed: %w", err),
+		}
 	}
-	dst, err := windows.UTF16PtrFromString(destination)
-	if err != nil {
-		return err
+	if parentBefore.VolumeSerialNumber != parentAfter.VolumeSerialNumber ||
+		parentBefore.FileIndexHigh != parentAfter.FileIndexHigh ||
+		parentBefore.FileIndexLow != parentAfter.FileIndexLow {
+		return &storePublicationError{
+			state: storePublished,
+			err:   fmt.Errorf("trust store is visible but parent directory identity changed during publication"),
+		}
 	}
-	if err := windows.MoveFileEx(src, dst, windows.MOVEFILE_WRITE_THROUGH); err != nil {
-		return fmt.Errorf("publish new trust store: %w", err)
+
+	publishedHandle, err := openWindowsPath(
+		destination,
+		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+	)
+	if err != nil {
+		return &storePublicationError{
+			state: storePublished,
+			err:   fmt.Errorf("trust store is visible but published file cannot be reopened: %w", err),
+		}
+	}
+	defer windows.CloseHandle(publishedHandle)
+	publishedInfo := windows.ByHandleFileInformation{}
+	if err := windows.GetFileInformationByHandle(publishedHandle, &publishedInfo); err != nil {
+		return &storePublicationError{
+			state: storePublished,
+			err:   fmt.Errorf("trust store is visible but published file identity cannot be read: %w", err),
+		}
+	}
+	if publishedInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 ||
+		publishedInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		publishedInfo.NumberOfLinks != 1 {
+		return &storePublicationError{
+			state: storePublished,
+			err:   fmt.Errorf("trust store is visible but published file type or link count is invalid"),
+		}
+	}
+	if err := verifyWindowsACL(publishedHandle, nil); err != nil {
+		return &storePublicationError{
+			state: storePublished,
+			err:   fmt.Errorf("trust store is visible but resulting owner or exact DACL is invalid: %w", err),
+		}
 	}
 	return nil
 }
