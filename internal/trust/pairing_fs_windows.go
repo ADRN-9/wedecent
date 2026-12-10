@@ -526,9 +526,12 @@ func openSecureStateDir(path string, create bool, serviceSID *windows.SID) (wind
 				return windows.InvalidHandle, err
 			}
 		}
-		access := uint32(windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL)
+		access := uint32(windows.FILE_READ_ATTRIBUTES | windows.READ_CONTROL | windows.FILE_TRAVERSE)
 		if isFinal {
-			access |= windows.WRITE_DAC | windows.WRITE_OWNER
+			// The returned directory handle is also the RootDirectory for
+			// handle-relative file creation, locking and rename operations.
+			access |= windows.FILE_LIST_DIRECTORY | windows.FILE_WRITE_DATA |
+				windows.FILE_APPEND_DATA | windows.WRITE_DAC | windows.WRITE_OWNER
 		}
 		child, err := openWindowsRelativeDirectory(parent, part, access)
 		if err != nil {
