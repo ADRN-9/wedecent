@@ -798,16 +798,12 @@ function Restore-WeDecentServiceStateAclJournal {
         }
         $target = Assert-WeDecentMigrationTarget -Entry $entry -StateRoot $rootFull
         Set-WeDecentAclByHandle -Path $target.Path -Sddl $entry.Sddl -Identity $entry.Identity -IsDirectory:$entry.IsDirectory
-        if ((Get-WeDecentFileIdentity -Path $target.Path) -ne $entry.Identity) {
-            throw "Service-state recovery target changed after ACL restoration: $($target.Path)"
-        }
-        $actual = Get-Acl -LiteralPath $target.Path -ErrorAction Stop
-        $actualSddl = $actual.GetSecurityDescriptorSddlForm($sections)
-        if ((Get-WeDecentFileIdentity -Path $target.Path) -ne $entry.Identity) {
-            throw "Service-state recovery target changed during ACL verification: $($target.Path)"
-        }
+        $actualSddl = [WeDecentInstallerNative]::GetSecurityDescriptorByIdentity(
+            $target.Path, $entry.Identity, $entry.IsDirectory
+        )
+        $actualNormalized = ([Security.AccessControl.RawSecurityDescriptor]::new($actualSddl)).GetSddlForm($sections)
         $expectedSddl = ([Security.AccessControl.RawSecurityDescriptor]::new($entry.Sddl)).GetSddlForm($sections)
-        if (-not $actualSddl.Equals($expectedSddl, [StringComparison]::OrdinalIgnoreCase)) {
+        if (-not $actualNormalized.Equals($expectedSddl, [StringComparison]::OrdinalIgnoreCase)) {
             throw "Service-state recovery ACL verification failed: $($target.Path)"
         }
     }
@@ -976,15 +972,20 @@ function Initialize-WeDecentServiceState {
                 identity = $plan.Identity
                 isDirectory = $plan.IsDirectory
             }) -StateRoot $rootFull
-            $actual = Get-Acl -LiteralPath $target.Path -ErrorAction Stop
-            if ((Get-WeDecentFileIdentity -Path $target.Path) -ne $plan.Identity) {
-                throw "State entry identity changed during post-migration ACL verification: $($target.Path)"
-            }
-            if (-not $actual.AreAccessRulesProtected) {
-                throw "State ACL is not protected after migration: $($target.Path)"
-            }
-            $actualSddl = $actual.GetSecurityDescriptorSddlForm($sections)
-            if (-not $actualSddl.Equals($plan.ExpectedSddl, [StringComparison]::OrdinalIgnoreCase)) {
+            $actualSddl = [WeDecentInstallerNative]::GetSecurityDescriptorByIdentity(
+                $target.Path, $plan.Identity, $plan.IsDirectory
+            )
+            $actualNormalized = ([Security.AccessControl.RawSecurityDescriptor]::new($actualSddl)).GetSddlForm(
+                [Security.AccessControl.AccessControlSections]::Owner -bor
+                [Security.AccessControl.AccessControlSections]::Group -bor
+                [Security.AccessControl.AccessControlSections]::Access
+            )
+            $expectedNormalized = ([Security.AccessControl.RawSecurityDescriptor]::new($plan.ExpectedSddl)).GetSddlForm(
+                [Security.AccessControl.AccessControlSections]::Owner -bor
+                [Security.AccessControl.AccessControlSections]::Group -bor
+                [Security.AccessControl.AccessControlSections]::Access
+            )
+            if (-not $actualNormalized.Equals($expectedNormalized, [StringComparison]::OrdinalIgnoreCase)) {
                 throw "State ACL verification mismatch after migration: $($target.Path)"
             }
         }
@@ -1010,27 +1011,33 @@ function Initialize-WeDecentServiceState {
 function Test-WeDecentMetadataTrusted {
     param([Parameter(Mandatory = $true)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
-    $item = Get-Item -LiteralPath $Path -Force
-    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
-    $acl = Get-Acl -LiteralPath $Path
-    if (-not $acl.AreAccessRulesProtected) { return $false }
-    $trusted = @('S-1-5-18', 'S-1-5-32-544')
     try {
-        $ownerSid = (New-Object Security.Principal.NTAccount -ArgumentList $acl.Owner).Translate([Security.Principal.SecurityIdentifier]).Value
+        $identity = Get-WeDecentFileIdentity -Path $Path
+        $sddl = [WeDecentInstallerNative]::GetSecurityDescriptorByIdentity($Path, $identity, $false)
+        $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+        if ($null -eq $descriptor.Owner -or
+            $null -eq $descriptor.Group -or
+            $null -eq $descriptor.DiscretionaryAcl -or
+            ($descriptor.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclProtected) -eq 0) {
+            return $false
+        }
+        $trusted = @('S-1-5-18', 'S-1-5-32-544')
+        if ($descriptor.Owner.Value -notin $trusted -or $descriptor.Group.Value -notin $trusted) {
+            return $false
+        }
+        for ($index = 0; $index -lt $descriptor.DiscretionaryAcl.Count; $index++) {
+            $ace = $descriptor.DiscretionaryAcl.GetAce($index)
+            if ($ace -isnot [Security.AccessControl.CommonAce] -or
+                $ace.IsCallback -or
+                $ace.AceQualifier -ne [Security.AccessControl.AceQualifier]::AccessAllowed -or
+                $ace.SecurityIdentifier.Value -notin $trusted) {
+                return $false
+            }
+        }
+        return $true
     } catch {
         return $false
     }
-    if ($trusted -notcontains $ownerSid) { return $false }
-    foreach ($rule in @($acl.Access)) {
-        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
-        try {
-            $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
-        } catch {
-            return $false
-        }
-        if ($trusted -notcontains $sid) { return $false }
-    }
-    return $true
 }
 
 function Assert-WeDecentMetadataShape {
