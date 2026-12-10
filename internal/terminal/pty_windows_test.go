@@ -161,7 +161,7 @@ func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
 		windows.WRITE_DAC,
 		windows.WRITE_OWNER,
 	} {
-		granted, err := terminalTestAccessCheck(token, brokerDescriptor, access)
+		granted, err := terminalTestAccessCheck(t, token, brokerDescriptor, access)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -182,7 +182,7 @@ func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
 		windows.READ_CONTROL,
 		windows.WRITE_DAC,
 	} {
-		granted, err := terminalTestAccessCheck(token, profileDescriptor, access)
+		granted, err := terminalTestAccessCheck(t, token, profileDescriptor, access)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -203,7 +203,7 @@ func TestWindowsTerminalRestrictedTokenDefaultDACL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read restricted terminal token-object DACL: %v", err)
 	}
-	granted, err := terminalTestAccessCheck(token, tokenDescriptor, windows.TOKEN_ADJUST_PRIVILEGES)
+	granted, err := terminalTestAccessCheck(t, token, tokenDescriptor, windows.TOKEN_ADJUST_PRIVILEGES)
 	if err != nil {
 		t.Fatal(err)
 	}
