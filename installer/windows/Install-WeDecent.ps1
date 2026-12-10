@@ -74,6 +74,9 @@ function Protect-WeDecentMetadataAcl {
         throw "Protected metadata must not have hard-link aliases: $Path"
     }
     $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    if ((Get-WeDecentFileIdentity -Path $Path) -ne $identity) {
+        throw "Protected metadata identity changed while reading its ACL: $Path"
+    }
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($rule in @($acl.Access)) {
         [void]$acl.RemoveAccessRuleSpecific($rule)
@@ -284,8 +287,8 @@ public static class WeDecentInstallerNative {
                 bool ownerDefaulted, groupDefaulted, daclPresent, daclDefaulted;
                 if (!GetSecurityDescriptorOwner(desiredDescriptor, out owner, out ownerDefaulted) || owner == IntPtr.Zero)
                     throw new InvalidOperationException("ACL descriptor has no owner.");
-                if (!GetSecurityDescriptorGroup(desiredDescriptor, out group, out groupDefaulted))
-                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (!GetSecurityDescriptorGroup(desiredDescriptor, out group, out groupDefaulted) || group == IntPtr.Zero)
+                    throw new InvalidOperationException("ACL descriptor has no group.");
                 if (!GetSecurityDescriptorDacl(desiredDescriptor, out daclPresent, out dacl, out daclDefaulted) ||
                     !daclPresent || dacl == IntPtr.Zero)
                     throw new InvalidOperationException("ACL descriptor has a missing or null DACL.");
@@ -377,6 +380,9 @@ function Assert-WeDecentProtectedAcl {
     }
 
     $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    if ((Get-WeDecentFileIdentity -Path $Path) -ne $ExpectedIdentity) {
+        throw "Protected object identity changed while reading its ACL: $Path"
+    }
     if (-not $acl.AreAccessRulesProtected) {
         throw "Protected object DACL is not protected: $Path"
     }
@@ -434,6 +440,9 @@ function Protect-WeDecentMigrationParent {
     }
     $identity = Get-WeDecentFileIdentity -Path $Path
     $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    if ((Get-WeDecentFileIdentity -Path $Path) -ne $identity) {
+        throw "Migration parent identity changed while reading its ACL: $Path"
+    }
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($rule in @($acl.Access)) {
         [void]$acl.RemoveAccessRuleSpecific($rule)
@@ -706,6 +715,9 @@ function Restore-WeDecentServiceStateAclJournal {
         }
         $actual = Get-Acl -LiteralPath $target.Path -ErrorAction Stop
         $actualSddl = $actual.GetSecurityDescriptorSddlForm($sections)
+        if ((Get-WeDecentFileIdentity -Path $target.Path) -ne $entry.Identity) {
+            throw "Service-state recovery target changed during ACL verification: $($target.Path)"
+        }
         $expectedSddl = ([Security.AccessControl.RawSecurityDescriptor]::new($entry.Sddl)).GetSddlForm($sections)
         if (-not $actualSddl.Equals($expectedSddl, [StringComparison]::OrdinalIgnoreCase)) {
             throw "Service-state recovery ACL verification failed: $($target.Path)"
@@ -797,7 +809,13 @@ function Initialize-WeDecentServiceState {
         $identity = Get-WeDecentFileIdentity -Path $target.FullName
         $currentAcl = Get-Acl -LiteralPath $target.FullName -ErrorAction Stop
         $originalSddl = $currentAcl.GetSecurityDescriptorSddlForm($sections)
+        if ((Get-WeDecentFileIdentity -Path $target.FullName) -ne $identity) {
+            throw "State entry identity changed while snapshotting its ACL: $($target.FullName)"
+        }
         $nextAcl = Get-Acl -LiteralPath $target.FullName -ErrorAction Stop
+        if ((Get-WeDecentFileIdentity -Path $target.FullName) -ne $identity) {
+            throw "State entry identity changed while preparing its ACL: $($target.FullName)"
+        }
         $nextAcl.SetAccessRuleProtection($true, $false)
         foreach ($existing in @($nextAcl.Access)) {
             [void]$nextAcl.RemoveAccessRuleSpecific($existing)
@@ -869,6 +887,9 @@ function Initialize-WeDecentServiceState {
                 isDirectory = $plan.IsDirectory
             }) -StateRoot $rootFull
             $actual = Get-Acl -LiteralPath $target.Path -ErrorAction Stop
+            if ((Get-WeDecentFileIdentity -Path $target.Path) -ne $plan.Identity) {
+                throw "State entry identity changed during post-migration ACL verification: $($target.Path)"
+            }
             if (-not $actual.AreAccessRulesProtected) {
                 throw "State ACL is not protected after migration: $($target.Path)"
             }
