@@ -93,6 +93,8 @@ func validateUnixStoreEntryAt(dirfd int, name string, allowMissing bool) error {
 	return nil
 }
 
+var syncUnixDirectoryCall = unix.Fsync
+
 func replaceStoreFile(source, destination string) error {
 	sourceDir := filepath.Clean(filepath.Dir(source))
 	destinationDir := filepath.Clean(filepath.Dir(destination))
@@ -126,7 +128,7 @@ func replaceStoreFile(source, destination string) error {
 			err:   fmt.Errorf("trust store was published but resulting file validation failed: %w", err),
 		}
 	}
-	if err := unix.Fsync(dirfd); err != nil {
+	if err := syncUnixDirectoryCall(dirfd); err != nil {
 		return &storePublicationError{
 			state: storePublished,
 			err:   fmt.Errorf("trust store was published but state directory synchronization failed: %w", err),
