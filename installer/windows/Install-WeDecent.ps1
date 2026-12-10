@@ -404,7 +404,7 @@ function Assert-WeDecentProtectedAcl {
     }
     if (-not [string]::IsNullOrWhiteSpace($ServiceSid)) {
         $service = [Security.Principal.SecurityIdentifier]::new($ServiceSid)
-        if ($service.String -ne $ServiceSid -or
+        if ($service.Value -ne $ServiceSid -or
             $ServiceSid -in @('S-1-5-18', 'S-1-5-32-544')) {
             throw 'Protected parent service SID is invalid or collides with a platform principal.'
         }
@@ -453,7 +453,7 @@ function Protect-WeDecentMigrationParent {
     )
 
     $service = [Security.Principal.SecurityIdentifier]::new($ServiceSid)
-    if ($service.String -ne $ServiceSid -or
+    if ($service.Value -ne $ServiceSid -or
         $ServiceSid -in @('S-1-5-18', 'S-1-5-32-544')) {
         throw 'Migration journal parent service SID is invalid or collides with a platform principal.'
     }
