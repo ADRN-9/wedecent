@@ -573,8 +573,10 @@ func RunWithPreflightReady(name string, preflight func() error, execute func(con
 	if r1 == 0 {
 		return winCallError("StartServiceCtrlDispatcherW", callErr)
 	}
-	<-r.done
-	return r.err
+	r.mu.Lock()
+	err = r.err
+	r.mu.Unlock()
+	return err
 }
 
 type serviceRunner struct {
@@ -587,7 +589,6 @@ type serviceRunner struct {
 	status        serviceStatus
 	cancel        context.CancelFunc
 	err           error
-	done          chan struct{}
 	reportStatus  func(uintptr, *serviceStatus) error
 	terminal      bool
 	stopRequested bool
@@ -835,13 +836,6 @@ func (r *serviceRunner) stop(err error) {
 		}
 	}
 	r.err = err
-	if r.done != nil {
-		select {
-		case <-r.done:
-		default:
-			close(r.done)
-		}
-	}
 	if r.terminal {
 		r.mu.Unlock()
 		return
@@ -882,11 +876,6 @@ func (r *serviceRunner) finish(err error) {
 	r.mu.Lock()
 	r.err = err
 	r.mu.Unlock()
-	select {
-	case <-r.done:
-	default:
-		close(r.done)
-	}
 }
 
 func qualifyAccountForLookup(account, computerName string) string {
