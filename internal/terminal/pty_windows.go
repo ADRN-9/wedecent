@@ -160,9 +160,8 @@ func Start(shell string, cols, rows uint16, term string) (*PTY, error) {
 		ProcThreadAttributeList: attrList.List(),
 	}
 	si.Cb = uint32(unsafe.Sizeof(si))
-	// Do not inherit the broker's console handles. The pseudoconsole attribute
-	// supplies the only intended terminal input/output channel.
-	si.Flags = windows.STARTF_USESTDHANDLES
+	// Do not set STARTF_USESTDHANDLES or inherit broker console handles.
+	// The pseudoconsole attribute supplies the only terminal input/output channel.
 
 	appName, err := windows.UTF16PtrFromString(shell)
 	if err != nil {
