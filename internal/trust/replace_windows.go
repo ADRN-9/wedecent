@@ -24,7 +24,7 @@ type windowsFileRenameInformation struct {
 
 var renameWindowsFileAtCall = renameWindowsFileAt
 
-func renameWindowsFileAt(handle, directory windows.Handle, name string) error {
+func renameWindowsFileAt(handle, directory windows.Handle, name string, replace bool) error {
 	name16, err := windows.UTF16FromString(name)
 	if err != nil {
 		return err
@@ -34,7 +34,9 @@ func renameWindowsFileAt(handle, directory windows.Handle, name string) error {
 	offset := unsafe.Offsetof(information.FileName)
 	buffer := make([]byte, offset+uintptr(len(name16))*2)
 	info := (*windowsFileRenameInformation)(unsafe.Pointer(&buffer[0]))
-	info.ReplaceIfExists = 1
+	if replace {
+		info.ReplaceIfExists = 1
+	}
 	info.RootDirectory = directory
 	info.FileNameLength = uint32(len(name16) * 2)
 	copy(unsafe.Slice(&info.FileName[0], len(name16)), name16)
@@ -185,7 +187,7 @@ func replaceStoreFile(source, destination string) error {
 		return fmt.Errorf("open existing trust store for ACL verification: %w", destinationErr)
 	}
 
-	if err := renameWindowsFileAtCall(sourceHandle, dirHandle, destinationName); err != nil {
+	if err := renameWindowsFileAtCall(sourceHandle, dirHandle, destinationName, true); err != nil {
 		// A failed native rename is treated as ambiguous; reload the actual file.
 		return &storePublicationError{
 			state: storePublicationUnknown,
