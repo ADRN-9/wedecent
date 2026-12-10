@@ -163,6 +163,11 @@ func Start(shell string, cols, rows uint16, term string) (*PTY, error) {
 		cleanupConsole()
 		return nil, fmt.Errorf("encode shell command line: %w", err)
 	}
+	currentDir, err := windows.UTF16PtrFromString(profileDir)
+	if err != nil {
+		cleanupConsole()
+		return nil, fmt.Errorf("encode isolated terminal working directory: %w", err)
+	}
 
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
@@ -199,13 +204,14 @@ func Start(shell string, cols, rows uint16, term string) (*PTY, error) {
 		false,
 		flags,
 		&envBlock[0],
-		nil,
+		currentDir,
 		&si.StartupInfo,
 		&pi,
 	)
 	runtime.KeepAlive(envBlock)
 	runtime.KeepAlive(appName)
 	runtime.KeepAlive(cmdLine)
+	runtime.KeepAlive(currentDir)
 	if err != nil {
 		_ = windows.CloseHandle(job)
 		cleanupConsole()
@@ -575,7 +581,7 @@ func protectCurrentBrokerProcess(serviceSID *windows.SID) error {
 	if !user.User.Sid.Equals(serviceSID) {
 		return errors.New("broker process identity changed before process ACL protection")
 	}
-	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
+	sddl := "D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
 	descriptor, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return fmt.Errorf("construct broker process DACL: %w", err)
@@ -615,7 +621,7 @@ func protectCurrentBrokerProcess(serviceSID *windows.SID) error {
 	if err != nil {
 		return err
 	}
-	expected := "(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
+	expected := "(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
 	if body != expected {
 		return fmt.Errorf("broker process DACL does not match the exact SYSTEM/Administrators/service SID contract")
 	}
@@ -628,8 +634,12 @@ func createTerminalProfile(serviceSID, terminalSID *windows.SID) (string, error)
 		systemRoot = "C:\\Windows"
 	}
 	tempRoot := filepath.Join(systemRoot, "Temp")
+	rootName, err := windows.UTF16PtrFromString(tempRoot)
+	if err != nil {
+		return "", fmt.Errorf("encode Windows temporary directory: %w", err)
+	}
 	rootHandle, err := windows.CreateFile(
-		mustUTF16(tempRoot),
+		rootName,
 		windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
@@ -837,14 +847,6 @@ func terminalEnvironment(profileDir, term string) ([]uint16, error) {
 	}
 	block = append(block, 0)
 	return block, nil
-}
-
-func mustUTF16(value string) *uint16 {
-	ptr, err := windows.UTF16PtrFromString(value)
-	if err != nil {
-		panic(err)
-	}
-	return ptr
 }
 
 func packCoord(cols, rows uint16) uint32 {

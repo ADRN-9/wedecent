@@ -122,7 +122,7 @@ func verifyWindowsACLWithFlags(handle windows.Handle, serviceSID *windows.SID, r
 func validateWindowsStateDACL(sddl string, serviceSID *windows.SID, protected, requireProtected bool, allowedACEFlags []string) error {
 	if !windowsServiceProcessIdentityAllowed(serviceSID) {
 		return fmt.Errorf("service SID is missing or is a prohibited built-in principal")
-}
+	}
 	if requireProtected && !protected {
 		return fmt.Errorf("state DACL must be protected")
 	}
@@ -146,15 +146,16 @@ func validateWindowsStateDACL(sddl string, serviceSID *windows.SID, protected, r
 	} else if controlFlags != "" && controlFlags != "AI" {
 		return fmt.Errorf("unprotected state DACL has unsupported control flags %q", controlFlags)
 	}
-	if requireProtected && !protected {
-		return fmt.Errorf("state DACL is missing the protected control flag")
-	}
 	aclText = aclText[firstACE:]
 	administrators, err := windows.StringToSid("S-1-5-32-544")
 	if err != nil {
 		return err
 	}
 	system, err := windows.StringToSid("S-1-5-18")
+	if err != nil {
+		return err
+	}
+	ownerRights, err := windows.StringToSid("S-1-3-4")
 	if err != nil {
 		return err
 	}
@@ -167,6 +168,7 @@ func validateWindowsStateDACL(sddl string, serviceSID *windows.SID, protected, r
 		return fmt.Errorf("service SID collides with a platform ACL principal")
 	}
 	seen := make(map[string]bool, 3)
+	seenOwnerRights := false
 	for len(aclText) > 0 {
 		if aclText[0] != '(' {
 			return fmt.Errorf("state DACL contains malformed trailing data")
@@ -177,7 +179,7 @@ func validateWindowsStateDACL(sddl string, serviceSID *windows.SID, protected, r
 		}
 		aceText := aclText[1 : close+1]
 		ace := strings.Split(aceText, ";")
-		if len(ace) != 6 || ace[0] != "A" || ace[2] != "FA" || ace[3] != "" || ace[4] != "" {
+		if len(ace) != 6 || ace[0] != "A" || ace[3] != "" || ace[4] != "" {
 			return fmt.Errorf("state DACL contains a non-canonical or unauthorized ACE")
 		}
 		flagAllowed := false
@@ -190,25 +192,53 @@ func validateWindowsStateDACL(sddl string, serviceSID *windows.SID, protected, r
 		if !flagAllowed {
 			return fmt.Errorf("state DACL ACE has unauthorized inheritance flags %q", ace[1])
 		}
-		sid, err := windows.StringToSid(ace[5])
+		sid, err := windowsSIDFromSDDLPrincipal(ace[5])
 		if err != nil {
-			return fmt.Errorf("state DACL contains malformed principal SID %q", ace[5])
+			return fmt.Errorf("state DACL contains malformed principal SID %q: %w", ace[5], err)
 		}
 		sidText := sid.String()
-		if !expected[sidText] {
-			return fmt.Errorf("state DACL grants access to unexpected principal SID %q", sidText)
+		if sid.Equals(ownerRights) && ace[2] == "RC" {
+			if seenOwnerRights {
+				return fmt.Errorf("state DACL contains duplicate OWNER RIGHTS ACE")
+			}
+			seenOwnerRights = true
+		} else if ace[2] == "FA" && expected[sidText] {
+			if seen[sidText] {
+				return fmt.Errorf("state DACL contains duplicate principal SID %q", sidText)
+			}
+			seen[sidText] = true
+		} else {
+			return fmt.Errorf("state DACL contains a non-canonical or unauthorized ACE")
 		}
-		if seen[sidText] {
-			return fmt.Errorf("state DACL contains duplicate principal SID %q", sidText)
-		}
-		seen[sidText] = true
 		aclText = aclText[close+2:]
 	}
 	if len(seen) != len(expected) {
 		return fmt.Errorf("state DACL must contain exactly SYSTEM, Administrators and the configured service SID")
 	}
+	if requireProtected && !seenOwnerRights {
+		return fmt.Errorf("protected state DACL is missing the OWNER RIGHTS read-control ACE")
+	}
 	return nil
 }
+
+func windowsSIDFromSDDLPrincipal(principal string) (*windows.SID, error) {
+	switch principal {
+	case "SY":
+		principal = "S-1-5-18"
+	case "BA":
+		principal = "S-1-5-32-544"
+	case "OW":
+		principal = "S-1-3-4"
+	case "BU":
+		principal = "S-1-5-32-545"
+	case "AU":
+		principal = "S-1-5-11"
+	case "WD":
+		principal = "S-1-1-0"
+	}
+	return windows.StringToSid(principal)
+}
+
 func verifyWindowsDirectoryACL(handle windows.Handle) error {
 	return verifyWindowsDirectoryACLForService(handle, nil)
 }
@@ -247,7 +277,7 @@ func privateWindowsFileSecurityAttributes(serviceSID *windows.SID) (*windows.Sec
 	if !windowsServiceProcessIdentityAllowed(serviceSID) {
 		return nil, fmt.Errorf("service SID must identify a dedicated standard local account")
 	}
-	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
+	sddl := "D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return nil, err
@@ -273,7 +303,7 @@ func applyPrivateWindowsACL(handle windows.Handle, serviceSID *windows.SID) erro
 	if !windowsServiceProcessIdentityAllowed(serviceSID) {
 		return fmt.Errorf("service SID must identify a dedicated standard local account")
 	}
-	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
+	sddl := "D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err
@@ -314,7 +344,7 @@ func applyPrivateWindowsDirectoryACL(handle windows.Handle, serviceSID *windows.
 	if !windowsServiceProcessIdentityAllowed(serviceSID) {
 		return fmt.Errorf("service SID must identify a dedicated standard local account")
 	}
-	sddl := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSID.String() + ")"
+	sddl := "D:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSID.String() + ")"
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err
@@ -323,7 +353,7 @@ func applyPrivateWindowsDirectoryACL(handle windows.Handle, serviceSID *windows.
 	if err != nil {
 		return err
 	}
-	securityInformation := windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
+	securityInformation := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
 	var owner *windows.SID
 	isAdministrator, err := currentProcessIsAdministrator()
 	if err != nil {

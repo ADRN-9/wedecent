@@ -255,6 +255,15 @@ function Initialize-WeDecentServiceState {
             $inheritance = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor
                 [Security.AccessControl.InheritanceFlags]::ObjectInherit
         }
+        $ownerRights = [Security.Principal.SecurityIdentifier]::new('S-1-3-4')
+        $ownerRule = [Security.AccessControl.FileSystemAccessRule]::new(
+            $ownerRights,
+            [Security.AccessControl.FileSystemRights]::ReadPermissions,
+            $inheritance,
+            [Security.AccessControl.PropagationFlags]::None,
+            [Security.AccessControl.AccessControlType]::Allow
+        )
+        [void]$nextAcl.AddAccessRule($ownerRule)
         foreach ($sid in @($service, $system, $administrators)) {
             $rule = [Security.AccessControl.FileSystemAccessRule]::new(
                 $sid,

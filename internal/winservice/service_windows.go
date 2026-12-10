@@ -73,7 +73,7 @@ func protectStateDirectoryOwnerAndACL(path, serviceSIDText string) error {
 	if !serviceProcessIdentityAllowed(serviceSID) {
 		return errors.New("service SID must identify a dedicated standard local account")
 	}
-	sddl := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSID.String() + ")"
+	sddl := "D:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSID.String() + ")"
 	descriptor, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err
@@ -139,7 +139,7 @@ func protectStateDirectoryOwnerAndACL(path, serviceSIDText string) error {
 	if suffix := strings.Index(actualText[daclStart:], "S:"); suffix >= 0 {
 		daclEnd = daclStart + suffix
 	}
-	expected := "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSID.String() + ")"
+	expected := "D:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + serviceSID.String() + ")"
 	if actualText[daclStart:daclEnd] != expected {
 		return fmt.Errorf("service-state root DACL does not match the exact SYSTEM/Administrators/service SID contract")
 	}
@@ -999,6 +999,7 @@ func RestrictDirectoryForSID(path, serviceSIDText string) error {
 		principal+":(OI)(CI)F",
 		"*S-1-5-18:(OI)(CI)F",
 		"*S-1-5-32-544:(OI)(CI)F",
+		"*S-1-3-4:(OI)(CI)(RC)",
 	); err != nil {
 		return fmt.Errorf("restrict state directory ACL: %w", err)
 	}

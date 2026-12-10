@@ -189,10 +189,14 @@ try {
             $sid, [Security.AccessControl.FileSystemRights]::FullControl,
             [Security.AccessControl.AccessControlType]::Allow))
     }
+    $ownerRightsSid = [Security.Principal.SecurityIdentifier]::new('S-1-3-4')
+    [void]$handoffAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        $ownerRightsSid, [Security.AccessControl.FileSystemRights]::ReadPermissions,
+        [Security.AccessControl.AccessControlType]::Allow))
     $handoffAcl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
     Set-Acl -LiteralPath $pairSecretFile -AclObject $handoffAcl -ErrorAction Stop
 
-    $expectedSids = @('S-1-5-18', 'S-1-5-32-544', $serviceSid)
+    $expectedSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-3-4', $serviceSid)
     # The identity files created by the elevated installer must also be
     # owned by Administrators after the second preflight/normalization pass.
     foreach ($identityPath in @((Join-Path $stateDir 'identity.key.dpapi'), (Join-Path $stateDir 'identity.crt'))) {
@@ -202,11 +206,17 @@ try {
             throw "Installer-created identity file retained an unexpected owner: $identityPath"
         }
         $identitySids = @($identityAcl.Access | ForEach-Object {
-            if ($_.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+            $sid = $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+            if ($sid -eq 'S-1-3-4') {
+                if ($_.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+                    $_.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::ReadPermissions) {
+                    throw "Identity file OWNER RIGHTS ACE is not read-control-only: $identityPath"
+                }
+            } elseif ($_.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
                 $_.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl) {
                 throw "Identity file contains an unexpected ACE: $identityPath"
             }
-            $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+            $sid
         } | Sort-Object -Unique)
         if ($identitySids.Count -ne 3 -or
             (Compare-Object ($expectedSids | Sort-Object -Unique) $identitySids).Count -ne 0) {
@@ -215,8 +225,8 @@ try {
     }
 
     # Both persistent files must have exactly the same protected contract:
-    # owner Administrators or SYSTEM; ACEs only for SYSTEM, Administrators
-    # and the configured service SID. The elevated installer SID is forbidden.
+    # owner Administrators or SYSTEM; ACEs are limited to OWNER RIGHTS,
+    # SYSTEM, Administrators and the configured service SID. The elevated installer SID is forbidden.
     $installerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     if ($installerSid -eq $serviceSid) { throw 'Installer and service identities are not distinct.' }
     foreach ($path in @((Join-Path $stateDir 'pairing-secret.sha256'), (Join-Path $stateDir 'pairing-secret.sha256.lock'))) {
@@ -227,12 +237,19 @@ try {
             throw "Pairing state owner is not Administrators or SYSTEM: $path"
         }
         $actualSids = @($acl.Access | ForEach-Object {
-            if ($_.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+            $sid = $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+            if ($sid -eq 'S-1-3-4') {
+                if ($_.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
+                    $_.IsInherited -or
+                    $_.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::ReadPermissions) {
+                    throw "Pairing state OWNER RIGHTS ACE is not explicit read-control-only: $path"
+                }
+            } elseif ($_.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
                 $_.IsInherited -or
                 $_.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl) {
                 throw "Pairing state contains a non-canonical ACE: $path"
             }
-            $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+            $sid
         } | Sort-Object -Unique)
         if ($actualSids.Count -ne 3 -or
             (Compare-Object ($expectedSids | Sort-Object -Unique) $actualSids).Count -ne 0) {

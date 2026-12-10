@@ -151,7 +151,7 @@ func TestWindowsStateDACLRequiresExactRuntimeContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	valid := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
+	valid := "D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
 	if err := validateWindowsStateDACL(valid, serviceSID, true, true, []string{""}); err != nil {
 		t.Fatalf("exact protected ACL rejected: %v", err)
 	}
@@ -161,14 +161,14 @@ func TestWindowsStateDACLRequiresExactRuntimeContract(t *testing.T) {
 	}{
 		{"unprotected", "D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
 		{"missing system", "D:P(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
-		{"unexpected everyone", "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")(A;;FA;;;WD)"},
+		{"unexpected everyone", "D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")(A;;FA;;;WD)"},
 		{"duplicate system", "D:P(A;;FA;;;SY)(A;;FA;;;S-1-5-18)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
 		{"deny ACE", "D:P(D;;FA;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
 		{"broad mask", "D:P(A;;GA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
 		{"read-only mask", "D:P(A;;FR;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
 		{"inherited runtime ACE", "D:P(A;ID;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
 		{"object ACE", "D:P(A;;FA;00112233-4455-6677-8899-AABBCCDDEEFF;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"},
-		{"installer SID", "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1000-1000-1000-1000)"},
+		{"installer SID", "D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-1000-1000-1000-1000)"},
 	}
 	for _, tt := range invalid {
 		t.Run(tt.name, func(t *testing.T) {
@@ -184,11 +184,11 @@ func TestWindowsStateDACLAcceptsAutoInheritedControlFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	protected := "D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
+	protected := "D:PAI(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")"
 	if err := validateWindowsStateDACL(protected, serviceSID, true, true, []string{""}); err != nil {
 		t.Fatalf("protected auto-inherited ACL rejected: %v", err)
 	}
-	migration := "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;" + serviceSID.String() + ")"
+	migration := "D:AI(A;ID;RC;;;OW)(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;" + serviceSID.String() + ")"
 	if err := validateWindowsStateDACL(migration, serviceSID, false, false, []string{"", "ID"}); err != nil {
 		t.Fatalf("auto-inherited migration ACL rejected: %v", err)
 	}
@@ -433,7 +433,7 @@ func TestWindowsServicePairingRejectsEveryBuiltInIdentity(t *testing.T) {
 		if windowsServiceProcessIdentityAllowed(sid) {
 			t.Fatalf("prohibited service SID %s was accepted", sidText)
 		}
-		if err := validateWindowsStateDACL("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;"+sidText+")", sid, true, true, []string{""}); err == nil {
+		if err := validateWindowsStateDACL("D:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;"+sidText+")", sid, true, true, []string{""}); err == nil {
 			t.Fatalf("ACL validation accepted prohibited service SID %s", sidText)
 		}
 	}

@@ -93,7 +93,7 @@ func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
 	defer token.Close()
 
 	stateDescriptor, err := windows.SecurityDescriptorFromString(
-		"O:" + serviceSID.String() + "G:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")",
+		"O:" + serviceSID.String() + "G:SYD:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")",
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -101,7 +101,6 @@ func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
 	for _, access := range []uint32{
 		windows.FILE_READ_DATA,
 		windows.FILE_WRITE_DATA,
-		windows.READ_CONTROL,
 		windows.WRITE_DAC,
 		windows.WRITE_OWNER,
 	} {
@@ -115,7 +114,7 @@ func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
 	}
 
 	brokerDescriptor, err := windows.SecurityDescriptorFromString(
-		"O:" + serviceSID.String() + "G:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")",
+		"O:" + serviceSID.String() + "G:SYD:P(A;;RC;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")",
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -125,7 +124,6 @@ func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
 		0x0020, // PROCESS_VM_WRITE
 		0x0040, // PROCESS_DUP_HANDLE
 		0x0400, // PROCESS_QUERY_INFORMATION
-		windows.READ_CONTROL,
 		windows.WRITE_DAC,
 		windows.WRITE_OWNER,
 	} {
