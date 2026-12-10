@@ -171,7 +171,8 @@ func (s *Store) DeletePeer(id string) (Peer, bool, error) {
 				if reconcileErr := s.reloadLocked(); reconcileErr != nil {
 					return Peer{}, false, errors.Join(err, fmt.Errorf("reconcile trust store after ambiguous publication: %w", reconcileErr))
 				}
-				return Peer{}, false, err
+				_, remains := s.Peers[id]
+				return peer, !remains, err
 			}
 		}
 		s.Peers[id] = peer
@@ -181,26 +182,13 @@ func (s *Store) DeletePeer(id string) (Peer, bool, error) {
 }
 
 func (s *Store) reloadLocked() error {
-	info, err := os.Lstat(s.path)
+	data, err := readStoreFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		s.Peers = map[string]Peer{}
 		return nil
 	}
 	if err != nil {
 		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("trust store must not be a symbolic link")
-	}
-	if info.Size() <= 0 || info.Size() > maxStoreSize {
-		return errors.New("trust store has an invalid size")
-	}
-	data, err := os.ReadFile(s.path)
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(s.path, 0o600); err != nil {
-		return fmt.Errorf("secure trust store permissions: %w", err)
 	}
 	var snapshot struct {
 		Peers map[string]Peer `json:"peers"`
@@ -217,9 +205,6 @@ func (s *Store) reloadLocked() error {
 
 func (s *Store) saveLocked() error {
 	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
