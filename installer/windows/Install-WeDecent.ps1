@@ -825,13 +825,6 @@ function Initialize-WeDecentServiceState {
         [Parameter(Mandatory = $true)][string]$ServiceSid
     )
 
-    $service = [Security.Principal.SecurityIdentifier]::new($ServiceSid)
-    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
-    $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
-    $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
-        [Security.AccessControl.AccessControlSections]::Group -bor
-        [Security.AccessControl.AccessControlSections]::Access
-
     $trustedRoot = Join-Path $env:ProgramData 'WeDecent'
     $trustedRoot = [IO.Path]::GetFullPath($trustedRoot).TrimEnd('\', '/')
     $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
@@ -839,13 +832,15 @@ function Initialize-WeDecentServiceState {
         throw 'Service state directory must be a descendant of ProgramData\WeDecent.'
     }
     $parentFull = [IO.Path]::GetFullPath((Split-Path -Parent $rootFull))
-    if (-not $parentFull.Equals($trustedRoot, [StringComparison]::OrdinalIgnoreCase)) {
-        if (-not $parentFull.StartsWith($trustedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
-            throw 'Service-state journal parent is outside ProgramData\WeDecent.'
-        }
-        $null = [IO.Directory]::CreateDirectory($trustedRoot)
+    if (-not $parentFull.Equals($trustedRoot, [StringComparison]::OrdinalIgnoreCase) -and
+        -not $parentFull.StartsWith($trustedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Service-state journal parent is outside ProgramData\WeDecent.'
+    }
+
+    $null = [IO.Directory]::CreateDirectory($trustedRoot)
     $trustedRootIdentity = Protect-WeDecentMigrationParent -Path $trustedRoot -ServiceSid $ServiceSid
-    $relativeParent = $parentFull.Substring($trustedRoot.Length).TrimStart('\')
+    if (-not $parentFull.Equals($trustedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        $relativeParent = $parentFull.Substring($trustedRoot.Length).TrimStart('\')
         $cursor = $trustedRoot
         foreach ($component in ($relativeParent -split '\\')) {
             if ([string]::IsNullOrWhiteSpace($component) -or $component -in @('.', '..')) {
