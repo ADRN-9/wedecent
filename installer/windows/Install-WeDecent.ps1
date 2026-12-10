@@ -1661,6 +1661,118 @@ function Invoke-RollbackStep {
     }
 }
 
+function Get-WeDecentServiceStateRecoveryJournals {
+    param([Parameter(Mandatory = $true)][string]$StateDir)
+
+    $journalName = '.wedecent-state-acl-migration.json'
+    $stateFull = [IO.Path]::GetFullPath($StateDir).TrimEnd('\', '/')
+    $stateParent = Split-Path -Parent $stateFull
+    $rootPrefix = $stateFull + '\'
+    $journals = [Collections.Generic.List[string]]::new()
+    $identities = @{}
+    $parentItem = $null
+    $stateItem = $null
+
+    try {
+        try {
+            $parentItem = Get-Item -LiteralPath $stateParent -Force -ErrorAction Stop
+        } catch {
+            if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                throw
+            }
+        }
+
+        if ($parentItem) {
+            if (-not $parentItem.PSIsContainer -or
+                ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw 'Service-state parent is not a regular directory.'
+            }
+            $parentIdentity = Get-WeDecentFileIdentity -Path $stateParent
+            $identities[$stateParent] = $parentIdentity
+            $parentJournal = Join-Path $stateParent $journalName
+            $parentJournalItem = $null
+            try {
+                $parentJournalItem = Get-Item -LiteralPath $parentJournal -Force -ErrorAction Stop
+            } catch {
+                if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                    throw
+                }
+            }
+            if ($parentJournalItem) {
+                if ($parentJournalItem.PSIsContainer -or
+                    ($parentJournalItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Migration recovery journal is not a regular file: $parentJournal"
+                }
+                if ((Get-WeDecentHardLinkCount -Path $parentJournal) -ne 1) {
+                    throw "Migration recovery journal is multiply-linked: $parentJournal"
+                }
+                $journals.Add([IO.Path]::GetFullPath($parentJournal))
+                $identities[$parentJournal] = Get-WeDecentFileIdentity -Path $parentJournal
+            }
+        }
+
+        try {
+            $stateItem = Get-Item -LiteralPath $stateFull -Force -ErrorAction Stop
+        } catch {
+            if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                throw
+            }
+        }
+
+        if ($stateItem) {
+            if (-not $stateItem.PSIsContainer -or
+                ($stateItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw 'Service-state root is not a regular directory.'
+            }
+            $stateIdentity = Get-WeDecentFileIdentity -Path $stateFull
+            $identities[$stateFull] = $stateIdentity
+            $items = @(Get-ChildItem -LiteralPath $stateFull -Force -Recurse -ErrorAction Stop)
+            foreach ($item in $items) {
+                if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw "Reparse point prevents recovery-status inspection: $($item.FullName)"
+                }
+                $itemFull = [IO.Path]::GetFullPath($item.FullName)
+                if (-not $itemFull.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Service-state entry escaped its root during recovery scan: $itemFull"
+                }
+                if ($item.Name -ieq $journalName) {
+                    if ($item.PSIsContainer) {
+                        throw "Nested migration journal path is a directory: $itemFull"
+                    }
+                    if ((Get-WeDecentHardLinkCount -Path $itemFull) -ne 1) {
+                        throw "Nested migration journal is multiply-linked: $itemFull"
+                    }
+                    $journals.Add($itemFull)
+                }
+                if (-not $item.PSIsContainer) {
+                    $linkCount = Get-WeDecentHardLinkCount -Path $itemFull
+                    if ($linkCount -ne 1) {
+                        throw "Multiply-linked file prevents recovery-status inspection: $itemFull"
+                    }
+                }
+                $identities[$itemFull] = Get-WeDecentFileIdentity -Path $itemFull
+            }
+
+            if ((Get-WeDecentFileIdentity -Path $stateFull) -ne $stateIdentity) {
+                throw 'Service-state root identity changed during recovery scan.'
+            }
+        }
+
+        foreach ($itemPath in $identities.Keys) {
+            if ((Get-WeDecentFileIdentity -Path $itemPath) -ne $identities[$itemPath]) {
+                throw "Filesystem identity changed during service-state recovery scan: $itemPath"
+            }
+        }
+        if ($parentItem -and
+            (Get-WeDecentFileIdentity -Path $stateParent) -ne $parentIdentity) {
+            throw 'Service-state parent identity changed during recovery scan.'
+        }
+        return $journals.ToArray()
+    } catch {
+        throw "Cannot establish service-state recovery-journal status for '$StateDir': $($_.Exception.Message)"
+    }
+}
+
 function Test-WeDecentServiceStateRecoveryPending {
     param(
         [Parameter(Mandatory = $true)][string]$StateDir,
@@ -1668,10 +1780,8 @@ function Test-WeDecentServiceStateRecoveryPending {
     )
     if ($FailureMessage -match '(?i)(journal|rollback (?:failed|remains|did not complete))') { return $true }
     try {
-        $stateFull = [IO.Path]::GetFullPath($StateDir).TrimEnd('\', '/')
-        $stateParent = Split-Path -Parent $stateFull
-        $journalPath = Join-Path $stateParent '.wedecent-state-acl-migration.json'
-        return [bool](Test-Path -LiteralPath $journalPath -ErrorAction Stop)
+        $journals = @(Get-WeDecentServiceStateRecoveryJournals -StateDir $StateDir)
+        return ($journals.Count -gt 0)
     } catch {
         Write-Warning "Cannot establish service-state recovery status for '$StateDir'; preserving state and service identity: $($_.Exception.Message)"
         return $true
@@ -1710,9 +1820,17 @@ function Invoke-WeDecentFreshInstallStateCleanup {
                     throw 'Installer-created state path is not a regular directory.'
                 }
                 $removal = Assert-WeDecentSafeRecursiveRemoval -Path $StateDir
+                $remainingJournals = @(Get-WeDecentServiceStateRecoveryJournals -StateDir $StateDir)
+                if ($remainingJournals.Count -gt 0) {
+                    throw "Recovery journals appeared before state cleanup: $($remainingJournals -join ', ')"
+                }
                 if ((Get-WeDecentFileIdentity -Path $removal.Path) -ne $removal.Identity -or
                     (Get-WeDecentFileIdentity -Path $removal.ParentPath) -ne $removal.ParentIdentity) {
                     throw 'State-root or parent identity changed immediately before recursive cleanup.'
+                }
+                $remainingJournals = @(Get-WeDecentServiceStateRecoveryJournals -StateDir $StateDir)
+                if ($remainingJournals.Count -gt 0) {
+                    throw "Recovery journals appeared immediately before state deletion: $($remainingJournals -join ', ')"
                 }
                 Remove-Item -LiteralPath $StateDir -Recurse -Force -ErrorAction Stop
                 if (Test-Path -LiteralPath $StateDir -ErrorAction Stop) {

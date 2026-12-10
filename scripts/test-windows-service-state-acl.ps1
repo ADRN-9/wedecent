@@ -40,9 +40,305 @@ $oldStateDir = $env:WEDECENT_SERVICE_STATE_DIR
 $primaryError = $null
 $PSNativeCommandUseErrorActionPreference = $false
 
+function Assert-True([bool]$Condition, [string]$Message) {
+    if (-not $Condition) { throw $Message }
+}
+
+function Assert-TestThrows([scriptblock]$Action, [string]$Message) {
+    $threw = $false
+    try {
+        & $Action
+    } catch {
+        $threw = $true
+    }
+    if (-not $threw) { throw $Message }
+}
+
+function Get-TestServiceStateRecoveryJournals {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$ExpectedRootIdentity,
+        [Parameter(Mandatory = $true)][string]$ExpectedParentIdentity
+    )
+
+    $journalName = '.wedecent-state-acl-migration.json'
+    try {
+        $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+        $parentPath = Split-Path -Parent $rootFull
+        $rootItem = Get-Item -LiteralPath $rootFull -Force -ErrorAction Stop
+        $parentItem = Get-Item -LiteralPath $parentPath -Force -ErrorAction Stop
+        if (-not $rootItem.PSIsContainer -or
+            ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Temporary ProgramData root is not a regular directory.'
+        }
+        if (-not $parentItem.PSIsContainer -or
+            ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Temporary ProgramData parent is not a regular directory.'
+        }
+
+        $rootIdentity = Get-WeDecentFileIdentity -Path $rootFull
+        $parentIdentity = Get-WeDecentFileIdentity -Path $parentPath
+        if ($rootIdentity -ne $ExpectedRootIdentity -or $parentIdentity -ne $ExpectedParentIdentity) {
+            throw 'Temporary ProgramData root or parent identity changed.'
+        }
+
+        $rootPrefix = $rootFull + '\'
+        $identities = @{}
+        $identities[$rootFull] = $rootIdentity
+        $identities[$parentPath] = $parentIdentity
+        $journals = [Collections.Generic.List[string]]::new()
+        $items = @(Get-ChildItem -LiteralPath $rootFull -Force -Recurse -ErrorAction Stop)
+        foreach ($item in $items) {
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Reparse point prevents service-state fixture cleanup: $($item.FullName)"
+            }
+            $itemFull = [IO.Path]::GetFullPath($item.FullName)
+            if (-not $itemFull.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Service-state fixture entry escaped its root: $itemFull"
+            }
+            if ($item.Name -ieq $journalName) {
+                if ($item.PSIsContainer) {
+                    throw "Recovery journal path is a directory: $itemFull"
+                }
+                if ((Get-WeDecentHardLinkCount -Path $itemFull) -ne 1) {
+                    throw "Recovery journal is multiply-linked: $itemFull"
+                }
+                $journals.Add($itemFull)
+            }
+            if (-not $item.PSIsContainer) {
+                $linkCount = Get-WeDecentHardLinkCount -Path $itemFull
+                if ($linkCount -ne 1) {
+                    throw "Multiply-linked file prevents service-state fixture cleanup: $itemFull"
+                }
+            }
+            $identities[$itemFull] = Get-WeDecentFileIdentity -Path $itemFull
+        }
+
+        foreach ($itemPath in $identities.Keys) {
+            if ((Get-WeDecentFileIdentity -Path $itemPath) -ne $identities[$itemPath]) {
+                throw "Filesystem identity changed during service-state fixture scan: $itemPath"
+            }
+        }
+        if ((Get-WeDecentFileIdentity -Path $rootFull) -ne $ExpectedRootIdentity -or
+            (Get-WeDecentFileIdentity -Path $parentPath) -ne $ExpectedParentIdentity) {
+            throw 'Temporary ProgramData root or parent identity changed during fixture scan.'
+        }
+        return $journals.ToArray()
+    } catch {
+        throw "Cannot establish service-state recovery status beneath '$Root': $($_.Exception.Message)"
+    }
+}
+
+function Remove-TestServiceStateFixtureAndAccount {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][string]$ExpectedRootIdentity,
+        [Parameter(Mandatory = $true)][string]$ExpectedParentIdentity,
+        [Parameter(Mandatory = $true)][string]$ServiceAccountName,
+        [Parameter(Mandatory = $true)][object]$User,
+        [object]$HadServiceLogonRight
+    )
+
+    $journals = @(Get-TestServiceStateRecoveryJournals -Root $Root -ExpectedRootIdentity $ExpectedRootIdentity -ExpectedParentIdentity $ExpectedParentIdentity)
+    if ($journals.Count -gt 0) {
+        Write-Warning "Preserving the complete service-state fixture and service identity because recovery journals remain: $($journals -join ', ')"
+        return $false
+    }
+
+    $removal = Assert-WeDecentSafeRecursiveRemoval -Path $Root
+    if ($removal.Identity -ne $ExpectedRootIdentity -or $removal.ParentIdentity -ne $ExpectedParentIdentity) {
+        throw 'Temporary ProgramData root or parent was replaced before cleanup.'
+    }
+    $journals = @(Get-TestServiceStateRecoveryJournals -Root $Root -ExpectedRootIdentity $ExpectedRootIdentity -ExpectedParentIdentity $ExpectedParentIdentity)
+    if ($journals.Count -gt 0) {
+        Write-Warning "Preserving the complete service-state fixture and service identity because recovery journals appeared before cleanup: $($journals -join ', ')"
+        return $false
+    }
+    if ((Get-WeDecentFileIdentity -Path $removal.Path) -ne $ExpectedRootIdentity -or
+        (Get-WeDecentFileIdentity -Path $removal.ParentPath) -ne $ExpectedParentIdentity) {
+        throw 'Temporary ProgramData root or parent identity changed immediately before cleanup.'
+    }
+
+    Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction Stop
+    $remainingRoot = $null
+    try {
+        $remainingRoot = Get-Item -LiteralPath $Root -Force -ErrorAction Stop
+    } catch {
+        if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+            throw
+        }
+    }
+    if ($remainingRoot) { throw 'Temporary ProgramData root remains after cleanup.' }
+
+    if ($null -ne $HadServiceLogonRight -and -not [bool]$HadServiceLogonRight -and $User) {
+        Set-ServiceLogonRight -Sid $User.SID.Value -Present $false
+        if (Test-ServiceLogonRight -Sid $User.SID.Value) { throw 'Service logon right remains after cleanup.' }
+    }
+    if ($User) {
+        $profiles = @(Get-CimInstance Win32_UserProfile -Filter "SID='$($User.SID.Value)'" -ErrorAction Stop)
+        foreach ($profile in $profiles) {
+            if ($profile.Loaded) { throw 'Temporary service profile is still loaded.' }
+            Remove-CimInstance -InputObject $profile -ErrorAction Stop
+        }
+        Remove-LocalUser -Name $ServiceAccountName -ErrorAction Stop
+        $remainingUser = $null
+        try {
+            $remainingUser = Get-LocalUser -Name $ServiceAccountName -ErrorAction Stop
+        } catch {
+            if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                throw
+            }
+        }
+        if ($remainingUser) {
+            throw 'Temporary service account remains after cleanup.'
+        }
+    }
+    return $true
+}
+
+function Resolve-WeDecentLocalServiceStartNameSid([string]$StartName) {
+    if ([string]::IsNullOrWhiteSpace($StartName)) {
+        throw 'SCM service StartName is empty.'
+    }
+    if ($StartName -match '(?i)^NT SERVICE\\') {
+        throw "SCM is configured with a virtual NT SERVICE identity '$StartName', not a dedicated local account."
+    }
+    if ($StartName -match '(?i)^(LocalSystem|LocalService|NetworkService|NT AUTHORITY\\(SYSTEM|LocalService|NetworkService))$') {
+        throw "SCM is configured with a built-in service identity '$StartName'."
+    }
+
+    $machinePattern = [Regex]::Escape($env:COMPUTERNAME)
+    if ($StartName -match "^(?:\.|$machinePattern)\\([^\\]+)$") {
+        $localName = $Matches[1]
+    } else {
+        throw "SCM StartName '$StartName' does not identify a dedicated local account on this machine."
+    }
+    $localUser = Get-LocalUser -Name $localName -ErrorAction Stop
+    return $localUser.SID.Value
+}
+
+function Assert-WeDecentScmIdentity {
+    param(
+        [Parameter(Mandatory = $true)][string]$StartName,
+        [Parameter(Mandatory = $true)][string]$ExpectedServiceSid,
+        [Parameter(Mandatory = $true)][string]$ProcessSid,
+        [Parameter(Mandatory = $true)][bool]$ProcessIsAdministrator
+    )
+
+    $configuredSid = Resolve-WeDecentLocalServiceStartNameSid -StartName $StartName
+    if ($configuredSid -ne $ExpectedServiceSid) {
+        throw "SCM configured account SID '$configuredSid' does not match dedicated service SID '$ExpectedServiceSid'."
+    }
+    if ($ProcessSid -ne $ExpectedServiceSid) {
+        throw "SCM process token SID '$ProcessSid' does not match configured service SID '$ExpectedServiceSid'."
+    }
+    if ($ProcessIsAdministrator) {
+        throw 'SCM service process token is administrative; refusing service identity acceptance.'
+    }
+}
+
+if (-not ('WeDecentServiceProcessToken' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+public sealed class WeDecentServiceProcessTokenSnapshot
+{
+    public string UserSid { get; private set; }
+    public bool IsAdministrator { get; private set; }
+
+    public WeDecentServiceProcessTokenSnapshot(string userSid, bool isAdministrator)
+    {
+        UserSid = userSid;
+        IsAdministrator = isAdministrator;
+    }
+}
+
+public static class WeDecentServiceProcessToken
+{
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, UInt32 desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    public static WeDecentServiceProcessTokenSnapshot Inspect(int processId)
+    {
+        using (Process process = Process.GetProcessById(processId))
+        {
+            IntPtr token = IntPtr.Zero;
+            if (!OpenProcessToken(process.Handle, 0x0008, out token))
+            {
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            try
+            {
+                using (WindowsIdentity identity = new WindowsIdentity(token))
+                {
+                    token = IntPtr.Zero;
+                    WindowsPrincipal principal = new WindowsPrincipal(identity);
+                    return new WeDecentServiceProcessTokenSnapshot(
+                        identity.User.Value,
+                        principal.IsInRole(WindowsBuiltInRole.Administrator));
+                }
+            }
+            finally
+            {
+                if (token != IntPtr.Zero)
+                {
+                    CloseHandle(token);
+                }
+            }
+        }
+    }
+}
+'@ -ErrorAction Stop
+}
+
+
 try {
-    $null = New-Item -ItemType Directory -Path $programDataRoot -ErrorAction Stop
+    $installerPath = Join-Path $repoRoot 'installer/windows/Install-WeDecent.ps1'
+    $tokens = $null
+    $parseErrors = $null
+    $installerAst = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count -ne 0) {
+        throw ('Installer PowerShell syntax errors: ' + (($parseErrors | ForEach-Object { $_.Message }) -join '; '))
+    }
+    $scriptTokens = $null
+    $scriptErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$scriptTokens, [ref]$scriptErrors)
+    if ($scriptErrors.Count -ne 0) {
+        throw ('Test PowerShell syntax errors: ' + (($scriptErrors | ForEach-Object { $_.Message }) -join '; '))
+    }
+
+    $functionNames = @(
+        'Protect-WeDecentMetadataAcl',
+        'Get-WeDecentHardLinkCount',
+        'Get-WeDecentFileIdentity',
+        'Assert-WeDecentSafeRecursiveRemoval',
+        'Restore-WeDecentServiceStateAclJournal',
+        'Initialize-WeDecentServiceState',
+        'Test-ServiceLogonRight',
+        'Set-ServiceLogonRight'
+    )
+    foreach ($functionName in $functionNames) {
+        $functionAst = $installerAst.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq $functionName
+        }, $true)
+        if (-not $functionAst) { throw "Installer function not found: $functionName" }
+        . ([scriptblock]::Create($functionAst.Extent.Text))
+    }
+
+    $null = [IO.Directory]::CreateDirectory($testProgramData)
     $rootCreated = $true
+    $testProgramDataIdentity = Get-WeDecentFileIdentity -Path $testProgramData
+    $testProgramDataParentIdentity = Get-WeDecentFileIdentity -Path (Split-Path -Parent $testProgramData)
     $user = New-LocalUser -Name $name -Password $password -AccountNeverExpires -PasswordNeverExpires -UserMayNotChangePassword -Description 'WeDecent service integration test'
     $credential = [PSCredential]::new(".\$name", $password)
     $serviceSid = $user.SID.Value
@@ -73,40 +369,6 @@ try {
     Set-Acl -LiteralPath $programDataRoot -AclObject $acl
     $null = New-Item -ItemType Directory -Path $binDir
 
-    $installerPath = Join-Path $repoRoot 'installer/windows/Install-WeDecent.ps1'
-    $tokens = $null
-    $parseErrors = $null
-    $null = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
-    if ($parseErrors.Count -ne 0) {
-        throw ('Installer PowerShell syntax errors: ' + (($parseErrors | ForEach-Object { $_.Message }) -join '; '))
-    }
-    $scriptTokens = $null
-    $scriptErrors = $null
-    $null = [System.Management.Automation.Language.Parser]::ParseFile($PSCommandPath, [ref]$scriptTokens, [ref]$scriptErrors)
-    if ($scriptErrors.Count -ne 0) {
-        throw ('Test PowerShell syntax errors: ' + (($scriptErrors | ForEach-Object { $_.Message }) -join '; '))
-    }
-
-    $installerAst = [System.Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$tokens, [ref]$parseErrors)
-    $functionNames = @(
-        'Protect-WeDecentMetadataAcl',
-        'Get-WeDecentHardLinkCount',
-        'Get-WeDecentFileIdentity',
-        'Restore-WeDecentServiceStateAclJournal',
-        'Initialize-WeDecentServiceState',
-        'Test-ServiceLogonRight',
-        'Set-ServiceLogonRight'
-    )
-    foreach ($functionName in $functionNames) {
-        $functionAst = $installerAst.Find({
-            param($node)
-            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-                $node.Name -eq $functionName
-        }, $true)
-        if (-not $functionAst) { throw "Installer function not found: $functionName" }
-        . ([scriptblock]::Create($functionAst.Extent.Text))
-    }
-
     $probeFile = Join-Path $probeRoot 'state.txt'
     $null = New-Item -ItemType Directory -Force -Path $probeRoot
     [IO.File]::WriteAllText($probeFile, 'hard-link-regression')
@@ -128,6 +390,7 @@ try {
     if ($aliasBefore -ne $aliasAfter) {
         throw 'Rejected migration changed the ACL visible through the external hard-link alias.'
     }
+    Remove-Item -LiteralPath $probeAlias -Force -ErrorAction Stop
 
     $null = New-Item -ItemType Directory -Force -Path $stateDir
     $nested = Join-Path $stateDir 'pairing'
@@ -304,21 +567,81 @@ try {
         throw 'SCM service log did not confirm service startup.'
     }
     Write-Host "SCM service $serviceName reached running state under SID $serviceSid."
+
+    $scmService = Get-CimInstance Win32_Service -Filter "Name='$serviceName'" -ErrorAction Stop
+    if (-not $scmService -or $scmService.State -ne 'Running') {
+        throw 'Win32_Service did not report the installed service as running.'
+    }
+    $serviceProcessId = [int]$scmService.ProcessId
+    if ($serviceProcessId -le 0) {
+        throw 'Win32_Service did not report a valid service process ID.'
+    }
+    $processToken = [WeDecentServiceProcessToken]::Inspect($serviceProcessId)
+    Assert-WeDecentScmIdentity -StartName ([string]$scmService.StartName) -ExpectedServiceSid $serviceSid -ProcessSid $processToken.UserSid -ProcessIsAdministrator ([bool]$processToken.IsAdministrator)
+
+    Assert-TestThrows {
+        Assert-WeDecentScmIdentity -StartName "NT SERVICE\$serviceName" -ExpectedServiceSid $serviceSid -ProcessSid $serviceSid -ProcessIsAdministrator:$false
+    } 'SCM identity validation treated a virtual NT SERVICE identity as a dedicated local account.'
+    $unknownLocalStartName = "$env:COMPUTERNAME\$($name)-wrong"
+    Assert-TestThrows {
+        Assert-WeDecentScmIdentity -StartName $unknownLocalStartName -ExpectedServiceSid $serviceSid -ProcessSid $serviceSid -ProcessIsAdministrator:$false
+    } 'SCM identity validation accepted a configured local account that did not resolve to the intended service SID.'
+    Assert-TestThrows {
+        Assert-WeDecentScmIdentity -StartName $accountArg -ExpectedServiceSid $serviceSid -ProcessSid $installerSid -ProcessIsAdministrator:$false
+    } 'SCM identity validation accepted a process-token SID that differed from the configured service account.'
+    Assert-TestThrows {
+        Assert-WeDecentScmIdentity -StartName $accountArg -ExpectedServiceSid $serviceSid -ProcessSid $serviceSid -ProcessIsAdministrator:$true
+    } 'SCM identity validation accepted an administrative service process token.'
+    Write-Host "SCM StartName '$($scmService.StartName)' and process token SID '$($processToken.UserSid)' both match the dedicated non-administrative service account."
+
+    & $agentExe service stop "--service-name=$serviceName" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "SCM service stop before cleanup regression failed with exit code $LASTEXITCODE." }
+    & $agentExe service uninstall "--service-name=$serviceName" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "SCM service uninstall before cleanup regression failed with exit code $LASTEXITCODE." }
+    $uninstallDeadline = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $remainingService = @(Get-Service -ErrorAction Stop | Where-Object Name -eq $serviceName)
+        $remainingService | ForEach-Object { $_.Dispose() }
+        if ($remainingService.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $uninstallDeadline)
+    if ($remainingService.Count -ne 0) { throw 'SCM service remained installed before fixture cleanup regression.' }
+
+    # A hidden descendant journal must preserve the entire temporary tree and account.
+    $nestedRecoveryDirectory = Join-Path $stateDir 'nested\recovery'
+    $null = [IO.Directory]::CreateDirectory($nestedRecoveryDirectory)
+    $nestedRecoveryJournal = Join-Path $nestedRecoveryDirectory '.wedecent-state-acl-migration.json'
+    [IO.File]::WriteAllText($nestedRecoveryJournal, '{"pending":true}', [Text.UTF8Encoding]::new($false))
+    [IO.File]::SetAttributes($nestedRecoveryJournal, [IO.FileAttributes]::Hidden)
+    $nestedRecoveryAliasDirectory = Join-Path $programDataRoot 'journal-alias'
+    $null = [IO.Directory]::CreateDirectory($nestedRecoveryAliasDirectory)
+    $nestedRecoveryJournalAlias = Join-Path $nestedRecoveryAliasDirectory '.wedecent-state-acl-migration.json'
+    [WeDecentInstallerNative]::CreateHardLinkForTest($nestedRecoveryJournalAlias, $nestedRecoveryJournal)
+    Assert-TestThrows {
+        Get-TestServiceStateRecoveryJournals -Root $testProgramData -ExpectedRootIdentity $testProgramDataIdentity -ExpectedParentIdentity $testProgramDataParentIdentity
+    } 'Service-state recovery scan accepted a multiply-linked migration journal.'
+    Assert-True (Test-Path -LiteralPath $nestedRecoveryJournal) 'Multiply-linked journal rejection lost the original recovery journal.'
+    $hardLinkRetainedUser = Get-LocalUser -Name $name -ErrorAction Stop
+    Assert-True ($hardLinkRetainedUser.SID.Value -eq $serviceSid) 'Multiply-linked journal rejection removed the service account.'
+    Remove-Item -LiteralPath $nestedRecoveryJournalAlias -Force -ErrorAction Stop
+    Remove-Item -LiteralPath $nestedRecoveryAliasDirectory -Force -ErrorAction Stop
+
+    $nestedCleanupResult = Remove-TestServiceStateFixtureAndAccount -Root $testProgramData -ExpectedRootIdentity $testProgramDataIdentity -ExpectedParentIdentity $testProgramDataParentIdentity -ServiceAccountName $name -User $user -HadServiceLogonRight $hadServiceLogonRight
+    Assert-True (-not $nestedCleanupResult) 'Nested service-state recovery journal did not block fixture cleanup.'
+    Assert-True (Test-Path -LiteralPath $testProgramData) 'Nested service-state recovery journal did not preserve the complete fixture tree.'
+    Assert-True (Test-Path -LiteralPath $nestedRecoveryJournal) 'Nested service-state recovery journal was deleted during cleanup.'
+    $retainedServiceUser = Get-LocalUser -Name $name -ErrorAction Stop
+    Assert-True ($retainedServiceUser.SID.Value -eq $serviceSid) 'Nested service-state recovery cleanup removed the service account.'
+    [IO.File]::SetAttributes($nestedRecoveryJournal, [IO.FileAttributes]::Normal)
+    Remove-Item -LiteralPath $nestedRecoveryJournal -Force -ErrorAction Stop
+
 } catch {
     $primaryError = $_
     throw
 } finally {
     $env:WEDECENT_SERVICE_STATE_DIR = $oldStateDir
     $env:ProgramData = $originalProgramData
-    $recoveryJournalPath = Join-Path $programDataRoot '.wedecent-state-acl-migration.json'
     $cleanupErrors = [Collections.Generic.List[string]]::new()
-    try {
-        if (Test-Path -LiteralPath $pairSecretFile) {
-            Remove-Item -LiteralPath $pairSecretFile -Force -ErrorAction Stop
-        }
-    } catch {
-        $cleanupErrors.Add("Pairing secret handoff cleanup: $($_.Exception.Message)")
-    }
     if ($serviceInstallAttempted) {
         try {
             $existing = @(Get-Service -ErrorAction Stop | Where-Object Name -eq $serviceName)
@@ -343,49 +666,14 @@ try {
             $cleanupErrors.Add("SCM cleanup: $($_.Exception.Message)")
         }
     }
-    if ($cleanupErrors.Count -eq 0) {
+    if ($cleanupErrors.Count -eq 0 -and $rootCreated) {
         try {
-            if ($null -ne $hadServiceLogonRight -and -not $hadServiceLogonRight -and $user) {
-                Set-ServiceLogonRight -Sid $user.SID.Value -Present $false
-                if (Test-ServiceLogonRight -Sid $user.SID.Value) { throw 'Service logon right remains.' }
+            $cleanupComplete = Remove-TestServiceStateFixtureAndAccount -Root $testProgramData -ExpectedRootIdentity $testProgramDataIdentity -ExpectedParentIdentity $testProgramDataParentIdentity -ServiceAccountName $name -User $user -HadServiceLogonRight $hadServiceLogonRight
+            if (-not $cleanupComplete) {
+                $cleanupErrors.Add("Recovery journals remain; preserving complete test root '$testProgramData' and service identity '$name' (SID '$($user.SID.Value)').")
             }
-        } catch { $cleanupErrors.Add("Service logon right: $($_.Exception.Message)") }
-
-        $recoveryPending = $false
-        try {
-            $recoveryPending = Test-Path -LiteralPath $recoveryJournalPath -ErrorAction Stop
         } catch {
-            $recoveryPending = $true
-            $cleanupErrors.Add("Recovery journal status: $($_.Exception.Message)")
-        }
-        if ($recoveryPending) {
-            $sidText = if ($user) { $user.SID.Value } else { 'unknown' }
-            $cleanupErrors.Add("Preserving service identity '$name' (SID '$sidText') and isolated test root '$testProgramData' for migration recovery.")
-        } else {
-            try {
-                if ($user) {
-                    $profile = @(Get-CimInstance Win32_UserProfile -Filter "SID='$($user.SID.Value)'" -ErrorAction Stop)
-                    foreach ($entry in $profile) {
-                        if ($entry.Loaded) { throw 'Temporary profile is still loaded.' }
-                        Remove-CimInstance -InputObject $entry -ErrorAction Stop
-                    }
-                }
-            } catch { $cleanupErrors.Add("Account profile cleanup: $($_.Exception.Message)") }
-            if ($cleanupErrors.Count -eq 0 -and $rootCreated) {
-                try {
-                    if (Test-Path -LiteralPath $recoveryJournalPath -ErrorAction Stop) {
-                        throw 'Recovery journal appeared before isolated test-root cleanup.'
-                    }
-                    Remove-Item -LiteralPath $testProgramData -Recurse -Force -ErrorAction Stop
-                    if (Test-Path -LiteralPath $testProgramData) { throw 'Isolated ProgramData test root remains.' }
-                } catch { $cleanupErrors.Add("Temporary root: $($_.Exception.Message)") }
-            }
-            if ($cleanupErrors.Count -eq 0 -and $user) {
-                try {
-                    Remove-LocalUser -Name $name -ErrorAction Stop
-                    if (@(Get-LocalUser -ErrorAction Stop | Where-Object Name -eq $name).Count -ne 0) { throw 'Temporary user remains.' }
-                } catch { $cleanupErrors.Add("Account cleanup: $($_.Exception.Message)") }
-            }
+            $cleanupErrors.Add("Recovery-aware temporary root and account cleanup: $($_.Exception.Message)")
         }
     }
     $passwordText = $null

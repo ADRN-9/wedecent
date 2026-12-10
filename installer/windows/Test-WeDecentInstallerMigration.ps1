@@ -21,27 +21,37 @@ function Assert-Throws([scriptblock]$Action, [string]$Message) {
 function Get-TestMigrationRecoveryJournals([string]$Root) {
     $journalName = '.wedecent-state-acl-migration.json'
     try {
-        $rootItem = $null
-        try {
-            $rootItem = Get-Item -LiteralPath $Root -Force -ErrorAction Stop
-        } catch {
-            if ($_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
-                return @()
-            }
-            throw
-        }
-        if (-not $rootItem.PSIsContainer) {
-            throw 'Test fixture root exists but is not a directory.'
-        }
-        if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw 'Test fixture root is a reparse point.'
+        if ([string]::IsNullOrWhiteSpace($script:TestProgramDataIdentity) -or
+            [string]::IsNullOrWhiteSpace($script:TestProgramDataParentIdentity)) {
+            throw 'Expected isolated test-root identities were not captured.'
         }
 
         $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
-        $rootPrefix = $rootFull + '\'
+        $parentPath = Split-Path -Parent $rootFull
+        $rootItem = Get-Item -LiteralPath $rootFull -Force -ErrorAction Stop
+        $parentItem = Get-Item -LiteralPath $parentPath -Force -ErrorAction Stop
+        if (-not $rootItem.PSIsContainer -or
+            ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Test fixture root is not a regular directory.'
+        }
+        if (-not $parentItem.PSIsContainer -or
+            ($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'Test fixture root parent is not a regular directory.'
+        }
+
         $rootIdentity = Get-WeDecentFileIdentity -Path $rootFull
+        $parentIdentity = Get-WeDecentFileIdentity -Path $parentPath
+        if ($rootIdentity -ne $script:TestProgramDataIdentity) {
+            throw 'Test fixture root is missing, replaced, or no longer has its captured filesystem identity.'
+        }
+        if ($parentIdentity -ne $script:TestProgramDataParentIdentity) {
+            throw 'Test fixture root parent no longer has its captured filesystem identity.'
+        }
+
+        $rootPrefix = $rootFull + '\'
         $identities = @{}
         $identities[$rootFull] = $rootIdentity
+        $identities[$parentPath] = $parentIdentity
         $journals = [Collections.Generic.List[string]]::new()
         $items = @(Get-ChildItem -LiteralPath $rootFull -Force -Recurse -ErrorAction Stop)
 
@@ -57,6 +67,9 @@ function Get-TestMigrationRecoveryJournals([string]$Root) {
                 if ($item.PSIsContainer) {
                     throw "Recovery journal path is a directory: $itemFull"
                 }
+                if ((Get-WeDecentHardLinkCount -Path $itemFull) -ne 1) {
+                    throw "Recovery journal is multiply-linked: $itemFull"
+                }
                 $journals.Add($itemFull)
             }
             if (-not $item.PSIsContainer -and (Get-WeDecentHardLinkCount -Path $itemFull) -ne 1) {
@@ -69,6 +82,10 @@ function Get-TestMigrationRecoveryJournals([string]$Root) {
             if ((Get-WeDecentFileIdentity -Path $itemPath) -ne $identities[$itemPath]) {
                 throw "Filesystem identity changed during test fixture scan: $itemPath"
             }
+        }
+        if ((Get-WeDecentFileIdentity -Path $rootFull) -ne $script:TestProgramDataIdentity -or
+            (Get-WeDecentFileIdentity -Path $parentPath) -ne $script:TestProgramDataParentIdentity) {
+            throw 'Test fixture root or parent identity changed during recovery-journal enumeration.'
         }
         return $journals.ToArray()
     } catch {
@@ -89,32 +106,39 @@ function Remove-TestMigrationFixtures {
         return $false
     }
 
-    $rootItem = $null
+    $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+    $rootItem = Get-Item -LiteralPath $rootFull -Force -ErrorAction Stop
+    if (-not $rootItem.PSIsContainer -or
+        ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw 'Test fixture root is not a regular directory.'
+    }
+
+    $removal = Assert-WeDecentSafeRecursiveRemoval -Path $rootFull
+    if ($removal.Identity -ne $script:TestProgramDataIdentity -or
+        $removal.ParentIdentity -ne $script:TestProgramDataParentIdentity) {
+        throw 'Test fixture root or parent was replaced before cleanup.'
+    }
+    $journals = @(Get-TestMigrationRecoveryJournals -Root $rootFull)
+    if ($journals.Count -gt 0) {
+        Write-Warning "Preserving isolated test fixtures because recovery journals appeared during cleanup: $($journals -join ', ')"
+        return $false
+    }
+    if ((Get-WeDecentFileIdentity -Path $removal.Path) -ne $script:TestProgramDataIdentity -or
+        (Get-WeDecentFileIdentity -Path $removal.ParentPath) -ne $script:TestProgramDataParentIdentity) {
+        throw 'Test fixture root or parent identity changed immediately before recursive cleanup.'
+    }
+
+    Remove-Item -LiteralPath $rootFull -Force -Recurse -ErrorAction Stop
+    $remainingRoot = $null
     try {
-        $rootItem = Get-Item -LiteralPath $Root -Force -ErrorAction Stop
+        $remainingRoot = Get-Item -LiteralPath $rootFull -Force -ErrorAction Stop
     } catch {
         if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
             throw
         }
     }
-    if ($rootItem) {
-        if (-not $rootItem.PSIsContainer) {
-            throw 'Test fixture root exists but is not a directory.'
-        }
-        $removal = Assert-WeDecentSafeRecursiveRemoval -Path $Root
-        $journals = @(Get-TestMigrationRecoveryJournals -Root $Root)
-        if ($journals.Count -gt 0) {
-            Write-Warning "Preserving isolated test fixtures because recovery journals appeared during cleanup: $($journals -join ', ')"
-            return $false
-        }
-        if ((Get-WeDecentFileIdentity -Path $removal.Path) -ne $removal.Identity -or
-            (Get-WeDecentFileIdentity -Path $removal.ParentPath) -ne $removal.ParentIdentity) {
-            throw 'Isolated test root or parent identity changed before recursive cleanup.'
-        }
-        Remove-Item -LiteralPath $Root -Force -Recurse -ErrorAction Stop
-        if (Test-Path -LiteralPath $Root -ErrorAction Stop) {
-            throw 'Isolated test root remains after recursive cleanup.'
-        }
+    if ($remainingRoot) {
+        throw 'Isolated test root remains after recursive cleanup.'
     }
 
     if ($ServiceSid) {
@@ -126,8 +150,18 @@ function Remove-TestMigrationFixtures {
             Remove-CimInstance -InputObject $profile -ErrorAction Stop
         }
     }
-    if ($ServiceAccountName -and (Get-LocalUser -Name $ServiceAccountName -ErrorAction SilentlyContinue)) {
-        Remove-LocalUser -Name $ServiceAccountName -ErrorAction Stop
+    if ($ServiceAccountName) {
+        $localUser = $null
+        try {
+            $localUser = Get-LocalUser -Name $ServiceAccountName -ErrorAction Stop
+        } catch {
+            if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+                throw
+            }
+        }
+        if ($localUser) {
+            Remove-LocalUser -Name $ServiceAccountName -ErrorAction Stop
+        }
     }
     return $true
 }
@@ -384,6 +418,8 @@ $actualFreshInstallCatch = [scriptblock]::Create($installerCatchAsts[0].Body.Ext
 
 $originalProgramData = $env:ProgramData
 $testProgramData = Join-Path $env:TEMP ('WeDecent-MigrationTest-' + [Guid]::NewGuid().ToString('N'))
+$script:TestProgramDataIdentity = ''
+$script:TestProgramDataParentIdentity = ''
 $env:ProgramData = $testProgramData
 $trustedRoot = Join-Path $testProgramData 'WeDecent'
 $stateRoot = Join-Path $trustedRoot 'agent'
@@ -411,6 +447,10 @@ $originalRestore = $null
 
 try {
     $null = [IO.Directory]::CreateDirectory($testProgramData)
+    $script:TestProgramDataIdentity = Get-WeDecentFileIdentity -Path $testProgramData
+    $script:TestProgramDataParentIdentity = Get-WeDecentFileIdentity -Path (Split-Path -Parent $testProgramData)
+    Assert-True (-not [string]::IsNullOrWhiteSpace($script:TestProgramDataIdentity)) 'Test fixture root identity was not captured.'
+    Assert-True (-not [string]::IsNullOrWhiteSpace($script:TestProgramDataParentIdentity)) 'Test fixture parent identity was not captured.'
     $randomPasswordBytes = New-Object byte[] 32
     $randomGenerator = [Security.Cryptography.RandomNumberGenerator]::Create()
     try {
@@ -722,6 +762,23 @@ try {
     )
     Assert-True $restoredSddl.Equals($freshOriginalSddl, [StringComparison]::OrdinalIgnoreCase) 'Subsequent recovery did not restore the original file ACL.'
 
+    # A journal inside the state-root subtree must block installer state cleanup.
+    $descendantJournalDirectory = Join-Path $freshStateRoot 'nested\deeper'
+    $null = [IO.Directory]::CreateDirectory($descendantJournalDirectory)
+    $descendantJournalPath = Join-Path $descendantJournalDirectory '.wedecent-state-acl-migration.json'
+    [IO.File]::WriteAllText($descendantJournalPath, '{"pending":true}', [Text.UTF8Encoding]::new($false))
+    [IO.File]::SetAttributes($descendantJournalPath, [IO.FileAttributes]::Hidden)
+    Assert-True (Test-WeDecentServiceStateRecoveryPending -StateDir $freshStateRoot) 'Installer recovery detection missed a descendant journal.'
+    $descendantCleanupPreserved = Invoke-WeDecentFreshInstallStateCleanup -StateDir $freshStateRoot -StateExisted $false -StateParentExisted $freshParentExisted -StateInitializationComplete $false -CreatedAccount $true -ServiceAccountName $serviceAccountName -ServiceAccountSid $serviceSid -FailureMessage ''
+    Assert-True $descendantCleanupPreserved 'Installer cleanup did not preserve state for a descendant recovery journal.'
+    Assert-True (Test-Path -LiteralPath $freshStateRoot) 'Installer cleanup deleted the state root containing a descendant journal.'
+    Assert-True (Test-Path -LiteralPath $descendantJournalPath) 'Installer cleanup deleted the descendant recovery journal.'
+    $descendantRetainedUser = Get-LocalUser -Name $serviceAccountName -ErrorAction Stop
+    Assert-True ($descendantRetainedUser.SID.Value -eq $serviceSid) 'Installer cleanup removed the service identity while a descendant journal remained.'
+    [IO.File]::SetAttributes($descendantJournalPath, [IO.FileAttributes]::Normal)
+    Remove-Item -LiteralPath $descendantJournalPath -Force -ErrorAction Stop
+    Remove-TestMigrationTree -Path $descendantJournalDirectory -Root $testProgramData
+
     # A nested recovery journal must prevent the test harness from deleting any fixtures.
     $nestedParentExisted = Test-Path -LiteralPath $nestedParent
     $nestedStateExisted = Test-Path -LiteralPath $nestedStateRoot
@@ -763,6 +820,40 @@ try {
     $null = Invoke-WeDecentFreshInstallStateCleanup -StateDir $nestedStateRoot -StateExisted $nestedStateExisted -StateParentExisted $nestedParentExisted -StateInitializationComplete $false -CreatedAccount $false -ServiceAccountName $serviceAccountName -ServiceAccountSid $serviceSid -FailureMessage 'Nested recovery completed.'
     Assert-True (-not (Test-Path -LiteralPath $nestedStateRoot)) 'Nested fixture state remained after successful recovery cleanup.'
     Assert-True (-not (Test-Path -LiteralPath $nestedParent)) 'Nested fixture parent remained after successful recovery cleanup.'
+
+    # Unexpected root disappearance and replacement must preserve the service identity.
+    $missingRootBackup = $testProgramData + '.missing-root-' + [Guid]::NewGuid().ToString('N')
+    Move-Item -LiteralPath $testProgramData -Destination $missingRootBackup -ErrorAction Stop
+    try {
+        Assert-Throws {
+            Get-TestMigrationRecoveryJournals -Root $testProgramData
+        } 'Missing migration fixture root was treated as an empty recovery-journal set.'
+        Assert-Throws {
+            Remove-TestMigrationFixtures -Root $testProgramData -ServiceSid $serviceSid -ServiceAccountName $serviceAccountName
+        } 'Migration cleanup accepted an unexpectedly missing fixture root.'
+        $missingRootUser = Get-LocalUser -Name $serviceAccountName -ErrorAction Stop
+        Assert-True ($missingRootUser.SID.Value -eq $serviceSid) 'Missing-root cleanup removed the service identity.'
+    } finally {
+        Move-Item -LiteralPath $missingRootBackup -Destination $testProgramData -ErrorAction Stop
+    }
+
+    $replacementRootBackup = $testProgramData + '.original-root-' + [Guid]::NewGuid().ToString('N')
+    Move-Item -LiteralPath $testProgramData -Destination $replacementRootBackup -ErrorAction Stop
+    $null = [IO.Directory]::CreateDirectory($testProgramData)
+    try {
+        Assert-Throws {
+            Get-TestMigrationRecoveryJournals -Root $testProgramData
+        } 'Replacement migration fixture root was accepted.'
+        Assert-Throws {
+            Remove-TestMigrationFixtures -Root $testProgramData -ServiceSid $serviceSid -ServiceAccountName $serviceAccountName
+        } 'Migration cleanup accepted a replacement fixture root.'
+        $replacementRootUser = Get-LocalUser -Name $serviceAccountName -ErrorAction Stop
+        Assert-True ($replacementRootUser.SID.Value -eq $serviceSid) 'Replacement-root cleanup removed the service identity.'
+    } finally {
+        Remove-Item -LiteralPath $testProgramData -Force -ErrorAction Stop
+        Move-Item -LiteralPath $replacementRootBackup -Destination $testProgramData -ErrorAction Stop
+    }
+
 
     # Recursive state cleanup must reject hard-link aliases and reparse points.
     $cleanupGuardRoot = Join-Path $trustedRoot 'recursive-cleanup-guard'
