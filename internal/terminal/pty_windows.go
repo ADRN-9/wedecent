@@ -510,7 +510,7 @@ func terminalPrivilegesToDelete(token windows.Token) ([]windows.LUIDAndAttribute
 	); err != nil {
 		return nil, fmt.Errorf("read broker token privileges: %w", err)
 	}
-	if returned < uint32(unsafe.Sizeof(windows.Tokenprivileges{})) || returned > uint32(len(buffer)) {
+	if returned < uint32(unsafe.Sizeof(uint32(0))) || returned > uint32(len(buffer)) {
 		return nil, errors.New("broker token privilege information has an invalid size")
 	}
 	privileges := (*windows.Tokenprivileges)(unsafe.Pointer(&buffer[0]))
@@ -633,7 +633,7 @@ func verifyRestrictedTerminalToken(token windows.Token, serviceSID, terminalSID,
 	); err != nil {
 		return fmt.Errorf("read restricted terminal token privileges: %w", err)
 	}
-	if returned < uint32(unsafe.Sizeof(windows.Tokenprivileges{})) || returned > uint32(len(privilegeBuffer)) {
+	if returned < uint32(unsafe.Sizeof(uint32(0))) || returned > uint32(len(privilegeBuffer)) {
 		return errors.New("restricted terminal privilege information has an invalid size")
 	}
 	privileges := (*windows.Tokenprivileges)(unsafe.Pointer(&privilegeBuffer[0]))
