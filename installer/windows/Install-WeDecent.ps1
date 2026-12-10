@@ -363,7 +363,8 @@ function Assert-WeDecentProtectedAcl {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][bool]$IsDirectory,
-        [Parameter(Mandatory = $true)][string]$ExpectedIdentity
+        [Parameter(Mandatory = $true)][string]$ExpectedIdentity,
+        [string]$ServiceSid = ''
     )
 
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
@@ -397,15 +398,29 @@ function Assert-WeDecentProtectedAcl {
         throw "Protected object owner is not BUILTIN\Administrators: $Path"
     }
 
+    $expectedRights = @{
+        'S-1-5-18' = [Security.AccessControl.FileSystemRights]::FullControl
+        'S-1-5-32-544' = [Security.AccessControl.FileSystemRights]::FullControl
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ServiceSid)) {
+        $service = [Security.Principal.SecurityIdentifier]::new($ServiceSid)
+        if ($service.String -ne $ServiceSid -or
+            $ServiceSid -in @('S-1-5-18', 'S-1-5-32-544')) {
+            throw 'Protected parent service SID is invalid or collides with a platform principal.'
+        }
+        $expectedRights[$ServiceSid] =
+            [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
+            [Security.AccessControl.FileSystemRights]::ReadPermissions
+    }
+
     $rules = @($acl.Access)
-    if ($rules.Count -ne 2) {
-        throw "Protected object DACL must contain exactly SYSTEM and Administrators: $Path"
+    if ($rules.Count -ne $expectedRights.Count) {
+        throw "Protected object DACL has an unexpected ACE count: $Path"
     }
     $seen = @{}
     foreach ($rule in $rules) {
         if ($rule.IsInherited -or
             $rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow -or
-            $rule.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl -or
             $rule.InheritanceFlags -ne [Security.AccessControl.InheritanceFlags]::None -or
             $rule.PropagationFlags -ne [Security.AccessControl.PropagationFlags]::None) {
             throw "Protected object DACL contains a non-canonical ACE: $Path"
@@ -417,13 +432,14 @@ function Assert-WeDecentProtectedAcl {
         } catch {
             throw "Protected object DACL contains an unresolved principal: $Path"
         }
-        if ($sid -notin @('S-1-5-18', 'S-1-5-32-544') -or $seen.ContainsKey($sid)) {
-            throw "Protected object DACL contains an unauthorized or duplicate principal: $Path"
+        if (-not $expectedRights.ContainsKey($sid) -or $seen.ContainsKey($sid) -or
+            $rule.FileSystemRights -ne $expectedRights[$sid]) {
+            throw "Protected object DACL contains an unauthorized or incorrectly scoped ACE: $Path"
         }
         $seen[$sid] = $true
     }
-    if (-not $seen.ContainsKey('S-1-5-18') -or -not $seen.ContainsKey('S-1-5-32-544')) {
-        throw "Protected object DACL is missing SYSTEM or Administrators: $Path"
+    if ($seen.Count -ne $expectedRights.Count) {
+        throw "Protected object DACL is missing a required principal: $Path"
     }
     if ((Get-WeDecentFileIdentity -Path $Path) -ne $ExpectedIdentity) {
         throw "Protected object identity changed during ACL verification: $Path"
@@ -431,8 +447,16 @@ function Assert-WeDecentProtectedAcl {
 }
 
 function Protect-WeDecentMigrationParent {
-    param([Parameter(Mandatory = $true)][string]$Path)
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ServiceSid
+    )
 
+    $service = [Security.Principal.SecurityIdentifier]::new($ServiceSid)
+    if ($service.String -ne $ServiceSid -or
+        $ServiceSid -in @('S-1-5-18', 'S-1-5-32-544')) {
+        throw 'Migration journal parent service SID is invalid or collides with a platform principal.'
+    }
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
     if (($item.Attributes -band [IO.FileAttributes]::Directory) -eq 0 -or
         ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -458,13 +482,23 @@ function Protect-WeDecentMigrationParent {
         )
         [void]$acl.AddAccessRule($rule)
     }
+    $serviceRead = [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
+        [Security.AccessControl.FileSystemRights]::ReadPermissions
+    $serviceRule = [Security.AccessControl.FileSystemAccessRule]::new(
+        $service,
+        $serviceRead,
+        [Security.AccessControl.InheritanceFlags]::None,
+        [Security.AccessControl.PropagationFlags]::None,
+        [Security.AccessControl.AccessControlType]::Allow
+    )
+    [void]$acl.AddAccessRule($serviceRule)
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
     $sections = [Security.AccessControl.AccessControlSections]::Owner -bor
         [Security.AccessControl.AccessControlSections]::Group -bor
         [Security.AccessControl.AccessControlSections]::Access
     $sddl = $acl.GetSecurityDescriptorSddlForm($sections)
     Set-WeDecentAclByHandle -Path $Path -Sddl $sddl -Identity $identity -IsDirectory:$true
-    Assert-WeDecentProtectedAcl -Path $Path -IsDirectory:$true -ExpectedIdentity $identity
+    Assert-WeDecentProtectedAcl -Path $Path -IsDirectory:$true -ExpectedIdentity $identity -ServiceSid $ServiceSid
     return $identity
 }
 
@@ -660,7 +694,8 @@ function Restore-WeDecentServiceStateAclJournal {
     param(
         [Parameter(Mandatory = $true)][string]$JournalPath,
         [Parameter(Mandatory = $true)][string]$StateRoot,
-        [Parameter(Mandatory = $true)][string]$ParentIdentity
+        [Parameter(Mandatory = $true)][string]$ParentIdentity,
+        [Parameter(Mandatory = $true)][string]$ServiceSid
     )
 
     $rootFull = [IO.Path]::GetFullPath($StateRoot).TrimEnd('\', '/')
@@ -671,12 +706,12 @@ function Restore-WeDecentServiceStateAclJournal {
     )) {
         throw 'Service-state recovery journal path is not the fixed journal under the state-root parent.'
     }
-    Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity
+    Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity -ServiceSid $ServiceSid
     if (-not (Test-Path -LiteralPath $JournalPath)) { return }
 
     $journalIdentity = Assert-WeDecentJournalFile -Path $JournalPath
     $journalText = Get-Content -LiteralPath $JournalPath -Raw -ErrorAction Stop
-    Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity
+    Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity -ServiceSid $ServiceSid
     if ((Assert-WeDecentJournalFile -Path $JournalPath) -ne $journalIdentity) {
         throw 'Service-state recovery journal identity changed while it was read.'
     }
@@ -704,7 +739,7 @@ function Restore-WeDecentServiceStateAclJournal {
         [Security.AccessControl.AccessControlSections]::Group -bor
         [Security.AccessControl.AccessControlSections]::Access
     foreach ($entry in @($validated | Sort-Object { $_.Path.Length } -Descending)) {
-        Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity
+        Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity -ServiceSid $ServiceSid
         if ((Assert-WeDecentJournalFile -Path $JournalPath) -ne $journalIdentity) {
             throw 'Service-state recovery journal was replaced during recovery.'
         }
@@ -724,7 +759,7 @@ function Restore-WeDecentServiceStateAclJournal {
         }
     }
 
-    Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity
+    Assert-WeDecentProtectedAcl -Path $parent -IsDirectory:$true -ExpectedIdentity $ParentIdentity -ServiceSid $ServiceSid
     if ((Assert-WeDecentJournalFile -Path $JournalPath) -ne $journalIdentity) {
         throw 'Service-state recovery journal was replaced before cleanup.'
     }
@@ -747,7 +782,7 @@ function Initialize-WeDecentServiceState {
     $trustedRoot = Join-Path $env:ProgramData 'WeDecent'
     $null = [IO.Directory]::CreateDirectory($trustedRoot)
     $trustedRoot = [IO.Path]::GetFullPath($trustedRoot).TrimEnd('\', '/')
-    $trustedRootIdentity = Protect-WeDecentMigrationParent -Path $trustedRoot
+    $trustedRootIdentity = Protect-WeDecentMigrationParent -Path $trustedRoot -ServiceSid $ServiceSid
 
     $rootFull = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
     if (-not $rootFull.StartsWith($trustedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
@@ -766,7 +801,7 @@ function Initialize-WeDecentServiceState {
             }
             $cursor = Join-Path $cursor $component
             $null = [IO.Directory]::CreateDirectory($cursor)
-            $parentIdentity = Protect-WeDecentMigrationParent -Path $cursor
+            $parentIdentity = Protect-WeDecentMigrationParent -Path $cursor -ServiceSid $ServiceSid
         }
     } else {
         $parentIdentity = $trustedRootIdentity
@@ -782,8 +817,8 @@ function Initialize-WeDecentServiceState {
     $journalTemp = "$journalPath.$([Guid]::NewGuid().ToString('N')).tmp"
 
     # Recover an interrupted prior migration only from a protected, validated journal.
-    Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $rootFull -ParentIdentity $parentIdentity
-    Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity
+    Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $rootFull -ParentIdentity $parentIdentity -ServiceSid $ServiceSid
+    Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity -ServiceSid $ServiceSid
     if (Test-Path -LiteralPath $journalPath) {
         throw 'A prior service-state recovery journal remains; refusing to start another migration.'
     }
@@ -862,13 +897,13 @@ function Initialize-WeDecentServiceState {
     }
     $journal | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journalTemp -Encoding UTF8
     Protect-WeDecentMetadataAcl -Path $journalTemp
-    Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity
+    Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity -ServiceSid $ServiceSid
     Move-Item -LiteralPath $journalTemp -Destination $journalPath -ErrorAction Stop
     $journalIdentity = Assert-WeDecentJournalFile -Path $journalPath
 
     try {
         foreach ($plan in $plans) {
-            Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity
+            Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity -ServiceSid $ServiceSid
             if ((Assert-WeDecentJournalFile -Path $journalPath) -ne $journalIdentity) {
                 throw 'Service-state migration journal was replaced before ACL update.'
             }
@@ -898,7 +933,7 @@ function Initialize-WeDecentServiceState {
                 throw "State ACL verification mismatch after migration: $($target.Path)"
             }
         }
-        Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity
+        Assert-WeDecentProtectedAcl -Path $parentFull -IsDirectory:$true -ExpectedIdentity $parentIdentity -ServiceSid $ServiceSid
         if ((Assert-WeDecentJournalFile -Path $journalPath) -ne $journalIdentity) {
             throw 'Service-state migration journal was replaced before cleanup.'
         }
@@ -906,7 +941,7 @@ function Initialize-WeDecentServiceState {
     } catch {
         $migrationError = $_
         try {
-            Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $rootFull -ParentIdentity $parentIdentity
+            Restore-WeDecentServiceStateAclJournal -JournalPath $journalPath -StateRoot $rootFull -ParentIdentity $parentIdentity -ServiceSid $ServiceSid
         } catch {
             throw "Service-state ACL migration failed: $($migrationError.Exception.Message). Rollback remains journaled at $journalPath and must be recovered before service startup: $($_.Exception.Message)"
         }
