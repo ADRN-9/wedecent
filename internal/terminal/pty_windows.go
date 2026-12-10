@@ -74,7 +74,7 @@ func Start(shell string, cols, rows uint16, term string) (*PTY, error) {
 		rows = 24
 	}
 
-	token, _, terminalSID, err := createRestrictedTerminalToken()
+	token, serviceSID, terminalSID, err := createRestrictedTerminalToken()
 	if err != nil {
 		return nil, fmt.Errorf("create restricted terminal token: %w", err)
 	}
