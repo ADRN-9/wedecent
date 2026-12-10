@@ -161,3 +161,88 @@ func TestReplaceStoreFileRejectsDestinationHardLink(t *testing.T) {
 		t.Fatal("replacement accepted a multiply-linked destination")
 	}
 }
+
+
+func setWindowsStoreTestDACL(t *testing.T, path, sddl string) {
+	t.Helper()
+	descriptor, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil || dacl == nil {
+		t.Fatalf("parse test DACL: %v", err)
+	}
+	handle, err := openWindowsPath(
+		path,
+		windows.READ_CONTROL|windows.WRITE_DAC,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(handle)
+	securityInformation := windows.SECURITY_INFORMATION(
+		windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION,
+	)
+	if err := windows.SetSecurityInfo(
+		handle,
+		windows.SE_FILE_OBJECT,
+		securityInformation,
+		nil,
+		nil,
+		dacl,
+		nil,
+	); err != nil {
+		t.Fatal(err)
+	}
+	runtime.KeepAlive(descriptor)
+}
+
+func TestReplaceStoreFileRejectsUnexpectedDestinationACL(t *testing.T) {
+	dir := newPrivateWindowsStoreTestDir(t)
+	source := filepath.Join(dir, ".trusted-devices-next")
+	destination := filepath.Join(dir, "trusted-devices.json")
+	writePrivateWindowsStoreTestFile(t, source, []byte("new"))
+	writePrivateWindowsStoreTestFile(t, destination, []byte("old"))
+	setWindowsStoreTestDACL(t, destination, "D:P(A;;FA;;;WD)")
+
+	if err := replaceStoreFile(source, destination); err == nil {
+		t.Fatal("expected replacement to reject an unexpected destination DACL")
+	}
+	got, err := os.ReadFile(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "old" {
+		t.Fatalf("destination changed despite preflight ACL rejection: %q", got)
+	}
+	got, err = os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "new" {
+		t.Fatalf("replacement source changed despite preflight ACL rejection: %q", got)
+	}
+}
+
+func TestReplaceStoreFileRejectsReparseDestination(t *testing.T) {
+	dir := newPrivateWindowsStoreTestDir(t)
+	source := filepath.Join(dir, ".trusted-devices-next")
+	destination := filepath.Join(dir, "trusted-devices.json")
+	outside := filepath.Join(t.TempDir(), "outside.json")
+	writePrivateWindowsStoreTestFile(t, source, []byte("new"))
+	if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, destination); err != nil {
+		t.Skipf("file symlinks unavailable: %v", err)
+	}
+	if err := replaceStoreFile(source, destination); err == nil {
+		t.Fatal("expected replacement to reject a reparse-point destination")
+	}
+	if got, err := os.ReadFile(outside); err != nil || string(got) != "outside" {
+		t.Fatalf("outside target changed: got=%q err=%v", got, err)
+	}
+}
