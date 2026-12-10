@@ -37,12 +37,9 @@ type queryServiceConfig struct {
 }
 
 type serviceIdentityObservation struct {
-	serviceType       uint32
-	statusServiceType uint32
-	state             uint32
-	processID         uint32
-	startName         string
-	binaryPathName    string
+	serviceType    uint32
+	startName      string
+	binaryPathName string
 }
 
 type serviceProcessIdentity struct {
@@ -66,8 +63,10 @@ type windowsServiceIdentityOps struct{}
 
 var procQueryServiceConfigW = syscall.NewLazyDLL("advapi32.dll").NewProc("QueryServiceConfigW")
 
-// verifyCurrentServiceIdentity proves that the current process is the running
-// SCM instance configured for the expected dedicated local account.
+// verifyCurrentServiceIdentity proves that the process dispatched by the SCM
+// is the service configured for the expected dedicated local account. The
+// ServiceMain callback binds currentPID to the SCM-dispatched service while it
+// is still START_PENDING; QueryServiceStatusEx's process ID is not needed.
 func verifyCurrentServiceIdentity(serviceName, expectedSIDText, expectedExecutable string, currentPID uint32, ops serviceIdentityOps) error {
 	if strings.TrimSpace(serviceName) == "" {
 		return errors.New("SCM service name is required")
@@ -86,41 +85,39 @@ func verifyCurrentServiceIdentity(serviceName, expectedSIDText, expectedExecutab
 
 	first, err := ops.queryService(serviceName)
 	if err != nil {
-		return fmt.Errorf("query initial SCM service configuration and status: %w", err)
+		return fmt.Errorf("query initial SCM service configuration: %w", err)
 	}
 	if err := validateServiceIdentityObservation(first, expectedSIDText, expectedImage, ops); err != nil {
 		return fmt.Errorf("initial SCM observation: %w", err)
 	}
-	if first.processID != currentPID {
-		return fmt.Errorf("SCM service PID %d does not identify the current process %d", first.processID, currentPID)
-	}
 
-	// Retain this handle through the second SCM observation. PID equality alone
-	// is insufficient because a stopped process may otherwise be replaced.
-	process, err := ops.openProcess(first.processID)
+	// ServiceMain is invoked by the SCM for the registered service name. Bind
+	// that dispatched process to its own PID, then retain the handle across
+	// the second SCM configuration observation to prevent PID-reuse ambiguity.
+	process, err := ops.openProcess(currentPID)
 	if err != nil {
-		return fmt.Errorf("open SCM service process %d: %w", first.processID, err)
+		return fmt.Errorf("open SCM-dispatched service process %d: %w", currentPID, err)
 	}
 	defer ops.closeProcess(process)
 
 	initialProcess, err := ops.inspectProcess(process)
 	if err != nil {
-		return fmt.Errorf("inspect SCM service process: %w", err)
+		return fmt.Errorf("inspect SCM-dispatched service process: %w", err)
 	}
-	if err := validateServiceProcessIdentity(initialProcess, first.processID, currentPID, expectedImage); err != nil {
+	if err := validateServiceProcessIdentity(initialProcess, currentPID, expectedImage); err != nil {
 		return err
 	}
 	running, err := ops.processRunning(process)
 	if err != nil {
-		return fmt.Errorf("verify SCM service process is running: %w", err)
+		return fmt.Errorf("verify SCM-dispatched service process is running: %w", err)
 	}
 	if !running {
-		return errors.New("SCM service process exited during identity verification")
+		return errors.New("SCM-dispatched service process exited during identity verification")
 	}
 
 	tokenSID, administrative, err := ops.inspectProcessToken(process)
 	if err != nil {
-		return fmt.Errorf("inspect SCM service process token: %w", err)
+		return fmt.Errorf("inspect SCM-dispatched service process token: %w", err)
 	}
 	if tokenSID != expectedSIDText {
 		return fmt.Errorf("SCM service TokenUser SID %s does not match configured SID %s", tokenSID, expectedSIDText)
@@ -131,50 +128,47 @@ func verifyCurrentServiceIdentity(serviceName, expectedSIDText, expectedExecutab
 
 	second, err := ops.queryService(serviceName)
 	if err != nil {
-		return fmt.Errorf("query final SCM service configuration and status: %w", err)
+		return fmt.Errorf("query final SCM service configuration: %w", err)
 	}
 	if err := validateServiceIdentityObservation(second, expectedSIDText, expectedImage, ops); err != nil {
 		return fmt.Errorf("final SCM observation: %w", err)
 	}
 	if !sameServiceIdentityObservation(first, second) {
-		return errors.New("SCM service configuration, account, type, or PID changed during identity verification")
+		return errors.New("SCM service configuration, account, or type changed during identity verification")
 	}
 
 	running, err = ops.processRunning(process)
 	if err != nil {
-		return fmt.Errorf("recheck SCM service process after final observation: %w", err)
+		return fmt.Errorf("recheck SCM-dispatched service process after final observation: %w", err)
 	}
 	if !running {
-		return errors.New("SCM service process exited or restarted during identity verification")
+		return errors.New("SCM-dispatched service process exited during identity verification")
 	}
 	finalProcess, err := ops.inspectProcess(process)
 	if err != nil {
-		return fmt.Errorf("reinspect retained SCM service process handle: %w", err)
+		return fmt.Errorf("reinspect retained SCM-dispatched process handle: %w", err)
 	}
 	if finalProcess.processID != initialProcess.processID ||
 		finalProcess.creationTime != initialProcess.creationTime ||
 		!sameExecutablePath(finalProcess.imagePath, initialProcess.imagePath) {
-		return errors.New("retained SCM process handle no longer identifies the original process instance")
+		return errors.New("retained process handle no longer identifies the original SCM-dispatched process instance")
 	}
-	if err := validateServiceProcessIdentity(finalProcess, second.processID, currentPID, expectedImage); err != nil {
+	if err := validateServiceProcessIdentity(finalProcess, currentPID, expectedImage); err != nil {
 		return err
 	}
 	running, err = ops.processRunning(process)
 	if err != nil {
-		return fmt.Errorf("verify SCM service process remains running: %w", err)
+		return fmt.Errorf("verify SCM-dispatched service process remains running: %w", err)
 	}
 	if !running {
-		return errors.New("SCM service process exited before identity verification completed")
+		return errors.New("SCM-dispatched service process exited before identity verification completed")
 	}
 	return nil
 }
 
 func validateServiceIdentityObservation(observation serviceIdentityObservation, expectedSIDText, expectedImage string, ops serviceIdentityOps) error {
-	if observation.serviceType != serviceWin32OwnProcess || observation.statusServiceType != serviceWin32OwnProcess {
-		return fmt.Errorf("SCM service must be configured as WIN32_OWN_PROCESS (config=%#x status=%#x)", observation.serviceType, observation.statusServiceType)
-	}
-	if observation.state != serviceRunning || observation.processID == 0 {
-		return fmt.Errorf("SCM service is not stably running (state=%s pid=%d)", stateName(observation.state), observation.processID)
+	if observation.serviceType != serviceWin32OwnProcess {
+		return fmt.Errorf("SCM service must be configured as WIN32_OWN_PROCESS (config=%#x)", observation.serviceType)
 	}
 	if strings.TrimSpace(observation.startName) == "" || isBuiltinOrVirtualServiceAccount(observation.startName) {
 		return errors.New("SCM service uses a built-in, virtual, or empty service identity")
@@ -200,9 +194,9 @@ func validateServiceIdentityObservation(observation serviceIdentityObservation, 
 	return nil
 }
 
-func validateServiceProcessIdentity(process serviceProcessIdentity, servicePID, currentPID uint32, expectedImage string) error {
-	if process.processID == 0 || process.processID != servicePID || process.processID != currentPID {
-		return fmt.Errorf("opened process identity mismatch (handle PID=%d SCM PID=%d current PID=%d)", process.processID, servicePID, currentPID)
+func validateServiceProcessIdentity(process serviceProcessIdentity, expectedPID uint32, expectedImage string) error {
+	if process.processID == 0 || process.processID != expectedPID {
+		return fmt.Errorf("opened process identity mismatch (handle PID=%d expected PID=%d)", process.processID, expectedPID)
 	}
 	if process.creationTime == 0 || process.exitTime != 0 {
 		return errors.New("SCM service process has an invalid creation time or has exited")
@@ -215,8 +209,6 @@ func validateServiceProcessIdentity(process serviceProcessIdentity, servicePID, 
 
 func sameServiceIdentityObservation(first, second serviceIdentityObservation) bool {
 	return first.serviceType == second.serviceType &&
-		first.statusServiceType == second.statusServiceType &&
-		first.processID == second.processID &&
 		strings.EqualFold(strings.TrimSpace(first.startName), strings.TrimSpace(second.startName)) &&
 		strings.EqualFold(strings.TrimSpace(first.binaryPathName), strings.TrimSpace(second.binaryPathName))
 }
@@ -333,7 +325,7 @@ func (windowsServiceIdentityOps) queryService(name string) (serviceIdentityObser
 	}
 	defer closeServiceHandle(manager)
 
-	service, _, callErr := procOpenServiceW.Call(manager, uintptr(unsafe.Pointer(namePtr)), serviceQueryConfig|serviceQueryStatus)
+	service, _, callErr := procOpenServiceW.Call(manager, uintptr(unsafe.Pointer(namePtr)), serviceQueryConfig)
 	if service == 0 {
 		return serviceIdentityObservation{}, winCallError("OpenServiceW(identity query)", callErr)
 	}
@@ -343,20 +335,13 @@ func (windowsServiceIdentityOps) queryService(name string) (serviceIdentityObser
 	if err != nil {
 		return serviceIdentityObservation{}, err
 	}
-	status, err := queryStatusHandle(service)
-	if err != nil {
-		return serviceIdentityObservation{}, err
-	}
 	if config.ServiceStartName == nil || config.BinaryPathName == nil {
 		return serviceIdentityObservation{}, errors.New("SCM service configuration omitted StartName or BinaryPathName")
 	}
 	return serviceIdentityObservation{
-		serviceType:       config.ServiceType,
-		statusServiceType: status.ServiceType,
-		state:             status.CurrentState,
-		processID:         status.ProcessID,
-		startName:         windows.UTF16PtrToString(config.ServiceStartName),
-		binaryPathName:    windows.UTF16PtrToString(config.BinaryPathName),
+		serviceType:    config.ServiceType,
+		startName:      windows.UTF16PtrToString(config.ServiceStartName),
+		binaryPathName: windows.UTF16PtrToString(config.BinaryPathName),
 	}, nil
 }
 
