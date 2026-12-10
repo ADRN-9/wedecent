@@ -390,7 +390,6 @@ func TestServiceRunnerReportsStoppedOnceAndNeverPublishesAfterward(t *testing.T)
 	var reported []serviceStatus
 	runner := &serviceRunner{
 		statusHandle: 1,
-		done:         make(chan struct{}),
 		reportStatus: func(_ uintptr, status *serviceStatus) error {
 			reported = append(reported, *status)
 			return nil
