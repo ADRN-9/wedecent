@@ -8,14 +8,288 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"wedecent.com/wedecent/internal/identity"
+	"wedecent.com/wedecent/internal/testutil"
+	"wedecent.com/wedecent/internal/trust"
 )
+
+type terminalTestGenericMapping struct {
+	GenericRead    uint32
+	GenericWrite   uint32
+	GenericExecute uint32
+	GenericAll     uint32
+}
+
+func terminalTestAccessCheck(token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR, desired uint32) (bool, error) {
+	proc := syscall.NewLazyDLL("advapi32.dll").NewProc("AccessCheck")
+	mapping := terminalTestGenericMapping{}
+	privileges := make([]byte, 1024)
+	privilegeLength := uint32(len(privileges))
+	var granted uint32
+	var accessStatus int32
+	result, _, callErr := proc.Call(
+		uintptr(unsafe.Pointer(descriptor)),
+		uintptr(token),
+		uintptr(desired),
+		uintptr(unsafe.Pointer(&mapping)),
+		uintptr(unsafe.Pointer(&privileges[0])),
+		uintptr(unsafe.Pointer(&privilegeLength)),
+		uintptr(unsafe.Pointer(&granted)),
+		uintptr(unsafe.Pointer(&accessStatus)),
+	)
+	runtime.KeepAlive(descriptor)
+	runtime.KeepAlive(token)
+	runtime.KeepAlive(mapping)
+	runtime.KeepAlive(privileges)
+	if result == 0 {
+		if callErr != syscall.Errno(0) {
+			return false, callErr
+		}
+		return false, syscall.EINVAL
+	}
+	return accessStatus != 0 && granted&desired == desired, nil
+}
+
+func terminalTestImpersonationToken(t *testing.T, token windows.Token) windows.Token {
+	t.Helper()
+	var impersonation windows.Token
+	if err := windows.DuplicateTokenEx(
+		token,
+		windows.TOKEN_QUERY|windows.TOKEN_DUPLICATE|windows.TOKEN_IMPERSONATE,
+		nil,
+		windows.SecurityImpersonation,
+		windows.TokenImpersonation,
+		&impersonation,
+	); err != nil {
+		t.Fatal(err)
+	}
+	return impersonation
+}
+
+func withTerminalThreadToken(token windows.Token, action func() error) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.SetThreadToken(nil, token); err != nil {
+		return fmt.Errorf("set terminal test impersonation token: %w", err)
+	}
+	defer windows.RevertToSelf()
+	return action()
+}
+
+func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
+	token, serviceSID, terminalSID, err := createRestrictedTerminalToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer token.Close()
+
+	stateDescriptor, err := windows.SecurityDescriptorFromString(
+		"O:" + serviceSID.String() + "G:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, access := range []uint32{
+		windows.FILE_READ_DATA,
+		windows.FILE_WRITE_DATA,
+		windows.READ_CONTROL,
+		windows.WRITE_DAC,
+		windows.WRITE_OWNER,
+	} {
+		granted, err := terminalTestAccessCheck(token, stateDescriptor, access)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if granted {
+			t.Fatalf("restricted terminal token received protected-state access 0x%x", access)
+		}
+	}
+
+	brokerDescriptor, err := windows.SecurityDescriptorFromString(
+		"O:" + serviceSID.String() + "G:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + serviceSID.String() + ")",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, access := range []uint32{
+		0x0010, // PROCESS_VM_READ
+		0x0020, // PROCESS_VM_WRITE
+		0x0040, // PROCESS_DUP_HANDLE
+		0x0400, // PROCESS_QUERY_INFORMATION
+		windows.READ_CONTROL,
+		windows.WRITE_DAC,
+		windows.WRITE_OWNER,
+	} {
+		granted, err := terminalTestAccessCheck(token, brokerDescriptor, access)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if granted {
+			t.Fatalf("restricted terminal token received broker-process access 0x%x", access)
+		}
+	}
+
+	profileDescriptor, err := windows.SecurityDescriptorFromString(
+		"O:" + serviceSID.String() + "G:SYD:P(A;;FA;;;" + serviceSID.String() + ")(A;;FA;;;" + terminalSID.String() + ")",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, access := range []uint32{
+		windows.FILE_READ_DATA,
+		windows.FILE_WRITE_DATA,
+		windows.READ_CONTROL,
+		windows.WRITE_DAC,
+	} {
+		granted, err := terminalTestAccessCheck(token, profileDescriptor, access)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !granted {
+			t.Fatalf("restricted terminal token cannot access its isolated profile: 0x%x", access)
+		}
+	}
+}
+
+func TestWindowsTerminalCannotOpenBrokerProcess(t *testing.T) {
+	token, serviceSID, _, err := createRestrictedTerminalToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer token.Close()
+	if err := protectCurrentBrokerProcess(serviceSID); err != nil {
+		t.Fatal(err)
+	}
+	impersonation := terminalTestImpersonationToken(t, token)
+	defer impersonation.Close()
+
+	err = withTerminalThreadToken(impersonation, func() error {
+		handle, openErr := windows.OpenProcess(0x0010|0x0400, false, uint32(os.Getpid()))
+		if openErr == nil {
+			_ = windows.CloseHandle(handle)
+			return errors.New("restricted terminal token opened the broker process")
+		}
+		if !errors.Is(openErr, windows.ERROR_ACCESS_DENIED) {
+			return fmt.Errorf("OpenProcess returned unexpected error: %w", openErr)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWindowsTerminalCannotReadOrMutateServiceState(t *testing.T) {
+	stateDir := testutil.PrivateStateDir(t)
+	if _, err := identity.Ensure(stateDir, "terminal isolation test"); err != nil {
+		t.Fatal(err)
+	}
+	storePath := filepath.Join(stateDir, "trusted-clients.json")
+	store, err := trust.Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := trust.Peer{
+		ID:          "wd_aaaaaaaaaaaaaaaa",
+		Name:        "trusted test peer",
+		Fingerprint: "SHA256:" + strings.Repeat("A", 64),
+	}
+	if err := store.Put(peer); err != nil {
+		t.Fatal(err)
+	}
+	secret, err := trust.RotatePairingSecret(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	token, serviceSID, _, err := createRestrictedTerminalToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer token.Close()
+	if err := protectCurrentBrokerProcess(serviceSID); err != nil {
+		t.Fatal(err)
+	}
+	impersonation := terminalTestImpersonationToken(t, token)
+	defer impersonation.Close()
+
+	err = withTerminalThreadToken(impersonation, func() error {
+		for _, path := range []string{
+			filepath.Join(stateDir, "identity.key.dpapi"),
+			filepath.Join(stateDir, "pairing-secret.sha256"),
+			filepath.Join(stateDir, "pairing-secret.sha256.lock"),
+			storePath,
+		} {
+			for _, access := range []uint32{
+				windows.FILE_READ_DATA,
+				windows.FILE_WRITE_DATA,
+				windows.WRITE_DAC,
+				windows.WRITE_OWNER,
+			} {
+				name, err := windows.UTF16PtrFromString(path)
+				if err != nil {
+					return err
+				}
+				handle, openErr := windows.CreateFile(
+					name,
+					access,
+					windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+					nil,
+					windows.OPEN_EXISTING,
+					windows.FILE_ATTRIBUTE_NORMAL,
+					0,
+				)
+				if openErr == nil {
+					_ = windows.CloseHandle(handle)
+					return fmt.Errorf("terminal token unexpectedly opened %s with access 0x%x", filepath.Base(path), access)
+				}
+				if !errors.Is(openErr, windows.ERROR_ACCESS_DENIED) {
+					return fmt.Errorf("opening protected state %s returned unexpected error: %w", filepath.Base(path), openErr)
+				}
+			}
+		}
+		if _, err := identity.Ensure(stateDir, "terminal identity read attempt"); err == nil {
+			return errors.New("terminal token recovered the broker identity")
+		}
+		if _, err := trust.Open(storePath); err == nil {
+			return errors.New("terminal token opened trusted-client state")
+		}
+		if err := store.Put(trust.Peer{
+			ID:          "wd_bbbbbbbbbbbbbbbb",
+			Name:        "unauthorized terminal peer",
+			Fingerprint: "SHA256:" + strings.Repeat("B", 64),
+		}); err == nil {
+			return errors.New("terminal token inserted a trusted client")
+		}
+		if _, deleted, err := store.DeletePeer(peer.ID); err == nil || deleted {
+			return errors.New("terminal token revoked a trusted client")
+		}
+		if _, err := trust.RotatePairingSecret(stateDir); err == nil {
+			return errors.New("terminal token rotated the pairing secret")
+		}
+		if _, err := trust.ConsumePairingSecret(stateDir, secret); err == nil {
+			return errors.New("terminal token consumed the pairing secret")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestWindowsConPTYRoundTripResizeAndExit(t *testing.T) {
 	root := os.Getenv("SystemRoot")
 	if root == "" {
-		root = `C:\Windows`
+		root = "C:\\Windows"
 	}
 	shell := filepath.Join(root, "System32", "cmd.exe")
 	if _, err := os.Stat(shell); err != nil {
@@ -59,8 +333,6 @@ func TestWindowsConPTYRoundTripResizeAndExit(t *testing.T) {
 		readDone <- errors.New("ConPTY output exceeded limit before token")
 	}()
 
-	// Model interactive Enter keystrokes. Windows console input uses carriage
-	// return for Enter; CRLF is redirected-text line framing, not terminal input.
 	commands := "@echo off\r" +
 		"set WD_A=WEDECENT\r" +
 		"set WD_B=CONPTY_OK\r" +
@@ -98,4 +370,66 @@ func TestWindowsConPTYRoundTripResizeAndExit(t *testing.T) {
 		t.Fatalf("close ConPTY: %v", err)
 	}
 	closed = true
+}
+
+func TestWindowsConPTYCloseTerminatesDescendants(t *testing.T) {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		root = "C:\\Windows"
+	}
+	shell := filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	if _, err := os.Stat(shell); err != nil {
+		t.Fatalf("stat powershell.exe: %v", err)
+	}
+	pidFile := filepath.Join(root, "Temp", fmt.Sprintf("wedecent-child-%d-%d.pid", os.Getpid(), time.Now().UnixNano()))
+	defer os.Remove(pidFile)
+
+	pty, err := Start(shell, 100, 30, "")
+	if err != nil {
+		t.Fatalf("start PowerShell ConPTY: %v", err)
+	}
+	commandPath := strings.ReplaceAll(pidFile, "'", "''")
+	command := "$child = Start-Process -FilePath $env:ComSpec -ArgumentList '/c ping -n 60 127.0.0.1 > nul' -PassThru; " +
+		"[IO.File]::WriteAllText('" + commandPath + "', [string]$child.Id)"
+	if _, err := pty.Write([]byte(command + "\r\n")); err != nil {
+		_ = pty.Close()
+		t.Fatalf("write descendant command: %v", err)
+	}
+
+	var pid uint32
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		data, readErr := os.ReadFile(pidFile)
+		if readErr == nil {
+			parsed, parseErr := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 32)
+			if parseErr == nil && parsed != 0 {
+				pid = uint32(parsed)
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if pid == 0 {
+		_ = pty.Close()
+		t.Fatal("PowerShell did not create the descendant PID receipt")
+	}
+	if err := pty.Close(); err != nil {
+		t.Fatalf("close terminal session: %v", err)
+	}
+
+	child, err := windows.OpenProcess(0x00100000, false, pid)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_INVALID_PARAMETER) {
+			return
+		}
+		t.Fatalf("open descendant after terminal close: %v", err)
+	}
+	defer windows.CloseHandle(child)
+	result, err := windows.WaitForSingleObject(child, 5000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result != 0 {
+		t.Fatalf("terminal descendant PID %d survived session close", pid)
+	}
 }

@@ -282,7 +282,7 @@ func applyPrivateWindowsACL(handle windows.Handle, serviceSID *windows.SID) erro
 	if err != nil {
 		return err
 	}
-	securityInformation := windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
+	securityInformation := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
 	var owner *windows.SID
 	isAdministrator, err := currentProcessIsAdministrator()
 	if err != nil {

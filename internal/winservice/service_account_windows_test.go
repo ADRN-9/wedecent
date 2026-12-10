@@ -169,7 +169,9 @@ func TestServiceTokenPolicyAllowsSCMServiceLaunchPrivileges(t *testing.T) {
 func TestDedicatedServiceAccountRejectsAllProhibitedBuiltIns(t *testing.T) {
 	for _, sidText := range []string{"S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-32-544"} {
 		sid, err := windows.StringToSid(sidText)
-		if err != nil { t.Fatal(err) }
+		if err != nil {
+			t.Fatal(err)
+		}
 		if serviceProcessIdentityAllowed(sid) {
 			t.Fatalf("prohibited service identity %s was accepted", sidText)
 		}
