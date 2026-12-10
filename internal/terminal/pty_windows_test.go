@@ -29,7 +29,25 @@ type terminalTestGenericMapping struct {
 	GenericAll     uint32
 }
 
-func terminalTestAccessCheck(token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR, desired uint32) (bool, error) {
+func terminalTestAccessCheck(t *testing.T, token windows.Token, descriptor *windows.SECURITY_DESCRIPTOR, desired uint32) (bool, error) {
+	t.Helper()
+	impersonation := terminalTestImpersonationToken(t, token)
+	defer impersonation.Close()
+
+	var tokenType uint32
+	var returned uint32
+	if err := windows.GetTokenInformation(
+		impersonation,
+		windows.TokenType,
+		(*byte)(unsafe.Pointer(&tokenType)),
+		uint32(unsafe.Sizeof(tokenType)),
+		&returned,
+	); err != nil {
+		return false, fmt.Errorf("read AccessCheck token type: %w", err)
+	}
+	if tokenType != windows.TokenImpersonation {
+		return false, fmt.Errorf("AccessCheck requires an impersonation token; got type %d", tokenType)
+	}
 	proc := syscall.NewLazyDLL("advapi32.dll").NewProc("AccessCheck")
 	mapping := terminalTestGenericMapping{}
 	privileges := make([]byte, 1024)
@@ -38,7 +56,7 @@ func terminalTestAccessCheck(token windows.Token, descriptor *windows.SECURITY_D
 	var accessStatus int32
 	result, _, callErr := proc.Call(
 		uintptr(unsafe.Pointer(descriptor)),
-		uintptr(token),
+		uintptr(impersonation),
 		uintptr(desired),
 		uintptr(unsafe.Pointer(&mapping)),
 		uintptr(unsafe.Pointer(&privileges[0])),
@@ -72,6 +90,22 @@ func terminalTestImpersonationToken(t *testing.T, token windows.Token) windows.T
 	); err != nil {
 		t.Fatal(err)
 	}
+	var tokenType uint32
+	var returned uint32
+	if err := windows.GetTokenInformation(
+		impersonation,
+		windows.TokenType,
+		(*byte)(unsafe.Pointer(&tokenType)),
+		uint32(unsafe.Sizeof(tokenType)),
+		&returned,
+	); err != nil {
+		_ = impersonation.Close()
+		t.Fatal(err)
+	}
+	if tokenType != windows.TokenImpersonation {
+		_ = impersonation.Close()
+		t.Fatalf("duplicated token type = %d, want impersonation token", tokenType)
+	}
 	return impersonation
 }
 
@@ -104,7 +138,7 @@ func TestWindowsTerminalRestrictedTokenAccessChecks(t *testing.T) {
 		windows.WRITE_DAC,
 		windows.WRITE_OWNER,
 	} {
-		granted, err := terminalTestAccessCheck(token, stateDescriptor, access)
+		granted, err := terminalTestAccessCheck(t, token, stateDescriptor, access)
 		if err != nil {
 			t.Fatal(err)
 		}
