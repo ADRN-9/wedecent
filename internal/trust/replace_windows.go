@@ -5,6 +5,7 @@ package trust
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
